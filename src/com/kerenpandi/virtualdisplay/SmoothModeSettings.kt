@@ -30,6 +30,8 @@ object SmoothModeSettings {
 
     const val KEY_TOUCH_PREDICTION = "touch_prediction"
     const val KEY_TRACKPAD_HOVER = "trackpad_hover_inject"
+    const val KEY_PREDICTION_STRENGTH = "touch_prediction_strength"
+    const val KEY_FAST_ANIMATION = "fast_animation_session"
 
     private const val SNAPSHOT_EXISTS = "smooth_snapshot_exists"
     private const val SNAP_PRESET = "smooth_snapshot_preset"
@@ -37,6 +39,7 @@ object SmoothModeSettings {
     private const val SNAP_RENDER_SCALE = "smooth_snapshot_render_scale"
     private const val SNAP_PREDICTION = "smooth_snapshot_prediction"
     private const val SNAP_HOVER = "smooth_snapshot_hover"
+    private const val SNAP_FAST_ANIMATION = "smooth_snapshot_fast_animation"
 
     /** Indeks chip DPI 320 pada daftar MainActivity (240/320/420/160). */
     const val SMOOTH_DPI_INDEX = 1
@@ -58,6 +61,50 @@ object SmoothModeSettings {
     const val MAX_DPI_INDEX = 0 // 240 dpi
     const val MAX_DPI = 240
     const val MAX_SCALE_PERCENT = 75
+
+    /**
+     * Lancar Ekstrem: VD 60% area tampil (BlackBerry ±432×569,
+     * Fullscreen ±432×990 di Redmi 12C), DPI 192 (320 × 60%) agar
+     * ukuran UI tetap sama, upscale GPU sekali. Home/aplikasi render
+     * 64% piksel lebih sedikit dari 1:1 (0,6² = 0,36) — untuk yang
+     * mengutamakan mulus di atas ketajaman; gambar jelas lebih buram.
+     * Indeks preset internal 6, dipilih dari tombolnya sendiri.
+     */
+    const val EXTREME_PRESET_INDEX = 6
+    const val EXTREME_DPI_INDEX = 4 // 192 dpi (chip DPI terakhir)
+    const val EXTREME_DPI = 192
+    const val EXTREME_SCALE_PERCENT = 60
+
+    // Kekuatan prediksi sentuh: 0 Lembut (0,5 frame), 1 Normal
+    // (1 frame, default), 2 Kuat (1,5 frame). Offset maks naik
+    // proporsional (12/24/36 px host). Mode Lancar TIDAK menimpa
+    // pilihan kekuatan pengguna.
+    val PREDICTION_STRENGTH_LABELS = listOf("Lembut", "Normal", "Kuat")
+    private val PREDICTION_FRAMES = floatArrayOf(0.5f, 1f, 1.5f)
+
+    fun predictionStrength(prefs: SharedPreferences): Int =
+        prefs.getInt(KEY_PREDICTION_STRENGTH, 1).coerceIn(0, 2)
+
+    fun setPredictionStrength(prefs: SharedPreferences, index: Int) {
+        prefs.edit().putInt(KEY_PREDICTION_STRENGTH, index.coerceIn(0, 2)).apply()
+    }
+
+    fun predictionFrames(prefs: SharedPreferences): Float =
+        PREDICTION_FRAMES[predictionStrength(prefs)]
+
+    /**
+     * Animasi cepat saat sesi: selama sesi Mode Lancar (semua
+     * varian) hidup, skala animasi sistem diturunkan sementara ke
+     * 0,5 via Shizuku agar buka/pindah aplikasi terasa cepat tanpa
+     * menghilangkan umpan balik transisi; nilai asli dipulihkan
+     * persis saat sesi berhenti. Default ON.
+     */
+    fun fastAnimation(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_FAST_ANIMATION, true)
+
+    fun setFastAnimation(prefs: SharedPreferences, enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FAST_ANIMATION, enabled).apply()
+    }
 
     fun touchPrediction(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(KEY_TOUCH_PREDICTION, false)
@@ -92,17 +139,34 @@ object SmoothModeSettings {
             touchPrediction(prefs) &&
             !trackpadHover(prefs)
 
+    /** true bila setelan sekarang persis kombinasi Lancar Ekstrem. */
+    fun isExtremeActive(prefs: SharedPreferences): Boolean =
+        prefs.getInt("selected_preset", 0) == EXTREME_PRESET_INDEX &&
+            prefs.getInt("selected_dpi", 1) == EXTREME_DPI_INDEX &&
+            RenderScaleSettings.read(prefs) == 100 &&
+            touchPrediction(prefs) &&
+            !trackpadHover(prefs)
+
+    /** true bila salah satu varian Mode Lancar aktif. */
+    fun isAnyActive(prefs: SharedPreferences): Boolean =
+        isActive(prefs) || isMaxActive(prefs) || isExtremeActive(prefs)
+
     /**
      * Terapkan Mode Lancar. Snapshot setelan sebelumnya hanya disimpan
      * bila belum ada, agar ketuk berulang tidak menimpa setelan asli
      * pengguna dengan kombinasi Mode Lancar itu sendiri.
      */
-    fun apply(prefs: SharedPreferences) = applyVariant(prefs, maximal = false)
+    fun apply(prefs: SharedPreferences) = applyVariant(prefs, variant = 0)
 
     /** Terapkan Lancar Maksimal (VD 75% area tampil, DPI 240). */
-    fun applyMax(prefs: SharedPreferences) = applyVariant(prefs, maximal = true)
+    fun applyMax(prefs: SharedPreferences) = applyVariant(prefs, variant = 1)
 
-    private fun applyVariant(prefs: SharedPreferences, maximal: Boolean) {
+    /** Terapkan Lancar Ekstrem (VD 60% area tampil, DPI 192). */
+    fun applyExtreme(prefs: SharedPreferences) = applyVariant(prefs, variant = 2)
+
+    // variant: 0 = Lancar 1:1, 1 = Maksimal 75%, 2 = Ekstrem 60%.
+    // Kekuatan prediksi sentuh TIDAK disentuh: pilihan pengguna tetap.
+    private fun applyVariant(prefs: SharedPreferences, variant: Int) {
         val editor = prefs.edit()
         if (!hasSnapshot(prefs)) {
             editor
@@ -112,16 +176,31 @@ object SmoothModeSettings {
                 .putInt(SNAP_RENDER_SCALE, RenderScaleSettings.read(prefs))
                 .putBoolean(SNAP_PREDICTION, touchPrediction(prefs))
                 .putBoolean(SNAP_HOVER, trackpadHover(prefs))
+                .putBoolean(SNAP_FAST_ANIMATION, fastAnimation(prefs))
         }
         editor
-            .putInt("selected_preset", if (maximal) MAX_PRESET_INDEX else 0)
+            .putInt(
+                "selected_preset",
+                when (variant) {
+                    1 -> MAX_PRESET_INDEX
+                    2 -> EXTREME_PRESET_INDEX
+                    else -> 0
+                },
+            )
             .putInt(
                 "selected_dpi",
-                if (maximal) MAX_DPI_INDEX else SMOOTH_DPI_INDEX,
+                when (variant) {
+                    1 -> MAX_DPI_INDEX
+                    2 -> EXTREME_DPI_INDEX
+                    else -> SMOOTH_DPI_INDEX
+                },
             )
             .putInt(RenderScaleSettings.KEY_PERCENT, 100)
             .putBoolean(KEY_TOUCH_PREDICTION, true)
             .putBoolean(KEY_TRACKPAD_HOVER, false)
+            // Animasi cepat default ON di Mode Lancar (toggle tetap
+            // bisa dimatikan manual sesudahnya).
+            .putBoolean(KEY_FAST_ANIMATION, true)
             .apply()
     }
 
@@ -137,17 +216,28 @@ object SmoothModeSettings {
             )
             .putBoolean(KEY_TOUCH_PREDICTION, prefs.getBoolean(SNAP_PREDICTION, false))
             .putBoolean(KEY_TRACKPAD_HOVER, prefs.getBoolean(SNAP_HOVER, true))
+            .putBoolean(
+                KEY_FAST_ANIMATION,
+                prefs.getBoolean(SNAP_FAST_ANIMATION, true),
+            )
             .remove(SNAPSHOT_EXISTS)
             .remove(SNAP_PRESET)
             .remove(SNAP_DPI_INDEX)
             .remove(SNAP_RENDER_SCALE)
             .remove(SNAP_PREDICTION)
             .remove(SNAP_HOVER)
+            .remove(SNAP_FAST_ANIMATION)
             .apply()
         return true
     }
 
     fun summary(prefs: SharedPreferences): String = when {
+        isExtremeActive(prefs) ->
+            "Lancar Ekstrem AKTIF: layar virtual 60% area tampil " +
+                "(±432×569 BlackBerry / ±432×990 Fullscreen), DPI " +
+                "$EXTREME_DPI agar ukuran UI tetap, upscale GPU " +
+                "sekali, prediksi sentuh aktif, hover trackpad " +
+                "mati. Paling mulus, gambar jelas lebih buram."
         isMaxActive(prefs) ->
             "Lancar Maksimal AKTIF: layar virtual 75% area tampil " +
                 "(±540×712 BlackBerry / ±540×1238 Fullscreen), DPI " +
@@ -162,8 +252,11 @@ object SmoothModeSettings {
             "Mode Lancar: Sesuai layar 1:1 tajam tanpa scaling. " +
                 "Lancar Maksimal: layar virtual 75% area tampil " +
                 "(home render ~44% piksel lebih sedikit, lebih " +
-                "mulus, sedikit lebih buram). Keduanya prediksi " +
-                "sentuh aktif + hover trackpad mati, dan setelanmu " +
-                "sekarang disimpan untuk dikembalikan."
+                "mulus, sedikit lebih buram). Lancar Ekstrem: 60% " +
+                "area tampil (render ~64% piksel lebih sedikit, " +
+                "paling mulus, jelas lebih buram). Semuanya " +
+                "prediksi sentuh aktif + hover trackpad mati + " +
+                "animasi cepat saat sesi, dan setelanmu sekarang " +
+                "disimpan untuk dikembalikan."
     }
 }

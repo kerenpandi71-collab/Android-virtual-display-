@@ -98,6 +98,8 @@ class MainActivity : Activity() {
     private val dpiChips = mutableListOf<TextView>()
     private val renderScaleChips = mutableListOf<TextView>()
     private val predictionChips = mutableListOf<TextView>()
+    private val predictionStrengthChips = mutableListOf<TextView>()
+    private val fastAnimationChips = mutableListOf<TextView>()
     private val hoverChips = mutableListOf<TextView>()
     private lateinit var smoothSummary: TextView
     private lateinit var smoothRestoreButton: Button
@@ -113,7 +115,7 @@ class MainActivity : Activity() {
     private val presetLabels = listOf(
         "Sesuai layar", "1280 × 720", "1920 × 1080", "1080 × 1920", "Custom",
     )
-    private val dpiOptions = listOf(240, 320, 420, 160)
+    private val dpiOptions = listOf(240, 320, 420, 160, 192)
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         runOnUiThread { refresh() }
@@ -891,6 +893,19 @@ class MainActivity : Activity() {
             toast("Lancar Maksimal aktif bro — mulai sesi berikutnya ya.")
             refresh()
         }.apply { layoutParams = fullWidth(52, topMarginDp = 10) })
+        content.addView(pillButton("Aktifkan Lancar Ekstrem") {
+            SmoothModeSettings.applyExtreme(prefs)
+            DiagLog.append(
+                "Lancar Ekstrem diaktifkan: VD 60% area tampil " +
+                    "(±432×569 BlackBerry / ±432×990 Fullscreen), " +
+                    "DPI ${SmoothModeSettings.EXTREME_DPI}, mirror = " +
+                    "ukuran VD, upscale GPU sekali, prediksi sentuh " +
+                    "aktif, hover trackpad mati " +
+                    "(setelan sebelumnya disimpan).",
+            )
+            toast("Lancar Ekstrem aktif bro — mulai sesi berikutnya ya.")
+            refresh()
+        }.apply { layoutParams = fullWidth(52, topMarginDp = 10) })
         smoothRestoreButton = pillButton("Kembali ke setelan sebelumnya") {
             if (SmoothModeSettings.restore(prefs)) {
                 DiagLog.append("Setelan sebelum Mode Lancar dikembalikan.")
@@ -909,8 +924,11 @@ class MainActivity : Activity() {
                 "dengan DPI disesuaikan agar ukuran UI tetap sama, " +
                 "jadi home/aplikasi render ~44% piksel lebih " +
                 "sedikit lalu di-upscale GPU sekali — lebih mulus, " +
-                "sedikit lebih buram. Sesudahnya kamu tetap bebas " +
-                "mengubah setelan manual di bawah.",
+                "sedikit lebih buram. Lancar Ekstrem 60% area " +
+                "tampil (render ~64% piksel lebih sedikit) untuk " +
+                "yang mengutamakan mulus di atas ketajaman — " +
+                "gambar jelas lebih buram. Sesudahnya kamu tetap " +
+                "bebas mengubah setelan manual di bawah.",
         ))
         content.addView(text("Prediksi sentuh geseran", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -926,11 +944,55 @@ class MainActivity : Activity() {
             refresh()
         })
         content.addView(guideText(
-            "Geseran sentuh langsung satu jari diprediksi satu frame " +
-                "ke depan dari kecepatan terakhir (ala touch " +
-                "resampling Android), batas kecil, mati sendiri saat " +
-                "arah berbalik atau gerakan pelan. Klik dan ketikan " +
+            "Geseran sentuh langsung satu jari diprediksi ke depan " +
+                "dari kecepatan terakhir (ala touch resampling " +
+                "Android), batas kecil, mati sendiri saat arah " +
+                "berbalik atau gerakan pelan. Klik dan ketikan " +
                 "tidak pernah diprediksi. Aktif otomatis di Mode Lancar.",
+        ))
+        content.addView(text("Kekuatan prediksi sentuh", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(
+            SmoothModeSettings.PREDICTION_STRENGTH_LABELS,
+            predictionStrengthChips,
+        ) { index ->
+            SmoothModeSettings.setPredictionStrength(prefs, index)
+            DiagLog.append(
+                "Kekuatan prediksi sentuh dipilih: " +
+                    SmoothModeSettings.PREDICTION_STRENGTH_LABELS[index],
+            )
+            refresh()
+        })
+        content.addView(guideText(
+            "Lembut memprediksi 0,5 frame, Normal 1 frame (default), " +
+                "Kuat 1,5 frame dengan batas offset lebih besar. " +
+                "Kuat terasa paling nempel ke jari tapi bisa terasa " +
+                "melompat di geseran cepat. Mode Lancar tidak " +
+                "menimpa pilihan kekuatanmu.",
+        ))
+        content.addView(text("Animasi cepat saat sesi", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(listOf("Aktif", "Mati"), fastAnimationChips) { index ->
+            SmoothModeSettings.setFastAnimation(prefs, index == 0)
+            DiagLog.append(
+                "Animasi cepat saat sesi dipilih: " +
+                    if (index == 0) "aktif" else "mati",
+            )
+            refresh()
+        })
+        content.addView(guideText(
+            "Selama sesi Mode Lancar (semua varian) hidup, skala " +
+                "animasi sistem diturunkan sementara ke 0,5 agar " +
+                "buka/pindah aplikasi terasa cepat tanpa " +
+                "menghilangkan umpan balik transisi. Nilai aslimu " +
+                "disimpan dan dipulihkan persis saat sesi berhenti. " +
+                "Default aktif di Mode Lancar.",
         ))
         content.addView(text("Hover trackpad", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1313,6 +1375,14 @@ class MainActivity : Activity() {
             predictionChips.forEachIndexed { i, chip ->
                 styleChip(chip, (i == 0) == prediction)
             }
+            val strength = SmoothModeSettings.predictionStrength(prefs)
+            predictionStrengthChips.forEachIndexed { i, chip ->
+                styleChip(chip, i == strength)
+            }
+            val fastAnim = SmoothModeSettings.fastAnimation(prefs)
+            fastAnimationChips.forEachIndexed { i, chip ->
+                styleChip(chip, (i == 0) == fastAnim)
+            }
             val hover = SmoothModeSettings.trackpadHover(prefs)
             hoverChips.forEachIndexed { i, chip ->
                 styleChip(chip, (i == 0) == hover)
@@ -1427,7 +1497,9 @@ class MainActivity : Activity() {
         if (base.contains("GPU:") && base.contains("Jalur gambar:")) return base
         val preset = prefs.getInt("selected_preset", 0)
         val scale = RenderScaleSettings.effectivePercent(
-            prefs, preset == 0 || preset == SmoothModeSettings.MAX_PRESET_INDEX,
+            prefs, preset == 0 ||
+                preset == SmoothModeSettings.MAX_PRESET_INDEX ||
+                preset == SmoothModeSettings.EXTREME_PRESET_INDEX,
         )
         val vdW = prefs.getInt("last_vd_width", 0)
         val vdH = prefs.getInt("last_vd_height", 0)

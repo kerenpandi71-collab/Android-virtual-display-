@@ -12,8 +12,11 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.Choreographer
@@ -102,8 +105,8 @@ class SessionController(
         val height: Int,
         val auto: Boolean = false,
         val custom: Boolean = false,
-        /** Lancar Maksimal: VD 75% area tampil, upscale GPU sekali. */
-        val smoothMax: Boolean = false,
+        /** Varian Lancar di bawah area tampil: persen VD (75/60), 0 = bukan. */
+        val smoothPercent: Int = 0,
     )
 
     private val presets = listOf(
@@ -115,9 +118,13 @@ class SessionController(
         Preset("Custom", 0, 0, custom = true),
         // Indeks 5 = SmoothModeSettings.MAX_PRESET_INDEX (internal,
         // dipilih dari tombol Lancar Maksimal, bukan chip resolusi).
-        Preset("Lancar Maksimal", 0, 0, smoothMax = true),
+        Preset("Lancar Maksimal", 0, 0,
+            smoothPercent = SmoothModeSettings.MAX_SCALE_PERCENT),
+        // Indeks 6 = SmoothModeSettings.EXTREME_PRESET_INDEX (internal).
+        Preset("Lancar Ekstrem", 0, 0,
+            smoothPercent = SmoothModeSettings.EXTREME_SCALE_PERCENT),
     )
-    private val dpiOptions = listOf(240, 320, 420, 160)
+    private val dpiOptions = listOf(240, 320, 420, 160, 192)
     private var selectedPreset = 0
     private var selectedDpi = 1 // 320 dpi: lebar 720px ≈ 360dp seperti HP
 
@@ -153,6 +160,16 @@ class SessionController(
     private var perfSessionToken = 0
     /** Prediksi sentuh geseran langsung (Mode Lancar / toggle). */
     private var touchPredictionEnabled = false
+    /** Kekuatan prediksi dalam frame (0,5/1/1,5) dari Pengaturan. */
+    private var touchPredictionFrames = 1f
+    /** Awal sesi (uptime) untuk timestamp lonjakan nyendat. */
+    private var sessionStartUptimeMs = 0L
+    /** Paket foreground VD ditangkap saat berhenti (sebelum ke home). */
+    private var foregroundPackage: String? = null
+    private var foregroundCapturePending = false
+    /** Skala animasi asli tersimpan (w|t|a) selama animasi cepat. */
+    private var animScaleOriginals: String? = null
+    private var animScaleStatus = "tidak dipakai"
     /** Injeksi hover trackpad tiap vsync (Mode Lancar mematikannya). */
     private var trackpadHoverEnabled = true
     /** HW-accelerated jendela overlay, ditangkap saat view TER-ATTACH. */
@@ -273,6 +290,7 @@ class SessionController(
             imeStatus = "sisa sesi sebelumnya terdeteksi, akan dipulihkan"
         }
         guardOriginals = prefs.getString("guard_originals", null)
+        animScaleOriginals = prefs.getString("anim_scale_originals", null)
         if (guardOriginals != null) {
             guardStatus = "sisa sesi sebelumnya terdeteksi, akan dipulihkan saat Shizuku siap"
         }
@@ -306,11 +324,15 @@ class SessionController(
         perfSessionToken++
         vdFramePackage = null
         vdFrameResetPackages.clear()
+        foregroundPackage = null
+        foregroundCapturePending = false
+        sessionStartUptimeMs = SystemClock.uptimeMillis()
         // Label home sesi lama tidak boleh dipakai memutuskan paket
         // frame VD sesi ini.
         launchedHomeComponent = "-"
         resetTouchPrediction()
         touchPredictionEnabled = SmoothModeSettings.touchPrediction(prefs)
+        touchPredictionFrames = SmoothModeSettings.predictionFrames(prefs)
         trackpadHoverEnabled = SmoothModeSettings.trackpadHover(prefs)
         displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
         homeMode = prefs.getString("home_mode", "system") ?: "system"
@@ -320,14 +342,27 @@ class SessionController(
             (if (isFullscreen()) "Fullscreen" else "BlackBerry") +
             ", resolusi terpilih: ${resolutionLabel()}" +
             ", prediksi sentuh: " +
-            (if (touchPredictionEnabled) "aktif" else "mati") +
+            (if (touchPredictionEnabled) {
+                "aktif (${SmoothModeSettings.PREDICTION_STRENGTH_LABELS[SmoothModeSettings.predictionStrength(prefs)]})"
+            } else {
+                "mati"
+            }) +
             ", hover trackpad: " +
             (if (trackpadHoverEnabled) "aktif" else "mati") +
             (when {
+                SmoothModeSettings.isExtremeActive(prefs) ->
+                    ", Lancar Ekstrem aktif (VD 60% area tampil)"
                 SmoothModeSettings.isMaxActive(prefs) ->
                     ", Lancar Maksimal aktif (VD 75% area tampil)"
                 SmoothModeSettings.isActive(prefs) -> ", Mode Lancar aktif"
                 else -> ""
+            }) +
+            (if (SmoothModeSettings.isAnyActive(prefs) &&
+                SmoothModeSettings.fastAnimation(prefs)
+            ) {
+                ", animasi cepat saat sesi: aktif"
+            } else {
+                ""
             }))
         autoLaunchHome = true
         startVirtualDisplay()
@@ -357,6 +392,7 @@ class SessionController(
         if (activeController != null && activeController !== this) return
         if (isSessionActive) return
         if (!imeSwapActive && imeOriginal == null && guardOriginals == null &&
+            animScaleOriginals == null &&
             !prefs.contains("ime_hard_kb_original") &&
             !prefs.contains("ime_enabled_original") &&
             !prefs.getBoolean("overlay_display_active", false)
@@ -380,6 +416,10 @@ class SessionController(
                 prefs.contains("ime_hard_kb_original") ||
                 prefs.contains("ime_enabled_original")
             ) restoreIme()
+            // Sisa skala animasi sesi terputus: pulihkan persis.
+            if (animScaleOriginals != null && ShizukuShell.isReady()) {
+                restoreAnimationScales("sisa sesi sebelumnya")
+            }
             val leftover = guardOriginals
             if (leftover != null && !guardActive && ShizukuShell.isReady()) {
                 ShizukuShell.restoreFreeformGuard(leftover) { result ->
@@ -405,7 +445,7 @@ class SessionController(
         }
     }
 
-    // Sampling frame UI berkala (1 detik ukur, 4 detik tidur): callback
+    // Sampling frame UI berkala (1 detik ukur, 9 detik tidur): callback
     // vsync terus-menerus + refreshInfo() tiap detik (bangun string
     // diagnostik besar + query Settings) adalah beban UI sendiri yang
     // bisa terasa sebagai jank berkala. Sekarang callback hanya
@@ -420,9 +460,21 @@ class SessionController(
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (lastFrameTimeNanos != 0L) {
-                PerfStats.recordFrame(
-                    (frameTimeNanos - lastFrameTimeNanos) / 1_000_000L,
-                )
+                val deltaMs = (frameTimeNanos - lastFrameTimeNanos) / 1_000_000L
+                PerfStats.recordFrame(deltaMs)
+                // Momen nyendat dari sisi kita: frame UI >50ms dicatat
+                // dengan timestamp sesi (maks 10 baris, jeda 1 detik)
+                // agar bisa dicocokkan dengan rasa nyendat pengguna.
+                if (displayId >= 0 && sessionStartUptimeMs > 0L &&
+                    PerfStats.recordSpike(deltaMs, SystemClock.uptimeMillis())
+                ) {
+                    val atSec = (SystemClock.uptimeMillis() -
+                        sessionStartUptimeMs) / 1000L
+                    DiagLog.append(
+                        "Nyendat UI kita: frame ${deltaMs}ms pada " +
+                            "t+${atSec}s sesi (terdeteksi saat sampling)",
+                    )
+                }
                 // Interval frame terukur sebagai sinyal ADPF: frame
                 // molor (>16,7ms) memberi tahu scheduler menaikkan
                 // clock thread UI/input; frame stabil menahannya.
@@ -443,7 +495,12 @@ class SessionController(
                 frameCount = 0
                 frameWindowStart = 0L
                 lastFrameTimeNanos = 0L
-                handler.postDelayed(frameSampleRestart, 4000L)
+                // Tidur 9 detik: sampling sendiri tidak boleh jadi
+                // sumber nyendat berkala selama sesi (audit v2.9.7:
+                // callback vsync 1 dari 10 detik cukup untuk FPS/
+                // jank diagnostik; ADPF tetap dapat sinyal saat
+                // jendela ukur).
+                handler.postDelayed(frameSampleRestart, 9000L)
                 return
             }
             Choreographer.getInstance().postFrameCallback(this)
@@ -1310,7 +1367,7 @@ class SessionController(
             val custom = ResolutionSettings.read(prefs)
             return custom.width to custom.height
         }
-        if (!preset.auto && !preset.smoothMax) {
+        if (!preset.auto && preset.smoothPercent == 0) {
             return preset.width to preset.height
         }
         val viewW = if (::topFrame.isInitialized) {
@@ -1323,11 +1380,11 @@ class SessionController(
         } else {
             1042
         }
-        if (preset.smoothMax) {
-            // VD 75% area tampil: home/aplikasi render ~44% piksel
-            // lebih sedikit, mirror buffer = ukuran VD, SurfaceView
-            // upscale GPU sekali ke area tampil penuh.
-            val pct = SmoothModeSettings.MAX_SCALE_PERCENT
+        if (preset.smoothPercent > 0) {
+            // VD 75%/60% area tampil: home/aplikasi render jauh
+            // lebih sedikit piksel, mirror buffer = ukuran VD,
+            // SurfaceView upscale GPU sekali ke area tampil penuh.
+            val pct = preset.smoothPercent
             return (viewW * pct / 100).coerceAtLeast(1) to
                 (viewH * pct / 100).coerceAtLeast(1)
         }
@@ -1336,11 +1393,16 @@ class SessionController(
 
     /**
      * DPI efektif: Custom memakai DPI custom, Lancar Maksimal 240
-     * (320 × 75%, ukuran UI di VD tetap sama), preset lain chip DPI.
+     * (320 × 75%) / Ekstrem 192 (320 × 60%) agar ukuran UI di VD
+     * tetap sama, preset lain chip DPI.
      */
     private fun effectiveDpi(): Int = when {
         presets[selectedPreset].custom -> ResolutionSettings.read(prefs).dpi
-        presets[selectedPreset].smoothMax -> SmoothModeSettings.MAX_DPI
+        presets[selectedPreset].smoothPercent ==
+            SmoothModeSettings.EXTREME_SCALE_PERCENT ->
+            SmoothModeSettings.EXTREME_DPI
+        presets[selectedPreset].smoothPercent > 0 ->
+            SmoothModeSettings.MAX_DPI
         else -> dpiOptions[selectedDpi]
     }
 
@@ -1620,7 +1682,8 @@ class SessionController(
         // Sesuai layar selalu 100% (1:1).
         renderScalePercent = RenderScaleSettings.effectivePercent(
             prefs,
-            presets[selectedPreset].auto || presets[selectedPreset].smoothMax,
+            presets[selectedPreset].auto ||
+                presets[selectedPreset].smoothPercent > 0,
         )
         mirrorWidth = (rect.width * renderScalePercent / 100f)
             .roundToInt().coerceAtLeast(1)
@@ -1644,8 +1707,10 @@ class SessionController(
                 "skala render $renderScalePercent%, " +
                 "area tampil ${rect.width.roundToInt()}\u00d7" +
                 "${rect.height.roundToInt()}" +
-                (if (presets[selectedPreset].smoothMax) {
-                    ", Lancar Maksimal VD 75% upscale GPU sekali"
+                (if (presets[selectedPreset].smoothPercent > 0) {
+                    ", ${presets[selectedPreset].label} VD " +
+                        "${presets[selectedPreset].smoothPercent}% " +
+                        "upscale GPU sekali"
                 } else {
                     ""
                 }) +
@@ -1721,6 +1786,7 @@ class SessionController(
     private fun onDisplayCreated(gen: Int) {
         creatingDisplay = false
         startPerfHintSession()
+        applyAnimationScalesIfNeeded()
         // Reset statistik frame home agar pengukuran sesi ini bersih;
         // dibaca sekali saat sesi berhenti (tanpa polling).
         // Reset gfxinfo semua kandidat home + paket kita (cadangan):
@@ -1860,6 +1926,234 @@ class SessionController(
         displayStrategy = "-"
     }
 
+
+    // ------------------------------------------------- Animasi cepat
+    // Nyendat paling kerasa saat buka/pindah aplikasi: transisi
+    // sistem (window/transition/animator) di VD ikut dirender +
+    // di-mirror. Selama sesi Mode Lancar (semua varian) hidup dan
+    // toggle aktif, ketiga skala animasi global diturunkan ke 0,5
+    // via Shizuku (terasa cepat, umpan balik transisi tetap ada;
+    // 0 menghilangkan umpan balik sama sekali). Nilai asli disimpan
+    // persisten SEBELUM diubah dan dipulihkan persis saat sesi
+    // berhenti/ganti mode (ganti mode = berhenti+mulai) maupun sisa
+    // sesi terputus. Setting yang belum pernah diatur ("null")
+    // dipulihkan dengan delete, bukan ditulis 1.0 paksa. Bila
+    // HyperOS menolak, dicatat jujur dan sesi lanjut tanpa crash.
+    private val animScaleKeys = listOf(
+        "window_animation_scale",
+        "transition_animation_scale",
+        "animator_duration_scale",
+    )
+
+    private fun applyAnimationScalesIfNeeded() {
+        if (!SmoothModeSettings.isAnyActive(prefs) ||
+            !SmoothModeSettings.fastAnimation(prefs)
+        ) {
+            animScaleStatus = "tidak dipakai (bukan Mode Lancar/toggle mati)"
+            return
+        }
+        if (animScaleOriginals != null) {
+            // Sisa sesi sebelumnya belum pulih: jangan timpa nilai
+            // asli dengan nilai sementara 0,5.
+            animScaleStatus = "nilai asli sesi sebelumnya masih tersimpan"
+            return
+        }
+        if (!ShizukuShell.isReady()) {
+            animScaleStatus = "tidak diterapkan (Shizuku belum siap)"
+            log("Animasi cepat: Shizuku belum siap, skala animasi tidak diubah.")
+            return
+        }
+        val getCmd = animScaleKeys.joinToString("; ") {
+            "settings get global $it"
+        }
+        ShizukuShell.run(arrayOf("sh", "-c", getCmd)) { getResult ->
+            handler.post {
+                val exit = getResult.substringBefore('\n')
+                    .removePrefix("exit=").toIntOrNull() ?: -1
+                val values = getResult.substringAfter('\n', "")
+                    .lines().map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (exit != 0 || values.size < animScaleKeys.size) {
+                    animScaleStatus =
+                        "gagal dibaca (exit=$exit), tidak diubah"
+                    log(
+                        "Animasi cepat: baca skala animasi gagal " +
+                            "(exit=$exit), sesi lanjut tanpa perubahan.",
+                    )
+                    refreshInfo()
+                    return@post
+                }
+                val originals = values.take(animScaleKeys.size)
+                    .joinToString("|")
+                animScaleOriginals = originals
+                prefs.edit().putString("anim_scale_originals", originals)
+                    .commit()
+                val putCmd = animScaleKeys.joinToString("; ") {
+                    "settings put global $it 0.5"
+                }
+                ShizukuShell.run(arrayOf("sh", "-c", putCmd)) { putResult ->
+                    handler.post {
+                        val putExit = putResult.substringBefore('\n')
+                            .removePrefix("exit=").toIntOrNull() ?: -1
+                        if (putExit == 0) {
+                            animScaleStatus =
+                                "aktif 0,5 (asli $originals, dipulihkan " +
+                                    "saat sesi berhenti)"
+                            log(
+                                "Animasi cepat saat sesi: skala animasi " +
+                                    "$originals -> 0.5|0.5|0.5 " +
+                                    "(window|transition|animator)",
+                            )
+                        } else {
+                            animScaleStatus =
+                                "ditolak sistem (exit=$putExit)"
+                            log(
+                                "Animasi cepat: settings put ditolak " +
+                                    "HyperOS (exit=$putExit), sesi lanjut; " +
+                                    "nilai asli tetap dipulihkan saat berhenti.",
+                            )
+                        }
+                        refreshInfo()
+                    }
+                }
+            }
+        }
+    }
+
+    /** Pulihkan skala animasi ke nilai asli persis (null = delete). */
+    private fun restoreAnimationScales(reason: String) {
+        val originals = animScaleOriginals ?: return
+        if (!ShizukuShell.isReady()) {
+            // Tetap simpan originals: pemulihan sisa sesi berikutnya
+            // akan mencobanya lagi, nilai asli tidak hilang.
+            log(
+                "Animasi cepat: Shizuku belum siap, pemulihan skala " +
+                    "animasi ditunda (nilai asli $originals tersimpan).",
+            )
+            return
+        }
+        val values = originals.split('|')
+        val cmd = animScaleKeys.mapIndexed { i, key ->
+            val value = values.getOrNull(i)?.trim().orEmpty()
+            if (value.isEmpty() || value == "null") {
+                "settings delete global $key"
+            } else {
+                "settings put global $key $value"
+            }
+        }.joinToString("; ")
+        ShizukuShell.run(arrayOf("sh", "-c", cmd)) { result ->
+            handler.post {
+                val exit = result.substringBefore('\n')
+                    .removePrefix("exit=").toIntOrNull() ?: -1
+                if (exit == 0) {
+                    animScaleOriginals = null
+                    prefs.edit().remove("anim_scale_originals").apply()
+                    animScaleStatus = "dipulihkan ke nilai asli ($originals)"
+                    log(
+                        "Animasi cepat: skala animasi dipulihkan ke " +
+                            "nilai asli $originals ($reason).",
+                    )
+                } else {
+                    animScaleStatus =
+                        "pemulihan gagal (exit=$exit), dicoba lagi " +
+                            "sesi berikutnya"
+                    log(
+                        "Animasi cepat: pemulihan skala animasi gagal " +
+                            "(exit=$exit, $reason); nilai asli " +
+                            "$originals tetap tersimpan.",
+                    )
+                }
+                refreshInfo()
+            }
+        }
+    }
+
+    /** Status termal (API 29+) + baterai untuk diagnostik nyendat. */
+    private fun thermalBatteryLine(): String {
+        val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val pm = context.getSystemService(Context.POWER_SERVICE)
+                    as PowerManager
+                when (pm.currentThermalStatus) {
+                    PowerManager.THERMAL_STATUS_NONE -> "normal"
+                    PowerManager.THERMAL_STATUS_LIGHT -> "ringan"
+                    PowerManager.THERMAL_STATUS_MODERATE -> "sedang"
+                    PowerManager.THERMAL_STATUS_SEVERE -> "berat"
+                    PowerManager.THERMAL_STATUS_CRITICAL -> "kritis"
+                    PowerManager.THERMAL_STATUS_EMERGENCY -> "darurat"
+                    PowerManager.THERMAL_STATUS_SHUTDOWN -> "shutdown"
+                    else -> "tidak dikenal"
+                }
+            } catch (e: Throwable) {
+                "tidak terbaca"
+            }
+        } else {
+            "API <29"
+        }
+        var battery = "-"
+        try {
+            val intent = context.registerReceiver(
+                null, IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+            )
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            val tempTenths = intent?.getIntExtra(
+                BatteryManager.EXTRA_TEMPERATURE, -1,
+            ) ?: -1
+            if (level >= 0 && scale > 0) {
+                battery = "${level * 100 / scale}%"
+                if (tempTenths > 0) {
+                    battery += ", ${tempTenths / 10}.${tempTenths % 10}°C"
+                }
+            }
+        } catch (e: Throwable) {
+            // Diagnostik saja; abaikan.
+        }
+        return "termal $thermal, baterai $battery"
+    }
+
+    /**
+     * Tangkap paket foreground di VD SEBELUM berhenti kembali ke
+     * home (sesudah itu foreground berubah jadi home dan nyendat
+     * aplikasi yang dipakai pengguna tidak terukur). Deteksi via
+     * dumpsys activity activities, bagian Display #id, komponen
+     * topResumedActivity. Label jujur bila tidak ketemu.
+     */
+    private fun captureForegroundPackage() {
+        val target = displayId
+        foregroundPackage = null
+        if (target < 0 || !ShizukuShell.isReady()) {
+            foregroundCapturePending = false
+            return
+        }
+        foregroundCapturePending = true
+        val token = perfSessionToken
+        ShizukuShell.run(arrayOf("dumpsys", "activity", "activities")) { dump ->
+            handler.post {
+                if (token != perfSessionToken) return@post
+                foregroundCapturePending = false
+                val start = Regex("Display #$target\\b")
+                    .find(dump)?.range?.first ?: -1
+                if (start < 0) return@post
+                val rest = dump.substring(start + 1)
+                val end = Regex("\n\\s*Display #\\d+")
+                    .find(rest)?.range?.first ?: rest.length
+                val section = rest.substring(0, end)
+                val comp = Regex(
+                    "(?:topResumedActivity|ResumedActivity|" +
+                        "mResumedActivity)[^\n]*?" +
+                        "([a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z0-9_]+)+)/" +
+                        "([a-zA-Z0-9_.$]+)",
+                ).find(section)
+                val pkg = comp?.groupValues?.getOrNull(1)
+                if (pkg != null && pkg != "android") {
+                    foregroundPackage = pkg
+                    log("Foreground VD saat berhenti: $pkg")
+                }
+            }
+        }
+    }
+
     /** Baca frame VD (gfxinfo home) sekali saat berhenti, lalu log. */
     private fun queryVdFramesAndLogPerf() {
         // Token sesi: callback gfxinfo yang terlambat dari sesi lama
@@ -1869,6 +2163,55 @@ class SessionController(
         if (!ShizukuShell.isReady()) {
             log("Performa sesi: ${PerfStats.summary()}")
             return
+        }
+        fun finishPerfLog() {
+            log("Performa sesi: ${PerfStats.summary()}")
+            refreshInfo()
+        }
+        // Frame aplikasi foreground terakhir di VD (nyendat buka/
+        // pindah aplikasi tidak terlihat dari frame home). Capture
+        // paketnya dimulai saat berhenti sebelum kembali ke home;
+        // tunggu sebentar bila dumpsys-nya belum selesai.
+        fun queryForeground(homePkg: String, attempt: Int) {
+            if (token != perfSessionToken) return
+            if (foregroundCapturePending && attempt < 8) {
+                handler.postDelayed(
+                    { queryForeground(homePkg, attempt + 1) }, 250,
+                )
+                return
+            }
+            val fg = foregroundPackage
+            when {
+                fg == null -> {
+                    PerfStats.recordForegroundNote(
+                        "tidak terdeteksi saat berhenti " +
+                            "(dumpsys activity tidak memuat " +
+                            "topResumedActivity di display VD)",
+                    )
+                    finishPerfLog()
+                }
+                fg == homePkg -> {
+                    PerfStats.recordForegroundNote(
+                        "sama dengan home ($fg) saat berhenti",
+                    )
+                    finishPerfLog()
+                }
+                else -> ShizukuShell.run(
+                    arrayOf("dumpsys", "gfxinfo", fg, "framestats"),
+                ) { result ->
+                    handler.post {
+                        if (token != perfSessionToken) return@post
+                        PerfStats.recordForegroundGfxInfo(
+                            result, "foreground $fg",
+                        )
+                        log(
+                            "Frame foreground VD: " +
+                                PerfStats.foregroundFrameSummary,
+                        )
+                        finishPerfLog()
+                    }
+                }
+            }
         }
         fun query(pkg: String) {
             vdFramePackage = pkg
@@ -1880,8 +2223,7 @@ class SessionController(
                         wasReset = pkg in vdFrameResetPackages,
                     )
                     log("Frame VD: ${PerfStats.vdFrameSummary}")
-                    log("Performa sesi: ${PerfStats.summary()}")
-                    refreshInfo()
+                    queryForeground(pkg, 0)
                 }
             }
         }
@@ -1911,6 +2253,11 @@ class SessionController(
     private fun stopVirtualDisplay(silent: Boolean = false) {
         val wasRunning = displayId >= 0 || creatingDisplay
         wantRunning = false
+        // Tangkap foreground VD sebelum goHome mengubahnya, dan
+        // pulihkan skala animasi persis (juga saat ganti mode:
+        // berhenti+mulai akan menerapkannya lagi bila Mode Lancar).
+        if (wasRunning) captureForegroundPackage()
+        restoreAnimationScales("sesi berhenti")
         if (!silent && displayId >= 0 && ShizukuShell.isReady() && !stoppingDisplay) {
             // Jangan lepas display selagi task bertransisi: kembali ke
             // secondary home dulu, jeda, baru lepas + pulihkan guard.
@@ -1980,23 +2327,26 @@ class SessionController(
                 (when {
                     presets[selectedPreset].auto ->
                         " (host SurfaceView 1:1)\n"
-                    presets[selectedPreset].smoothMax ->
-                        " (Lancar Maksimal 75% area tampil, " +
-                            "upscale GPU sekali)\n"
+                    presets[selectedPreset].smoothPercent > 0 ->
+                        " (${presets[selectedPreset].label} " +
+                            "${presets[selectedPreset].smoothPercent}% " +
+                            "area tampil, upscale GPU sekali)\n"
                     else -> " (letterbox proporsional, tidak gepeng)\n"
                 }) +
                 "Kepadatan: ${effectiveDpi()} dpi\n" +
                 "Skala render mirror: " +
-                "${RenderScaleSettings.summary(RenderScaleSettings.effectivePercent(prefs, presets[selectedPreset].auto || presets[selectedPreset].smoothMax))}" +
+                "${RenderScaleSettings.summary(RenderScaleSettings.effectivePercent(prefs, presets[selectedPreset].auto || presets[selectedPreset].smoothPercent > 0))}" +
                 (when {
                     presets[selectedPreset].auto ->
                         " (Sesuai layar selalu 100% 1:1)\n"
-                    presets[selectedPreset].smoothMax ->
+                    presets[selectedPreset].smoothPercent > 0 ->
                         " (mirror = ukuran VD, upscale ke area tampil)\n"
                     else -> "\n"
                 }) +
                 "FPS UI utama (sampling Choreographer): $uiFps (panel maks 60Hz)\n" +
                 "Performa: ${PerfStats.summary()}\n" +
+                "Termal/baterai: ${thermalBatteryLine()}\n" +
+                "Animasi cepat saat sesi: $animScaleStatus\n" +
                 gpuDiagnosticsLine(width, height) +
                 "Input langsung async: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}" +
                 " ($inputDiagnostic)\n" +
@@ -2854,11 +3204,14 @@ class SessionController(
     private val imeGuardRunnable = object : Runnable {
         override fun run() {
             if (!imeGuardRunning) return
-            var intervalMs = 2500L
+            var intervalMs = 5000L
             if (!isFullscreen() && displayId >= 0 && ShizukuShell.isReady()) {
                 if (currentDefaultIme() == ourImeComponent()) {
-                    // IME kita terverifikasi aktif: polling dilonggarkan,
-                    // tidak ada IPC/query berkala yang membebani sesi.
+                    // IME kita terverifikasi aktif: polling dilonggarkan
+                    // ke 5 detik (audit nyendat v2.9.7; query Settings
+                    // di main thread tidak perlu lebih rapat dari itu,
+                    // keyboard asing tetap tertangkap <=5 detik lalu
+                    // penjaga merapat ke 700ms).
                     imeVerifiedOurs = true
                 } else {
                     // Keyboard asing terdeteksi: periksa+ sembunyikan
@@ -3590,7 +3943,8 @@ class SessionController(
     private var lastTouchToastAtMs = 0L
 
     // Prediksi sentuh geseran langsung (ala touch resampling Android):
-    // posisi MOVE satu jari diproyeksikan satu frame (16,7ms) ke depan
+    // posisi MOVE satu jari diproyeksikan 0,5-1,5 frame ke depan
+    // (kekuatan dari Pengaturan; Normal = 1 frame/16,7ms)
     // dari kecepatan terakhir agar gambar mengikuti jari tanpa menunggu
     // pipeline mirror. Batas ketat: hanya MOVE satu pointer, kecepatan
     // cukup, arah tidak berbalik, offset maks 24px host. DOWN/UP/CANCEL,
@@ -3631,10 +3985,12 @@ class SessionController(
         ) {
             return 0f to 0f
         }
-        var offsetX = velX * 16.7f
-        var offsetY = velY * 16.7f
+        // Kekuatan dari Pengaturan: Lembut 0,5 / Normal 1 / Kuat
+        // 1,5 frame; offset maks naik proporsional (12/24/36px).
+        var offsetX = velX * 16.7f * touchPredictionFrames
+        var offsetY = velY * 16.7f * touchPredictionFrames
         val magnitude = hypot(offsetX, offsetY)
-        val maxOffset = 24f
+        val maxOffset = 24f * touchPredictionFrames
         if (magnitude > maxOffset) {
             offsetX *= maxOffset / magnitude
             offsetY *= maxOffset / magnitude

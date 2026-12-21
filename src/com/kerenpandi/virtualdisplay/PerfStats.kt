@@ -48,6 +48,21 @@ object PerfStats {
     @Volatile var vdFrameSummary: String = "belum diukur sesi ini"
         private set
 
+    /**
+     * Ringkasan frame aplikasi FOREGROUND terakhir di VD (bukan
+     * hanya home): nyendat saat buka/pindah aplikasi tidak terlihat
+     * dari frame home. Paket foreground dideteksi saat sesi berhenti
+     * (sebelum kembali ke home); gfxinfo-nya tidak di-reset di awal
+     * sesi (paketnya belum diketahui saat itu), jadi ring buffer
+     * framestats terakhir yang terbaca dan dilabeli apa adanya.
+     */
+    @Volatile var foregroundFrameSummary: String = "belum diukur sesi ini"
+        private set
+
+    /** Lonjakan frame UI kita >50ms yang terdeteksi saat sampling. */
+    @Volatile private var spikeCount = 0L
+    @Volatile private var lastSpikeLogUptimeMs = 0L
+
     fun reset() {
         injectCount = 0
         injectEmaNanos = 0.0
@@ -59,6 +74,9 @@ object PerfStats {
         worstFrameMs = 0
         sampledFrames = 0
         vdFrameSummary = "belum diukur sesi ini"
+        foregroundFrameSummary = "belum diukur sesi ini"
+        spikeCount = 0
+        lastSpikeLogUptimeMs = 0
         touchAgeCount = 0
         touchAgeEmaMs = 0.0
         touchAgeMaxMs = 0
@@ -98,6 +116,23 @@ object PerfStats {
         }
     }
 
+    /**
+     * Catat lonjakan frame UI kita >50ms (momen nyendat dari sisi
+     * kita). Mengembalikan true bila layak ditulis ke log diagnosis:
+     * maks 10 baris per sesi dan jeda minimal 1 detik antar baris,
+     * agar tidak spam. Sampling hanya 1 detik tiap 10 detik, jadi
+     * lonjakan di luar jendela sampling tidak tertangkap — angka ini
+     * batas bawah, bukan total.
+     */
+    fun recordSpike(deltaMs: Long, uptimeMs: Long): Boolean {
+        if (deltaMs <= 50L) return false
+        spikeCount++
+        if (spikeCount > 10L) return false
+        if (uptimeMs - lastSpikeLogUptimeMs < 1000L) return false
+        lastSpikeLogUptimeMs = uptimeMs
+        return true
+    }
+
     /** Catat interval antar frame UI selama jendela sampling. */
     fun recordFrame(deltaMs: Long) {
         sampledFrames++
@@ -116,6 +151,23 @@ object PerfStats {
      * (total/janky/persentil) dan dinyatakan apa adanya.
      */
     fun recordVdGfxInfo(output: String, label: String, wasReset: Boolean = true) {
+        vdFrameSummary = parseGfxInfo(output, label, wasReset)
+    }
+
+    /** Sama seperti frame VD, untuk aplikasi foreground terakhir. */
+    fun recordForegroundGfxInfo(output: String, label: String) {
+        foregroundFrameSummary = parseGfxInfo(output, label, wasReset = false)
+    }
+
+    fun recordForegroundNote(note: String) {
+        foregroundFrameSummary = note
+    }
+
+    private fun parseGfxInfo(
+        output: String,
+        label: String,
+        wasReset: Boolean,
+    ): String {
         val completed = ArrayList<Long>()
         for (line in output.lineSequence()) {
             val parts = line.trim().split(',')
@@ -144,14 +196,12 @@ object PerfStats {
             }
             if (intervals > 0 && activeIntervals > 0) {
                 val activeFps = 1000.0 / (activeSumMs / activeIntervals)
-                vdFrameSummary =
-                    "$label ${completed.size} frame, " +
+                return "$label ${completed.size} frame, " +
                     "fps aktif ${"%.0f".format(activeFps)}, " +
                     "interval >25ms $over25, >50ms $over50 " +
                     "dari $intervals, terburuk ${"%.0f".format(worstMs)} ms " +
                     "(gfxinfo framestats" +
                     (if (wasReset) ")" else ", tidak di-reset di awal sesi)")
-                return
             }
         }
         // Fallback: ringkasan gfxinfo (tanpa framestats terbaca).
@@ -160,7 +210,7 @@ object PerfStats {
         val total = grab("Total frames rendered")
         val janky = grab("Janky frames")
         val p90 = grab("90th percentile")
-        vdFrameSummary = if (total != null) {
+        return if (total != null) {
             "$label total $total frame, janky ${janky ?: "-"}, " +
                 "p90 ${p90 ?: "-"}ms (gfxinfo ringkasan; framestats kosong)"
         } else {
@@ -191,6 +241,13 @@ object PerfStats {
             } else {
                 ""
             }) +
-            "; frame VD: $vdFrameSummary"
+            (if (spikeCount > 0) {
+                "; lonjakan UI kita >50ms terdeteksi saat sampling: " +
+                    "$spikeCount (sampling 1 dari 10 detik, batas bawah)"
+            } else {
+                ""
+            }) +
+            "; frame VD: $vdFrameSummary" +
+            "; frame foreground VD: $foregroundFrameSummary"
     }
 }

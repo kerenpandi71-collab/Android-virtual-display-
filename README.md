@@ -58,6 +58,46 @@ Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
 keyboard, diagnostik, tentang). Logika sesi ada di
 `SessionController`, hanya dipakai host overlay.
 
+## v2.9.7 — Diagnostik nyendat, Lancar Ekstrem, animasi cepat
+
+Pengguna masih merasakan berat/delay/nyendat, paling kerasa saat
+buka/pindah aplikasi, meski log Lancar Maksimal + Taskbar bagus.
+Nyendatnya berarti di luar yang terukur sebelumnya.
+
+- **Frame foreground VD**: paket aplikasi foreground terakhir di
+  VD ditangkap saat sesi berhenti (sebelum kembali ke home, via
+  `dumpsys activity activities` bagian display VD,
+  topResumedActivity) dan frame-nya diukur gfxinfo framestats,
+  bukan hanya home. Tidak di-reset di awal sesi (paketnya belum
+  diketahui saat itu) dan dilabeli apa adanya.
+- **Lonjakan UI kita >50 ms** dicatat ke log dengan timestamp sesi
+  (maks 10 baris, jeda 1 detik, tanpa spam) + hitungan di
+  diagnostik. Sampling Choreographer diturunkan 1 detik ukur /
+  9 detik tidur (sebelumnya 4 detik) dan penjaga IME terverifikasi
+  dilonggarkan 2,5 -> 5 detik, agar kerja berkala kita sendiri
+  tidak jadi sumber nyendat. Audit: DiagLog menulis di thread
+  latar, keyboard/trackpad/kursor hanya invalidate rect kecil
+  saat disentuh, ticker MainActivity berhenti saat activity
+  pause (tidak jalan selama sesi overlay).
+- **Termal/baterai** di diagnostik (PowerManager thermal status
+  API 29+ + level/suhu baterai).
+- **Lancar Ekstrem**: varian ketiga Mode Lancar, VD 60% area
+  tampil (BlackBerry ±432x569, Fullscreen ±432x990), DPI 192,
+  upscale GPU sekali. Render ~64% piksel lebih sedikit dari 1:1,
+  paling mulus, gambar jelas lebih buram. Snapshot/kembali benar
+  untuk tiga varian.
+- **Animasi cepat saat sesi** (toggle, default ON di Mode Lancar
+  semua varian): skala animasi sistem
+  (window/transition/animator) diturunkan sementara ke 0,5 via
+  Shizuku selama sesi hidup agar buka/pindah aplikasi terasa
+  cepat tanpa menghilangkan umpan balik. Nilai asli disimpan
+  persisten sebelum diubah dan dipulihkan persis saat sesi
+  berhenti/ganti mode/sisa sesi terputus ("null" dipulihkan
+  dengan delete). Ditolak HyperOS: dicatat jujur, sesi lanjut.
+- **Kekuatan prediksi sentuh** Lembut 0,5 / Normal 1 (default) /
+  Kuat 1,5 frame, offset maks proporsional 12/24/36 px. Mode
+  Lancar tidak menimpa pilihan kekuatan pengguna.
+
 ## v2.9.6 — Pemilih home layar virtual
 
 Log Lancar Maksimal membuktikan kombinasi menang (VD 540x711@240,
