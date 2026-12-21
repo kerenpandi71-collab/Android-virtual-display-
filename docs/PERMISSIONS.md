@@ -4,7 +4,8 @@ Dokumen ini hasil mempelajari izin yang **benar-benar dibutuhkan** sebelum
 fitur ditulis. Prinsipnya: minta izin sesempit mungkin, hanya saat
 dibutuhkan, dan jelaskan ke pengguna dalam bahasa Indonesia di UI.
 Tidak ada izin runtime Android yang diminta aplikasi ini selain persetujuan
-Shizuku itu sendiri.
+Shizuku itu sendiri dan aktivasi manual layanan aksesibilitas overlay oleh
+pengguna di Pengaturan sistem (v2.5).
 
 ## Izin yang dipakai
 
@@ -67,7 +68,52 @@ Shizuku itu sendiri.
   ini dipegang sistem, bukan diminta ke pengguna; yang menentukan IME
   aktif tetap pengguna/sistem.
 
-### 3. `<queries>` intent peluncur (bukan izin)
+### 3. `BIND_ACCESSIBILITY_SERVICE` — overlay display (v2.5)
+
+- **Untuk apa:** metode overlay display seperti Dextop.
+  `OverlayDisplayService` menambahkan jendela fullscreen
+  `TYPE_ACCESSIBILITY_OVERLAY` (`FLAG_LAYOUT_IN_SCREEN |
+  FLAG_LAYOUT_NO_LIMITS | FLAG_HARDWARE_ACCELERATED |
+  FLAG_NOT_FOCUSABLE`, cutout always, fitInsets 0) berisi layar
+  virtual + bar navigasi + keyboard BlackBerry, menutupi layar utama
+  sepenuhnya agar pengalaman tetap di depan walau aplikasi di layar
+  utama berubah. Tanpa aksesibilitas, jendela seperti itu hanya bisa
+  dibuat dengan `SYSTEM_ALERT_WINDOW` (izin overlay khusus yang lebih
+  mengganggu dan tetap tidak sekuat lapisan aksesibilitas).
+- **Konfigurasi seminimal mungkin**
+  (`res/xml/overlay_accessibility_service.xml`):
+  `canRetrieveWindowContent=false`, event hanya
+  `typeWindowStateChanged`, `feedbackGeneric`, tanpa
+  `flagRequestFilterKeyEvents`/`flagRetrieveInteractiveWindows`/
+  `flagSendMotionEvents` (yang dipakai Dextop untuk kebutuhan lain).
+  `onAccessibilityEvent` di kode sengaja kosong.
+- **Yang TIDAK dilakukan service ini:** tidak membaca isi layar
+  pengguna, tidak mengambil teks dari aplikasi lain, tidak merekam
+  ketikan, tidak mengklik/menggeser atas nama pengguna. Tugasnya hanya
+  menampilkan jendela overlay saat pengguna menekan **Mulai Overlay**
+  dan menghapusnya saat pengguna menekan **Keluar** (atau service
+  dimatikan/dihancurkan sistem, yang juga memulihkan IME asli +
+  setting guard).
+- **Aktivasi manual sekali oleh pengguna:** Pengaturan >
+  Aksesibilitas > Aplikasi terinstall > Virtual Display > aktifkan.
+  Aplikasi tidak bisa mengaktifkannya sendiri. HyperOS dapat
+  membatasi aplikasi sideload dengan "pengaturan terbatas": Pengaturan
+  > Aplikasi > Virtual Display > menu titik tiga > Izinkan pengaturan
+  terbatas, lalu ulangi aktivasi. Status aktif/belum dideteksi dari
+  `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES` +
+  `ACCESSIBILITY_ENABLED` dan ditampilkan di layar kontrol + menu
+  Atur. Pengguna bisa menonaktifkannya kapan saja di Pengaturan yang
+  sama.
+- **Tanpa izin ini:** aplikasi tetap jalan dengan mode activity
+  fallback (sesi yang sama di dalam `MainActivity`); hanya lapisan
+  overlay penutup layar yang tidak tersedia.
+- **Bentuknya:** deklarasi `<service>` dengan
+  `android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"`,
+  intent-filter `android.accessibilityservice.AccessibilityService`,
+  dan meta-data `android.accessibilityservice` — izin ini dipegang
+  sistem; yang menentukan aktif/tidak tetap pengguna.
+
+### 4. `<queries>` intent peluncur (bukan izin)
 
 - **Untuk apa:** deteksi home bawaan (`SECONDARY_HOME`/`HOME`), drawer
   home cadangan perlu melihat aplikasi yang punya ikon peluncur
@@ -85,8 +131,8 @@ Shizuku itu sendiri.
 | `POST_NOTIFICATIONS` | ❌ Tidak | Tidak ada notifikasi yang perlu ditampilkan. |
 | `FOREGROUND_SERVICE` (+ tipe FGS Android 14) | ❌ Tidak (untuk sekarang) | Virtual display terikat `Surface` host `SurfaceView`; kalau aplikasi ke latar, permukaan dihancurkan sistem dan display mati — foreground service tidak bisa menyelamatkan permukaan itu. Selama host terlihat, proses tidak akan dibunuh. Kalau nanti ada mode "display tetap hidup di latar" (permukaan offscreen), barulah FGS tipe `specialUse`/`mediaProjection` dievaluasi lagi beserta `POST_NOTIFICATIONS`. |
 | `WAKE_LOCK` | ❌ Tidak | Cukup `FLAG_KEEP_SCREEN_ON` pada jendela selama display hidup; tidak perlu menahan CPU saat layar mati. |
-| `SYSTEM_ALERT_WINDOW` (overlay) | ❌ Tidak | Semua UI (pratinjau, keyboard, panel pengaturan) berada di dalam jendela aplikasi sendiri. |
-| `AccessibilityService` | ❌ Tidak | Input diinjeksi lewat Shizuku, bukan aksesibilitas. Layanan aksesibilitas izinnya sangat sensitif dan tidak diperlukan. |
+| `SYSTEM_ALERT_WINDOW` (overlay) | ❌ Tidak | Overlay memakai jendela aksesibilitas `TYPE_ACCESSIBILITY_OVERLAY` (v2.5), bukan izin overlay khusus ini. |
+| `AccessibilityService` untuk membaca layar/input | ❌ Tidak | Aksesibilitas hanya untuk jendela overlay (lihat bagian 3): `canRetrieveWindowContent=false`, tanpa flag filter key/retrieve windows, event diabaikan. Input tetap diinjeksi lewat Shizuku. |
 | `QUERY_ALL_PACKAGES` untuk cari home | ❌ Tidak | `<queries>` SECONDARY_HOME/HOME + package com.miui.home cukup untuk deteksi kandidat home bawaan. |
 | `INTERNET` | ❌ Tidak | Aplikasi tidak mengakses jaringan sama sekali. (Build mengunduh Shizuku API dari Maven Central, tapi itu di mesin build, bukan di HP.) |
 | `VIBRATE` | ❌ Tidak | Haptic keyboard memakai `View.performHapticFeedback()`, yang tidak butuh izin. |
@@ -94,8 +140,10 @@ Shizuku itu sendiri.
 
 ## Ringkasan untuk pengguna
 
-Satu-satunya persetujuan yang akan kamu lihat adalah dialog **Shizuku**
-("izinkan Virtual Display memakai Shizuku?") saat kamu menekan tombolnya.
-Keyboard BlackBerry hanya menjadi keyboard aktif **sementara** selama
-layar virtual hidup dan keyboard aslimu dipulihkan otomatis setelahnya.
-Tidak ada izin Android lain yang diminta aplikasi ini.
+Persetujuan yang akan kamu lihat: dialog **Shizuku** ("izinkan Virtual
+Display memakai Shizuku?") saat kamu menekan tombolnya, dan aktivasi
+manual **aksesibilitas** sekali di Pengaturan bila kamu mau mode overlay
+(service-nya hanya menampilkan jendela overlay, tidak membaca isi
+layar). Keyboard BlackBerry hanya menjadi keyboard aktif **sementara**
+selama layar virtual hidup dan keyboard aslimu dipulihkan otomatis
+setelahnya. Tidak ada izin Android lain yang diminta aplikasi ini.

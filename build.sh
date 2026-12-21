@@ -111,7 +111,10 @@ for descriptor in \
   'Lcom/kerenpandi/virtualdisplay/SecondaryHomeActivity;' \
   'Lcom/kerenpandi/virtualdisplay/DrawerBridge;' \
   'Lcom/kerenpandi/virtualdisplay/BlackBerryInputMethodService;' \
-  'Lcom/kerenpandi/virtualdisplay/ImeBridge;'; do
+  'Lcom/kerenpandi/virtualdisplay/ImeBridge;' \
+  'Lcom/kerenpandi/virtualdisplay/SessionController;' \
+  'Lcom/kerenpandi/virtualdisplay/OverlayDisplayService;' \
+  'Lcom/kerenpandi/virtualdisplay/OverlayBridge;'; do
   if ! grep -qF "Class descriptor  : '$descriptor'" <<<"$DEXDUMP_OUT"; then
     echo "GAGAL: kelas $descriptor tidak ada di classes.dex" >&2
     exit 1

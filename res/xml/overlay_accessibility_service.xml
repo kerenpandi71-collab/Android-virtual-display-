@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Konfigurasi aksesibilitas seminimal mungkin untuk metode overlay
+  display: layanan ini HANYA menampilkan jendela overlay fullscreen
+  (TYPE_ACCESSIBILITY_OVERLAY) berisi layar virtual + keyboard
+  BlackBerry. canRetrieveWindowContent=false: tidak membaca isi layar.
+  Tidak ada flag filter key event / retrieve interactive windows.
+  Event yang diminta hanya perubahan status jendela, dan itu pun
+  diabaikan di kode (onAccessibilityEvent kosong).
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/overlay_accessibility_description"
+    android:notificationTimeout="100" />

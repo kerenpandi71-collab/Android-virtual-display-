@@ -1,0 +1,177 @@
+package com.kerenpandi.virtualdisplay
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.Build
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+
+/**
+ * Metode overlay display (seperti Dextop; kode orisinal): layanan
+ * aksesibilitas ini menambahkan jendela fullscreen
+ * TYPE_ACCESSIBILITY_OVERLAY yang menutupi seluruh layar utama, berisi
+ * susunan BlackBerry yang sama seperti mode activity — atas SurfaceView
+ * host virtual display, bar navigasi, bawah keyboard BlackBerry.
+ * Pengalaman tetap di depan walau aplikasi di layar utama berubah, tanpa
+ * izin SYSTEM_ALERT_WINDOW.
+ *
+ * Privasi: konfigurasi aksesibilitas seminimal mungkin
+ * (res/xml/overlay_accessibility_service.xml) —
+ * canRetrieveWindowContent=false, tidak ada flag filter key event /
+ * retrieve windows. Service ini tidak membaca isi layar pengguna dan
+ * tidak merekam ketikan aplikasi lain; [onAccessibilityEvent] sengaja
+ * mengabaikan semua event. Satu-satunya tugasnya menampilkan dan
+ * menghapus jendela overlay atas perintah pengguna dari MainActivity.
+ *
+ * Logika sesi (virtual display, home bawaan, IME sementara, guard,
+ * input) milik [SessionController] bersama — tidak diduplikasi di sini.
+ */
+class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandler {
+
+    private var controller: SessionController? = null
+    private var overlayView: View? = null
+    private var windowManager: WindowManager? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        OverlayBridge.handler = this
+        OverlayBridge.overlayStatus = "aksesibilitas terhubung, overlay siap"
+        // Pulihkan sisa sesi sebelumnya (IME asli/setting) bila tidak ada
+        // sesi aktif, mis. aplikasi terbunuh saat overlay berjalan.
+        if (SessionController.activeController == null) {
+            SessionController(
+                this, SessionController.Mode.OVERLAY, noopHost, autoStart = false,
+            ).restoreLeftoversIfAny()
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Sengaja diabaikan: service ini tidak membaca isi layar.
+    }
+
+    override fun onInterrupt() {
+        // Tidak ada umpan balik aksesibilitas yang perlu diinterupsi.
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        stopOverlay()
+        if (OverlayBridge.handler === this) OverlayBridge.handler = null
+        OverlayBridge.overlayStatus = "aksesibilitas dimatikan pengguna"
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        stopOverlay()
+        if (OverlayBridge.handler === this) OverlayBridge.handler = null
+        super.onDestroy()
+    }
+
+    private val noopHost = object : SessionController.Host {
+        override fun onExitSession() {}
+        override fun openExternal(intent: Intent) {}
+    }
+
+    private val host = object : SessionController.Host {
+        override fun onExitSession() {
+            // Tombol Keluar: sesi sudah dihentikan controller (VD dilepas,
+            // IME asli dipulihkan), sekarang hapus jendela overlay.
+            removeOverlayWindow()
+        }
+
+        override fun openExternal(intent: Intent) {
+            // Layar eksternal (pengaturan dll.) tidak boleh tertutup
+            // overlay: hentikan sesi + hapus overlay dulu, baru buka.
+            stopOverlay()
+            try {
+                startActivity(
+                    Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (e: Exception) {
+                // Pengaturan tidak bisa dibuka di perangkat ini.
+            }
+        }
+    }
+
+    /** Mulai sesi overlay. false bila overlay sudah jalan. */
+    override fun startOverlay(): Boolean {
+        if (overlayView != null) return false
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        windowManager = wm
+        val session = SessionController(
+            this, SessionController.Mode.OVERLAY, host, autoStart = true,
+        )
+        controller = session
+        val view = session.buildUi()
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            PixelFormat.OPAQUE,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
+            }
+        }
+        return try {
+            wm.addView(view, params)
+            overlayView = view
+            OverlayBridge.overlayRunning = true
+            OverlayBridge.overlayStatus = "overlay aktif menutupi layar"
+            session.attach()
+            session.onHostResume()
+            session.startSession()
+            true
+        } catch (e: Exception) {
+            OverlayBridge.overlayStatus = "gagal menampilkan overlay: ${e.message}"
+            controller = null
+            overlayView = null
+            false
+        }
+    }
+
+    /** Hentikan sesi + hapus jendela overlay + pulihkan IME/setting. */
+    override fun stopOverlay() {
+        val session = controller
+        controller = null
+        // detach menghentikan VD dan memulihkan IME asli + setting guard.
+        session?.detach()
+        removeOverlayWindow()
+    }
+
+    private fun removeOverlayWindow() {
+        val view = overlayView
+        overlayView = null
+        if (controller != null) {
+            controller?.detach()
+            controller = null
+        }
+        if (view != null) {
+            try {
+                windowManager?.removeView(view)
+            } catch (e: Exception) {
+                // Jendela mungkin sudah dilepas sistem.
+            }
+        }
+        OverlayBridge.overlayRunning = false
+        if (OverlayBridge.handler === this) {
+            OverlayBridge.overlayStatus = "aksesibilitas terhubung, overlay siap"
+        }
+    }
+}
