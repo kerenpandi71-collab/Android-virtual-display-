@@ -128,6 +128,29 @@ object ShizukuShell {
         }
     }
 
+    /**
+     * Metode overlay display ala Dextop (overlay_display_devices + mirror
+     * ke Surface host). Hasil mentah sama seperti [createVirtualDisplay].
+     */
+    fun createOverlayDisplay(
+        surface: Surface, width: Int, height: Int, dpi: Int,
+        onResult: (String) -> Unit,
+    ) {
+        val current = service
+        if (current == null) {
+            onResult("error:Proses privileged Shizuku belum terhubung.")
+            return
+        }
+        executor.execute {
+            val result = try {
+                current.createOverlayDisplay(surface, width, height, dpi)
+            } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            }
+            onResult(result)
+        }
+    }
+
     /** Lepaskan VirtualDisplay privileged (best-effort, antre berurutan). */
     fun releaseVirtualDisplay() {
         val current = service ?: return

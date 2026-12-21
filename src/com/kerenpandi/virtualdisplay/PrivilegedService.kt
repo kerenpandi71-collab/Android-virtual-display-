@@ -2,6 +2,9 @@ package com.kerenpandi.virtualdisplay
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Rect
+import android.os.Build
+import android.view.Display
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Binder
@@ -58,6 +61,14 @@ class PrivilegedService : IPrivilegedService.Stub {
     private var idmDisplayId: Int = -1
 
     private var guardOriginals: String? = null
+
+    /** Metode overlay display ala Dextop. */
+    private var overlayOriginal: String? = null
+    private var overlayDisplayId: Int = -1
+    private var overlayWidth: Int = 0
+    private var overlayHeight: Int = 0
+    private var mirrorDisplay: VirtualDisplay? = null
+    private var mirrorToken: IBinder? = null
 
     constructor() {
         Log.i(TAG, "PrivilegedService dibuat (uid=${android.os.Process.myUid()})")
@@ -275,11 +286,211 @@ class PrivilegedService : IPrivilegedService.Stub {
         return context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     }
 
+
+    // ------------------------------------------------- Overlay display (Dextop)
+
+    override fun createOverlayDisplay(
+        surface: Surface, width: Int, height: Int, dpi: Int,
+    ): String {
+        val context = appContext
+            ?: return "error:Context proses privileged tidak tersedia"
+        releaseVirtualDisplayInternal()
+        val dm = displayManagerFor(context)
+        val before = try { dm.displays.map { it.displayId }.toSet() } catch (e: Throwable) { emptySet() }
+
+        // Simpan nilai asli persis (null = tidak ada). Sisa sesi kita
+        // sendiri (spek berisi flag kita) dianggap tidak ada.
+        val current = getGlobal(KEY_OVERLAY)
+        overlayOriginal = when {
+            current == "error" -> "null"
+            current.contains(OVERLAY_MARKER) -> "null"
+            else -> current
+        }
+
+        // Flag own_content_only + should_show_system_decorations (Android 11+)
+        // agar display tidak mencerminkan layar utama dan WindowManager
+        // memulai SECONDARY_HOME bawaan di sana. Spek polos sebagai cadangan.
+        val specs = listOf(
+            "${width}x${height}/$dpi,own_content_only,$OVERLAY_MARKER",
+            "${width}x${height}/$dpi",
+        )
+        var found: Display? = null
+        var usedSpec = ""
+        for (spec in specs) {
+            if (!putGlobal(KEY_OVERLAY, spec)) {
+                restoreOverlaySetting()
+                return "error:settings put global $KEY_OVERLAY ditolak"
+            }
+            found = waitForOverlayDisplay(dm, before, 4000)
+            if (found != null) { usedSpec = spec; break }
+            Log.w(TAG, "Overlay display tidak muncul dengan spek $spec")
+            putGlobal(KEY_OVERLAY, "null")
+            SystemClock.sleep(400)
+        }
+        if (found == null) {
+            restoreOverlaySetting()
+            return "error:overlay display tidak muncul (ROM menolak overlay_display_devices)"
+        }
+        overlayDisplayId = found.displayId
+        overlayWidth = width
+        overlayHeight = height
+        Log.i(TAG, "Overlay display #${found.displayId} '${found.name}' spek=$usedSpec")
+
+        val mirror = try {
+            startMirror(surface, found.displayId, width, height)
+        } catch (e: Throwable) {
+            val cause = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
+            Log.w(TAG, "Mirror overlay gagal: ${cause.javaClass.simpleName}: ${cause.message}")
+            releaseVirtualDisplayInternal()
+            return "error:mirror overlay gagal: ${cause.javaClass.simpleName}: ${cause.message}"
+        }
+        val decorated = if (usedSpec.contains(OVERLAY_MARKER)) "decorated+trusted" else "plain"
+        return "ok:${found.displayId}:${found.flags}:overlaydisplay+$decorated+$mirror"
+    }
+
+    private fun waitForOverlayDisplay(dm: DisplayManager, before: Set<Int>, timeoutMs: Long): Display? {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            try {
+                val candidate = dm.displays.firstOrNull { display ->
+                    display.displayId !in before && isOverlayDisplay(display)
+                }
+                if (candidate != null) return candidate
+            } catch (e: Throwable) {
+                // Coba lagi.
+            }
+            SystemClock.sleep(120)
+        }
+        return null
+    }
+
+    private fun isOverlayDisplay(display: Display): Boolean {
+        try {
+            val type = Display::class.java.getMethod("getType").invoke(display) as Int
+            if (type == DISPLAY_TYPE_OVERLAY) return true
+        } catch (e: Throwable) {
+            // getType tersembunyi: pakai nama.
+        }
+        return display.name?.startsWith("Overlay") == true
+    }
+
+    /**
+     * Mirror isi overlay display ke Surface host. Android 14+: VirtualDisplay
+     * mirror bawaan DisplayManager (displayIdToMirror). Selain itu / bila
+     * gagal: display SurfaceControl yang menampilkan layer stack overlay.
+     */
+    private fun startMirror(surface: Surface, displayId: Int, width: Int, height: Int): String {
+        var firstError: Throwable? = null
+        val order = if (Build.VERSION.SDK_INT >= 34) listOf("dm", "sc") else listOf("sc", "dm")
+        for (way in order) {
+            try {
+                if (way == "dm") {
+                    val method = DisplayManager::class.java.getDeclaredMethod(
+                        "createVirtualDisplay",
+                        String::class.java, Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                        Surface::class.java,
+                    )
+                    val vd = method.invoke(null, "$NAME Mirror", width, height, displayId, surface)
+                        as? VirtualDisplay ?: throw IllegalStateException("mirror VD null")
+                    mirrorDisplay = vd
+                    return "mirror-displaymanager"
+                } else {
+                    mirrorToken = createSurfaceControlMirror(surface, displayId, width, height)
+                    return "mirror-surfacecontrol"
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Mirror via $way gagal: ${e.message}")
+                if (firstError == null) firstError = e
+            }
+        }
+        throw firstError ?: IllegalStateException("mirror tidak tersedia")
+    }
+
+    private fun createSurfaceControlMirror(
+        surface: Surface, displayId: Int, width: Int, height: Int,
+    ): IBinder {
+        val sc = Class.forName("android.view.SurfaceControl")
+        val token = sc.getMethod(
+            "createDisplay", String::class.java, Boolean::class.javaPrimitiveType,
+        ).invoke(null, "$NAME Mirror", false) as IBinder
+        val layerStack = layerStackOf(displayId)
+        sc.getMethod("openTransaction").invoke(null)
+        try {
+            sc.getMethod("setDisplaySurface", IBinder::class.java, Surface::class.java)
+                .invoke(null, token, surface)
+            sc.getMethod(
+                "setDisplayProjection", IBinder::class.java, Int::class.javaPrimitiveType,
+                Rect::class.java, Rect::class.java,
+            ).invoke(null, token, 0, Rect(0, 0, width, height), Rect(0, 0, width, height))
+            sc.getMethod("setDisplayLayerStack", IBinder::class.java, Int::class.javaPrimitiveType)
+                .invoke(null, token, layerStack)
+        } finally {
+            sc.getMethod("closeTransaction").invoke(null)
+        }
+        return token
+    }
+
+    private fun layerStackOf(displayId: Int): Int = try {
+        val global = Class.forName("android.hardware.display.DisplayManagerGlobal")
+        val instance = global.getMethod("getInstance").invoke(null)
+        val info = global.getMethod("getDisplayInfo", Int::class.javaPrimitiveType)
+            .invoke(instance, displayId)
+        info.javaClass.getField("layerStack").getInt(info)
+    } catch (e: Throwable) {
+        displayId
+    }
+
+    private fun setMirrorSurface(surface: Surface): Boolean {
+        mirrorDisplay?.let { vd ->
+            return try { vd.surface = surface; true } catch (e: Throwable) { false }
+        }
+        val token = mirrorToken ?: return false
+        return try {
+            val sc = Class.forName("android.view.SurfaceControl")
+            sc.getMethod("openTransaction").invoke(null)
+            try {
+                sc.getMethod("setDisplaySurface", IBinder::class.java, Surface::class.java)
+                    .invoke(null, token, surface)
+            } finally {
+                sc.getMethod("closeTransaction").invoke(null)
+            }
+            true
+        } catch (e: Throwable) {
+            Log.w(TAG, "Ikat ulang surface mirror gagal: ${e.message}")
+            false
+        }
+    }
+
+    private fun releaseOverlayInternal() {
+        try { mirrorDisplay?.release() } catch (e: Throwable) { }
+        mirrorDisplay = null
+        val token = mirrorToken
+        mirrorToken = null
+        if (token != null) {
+            try {
+                Class.forName("android.view.SurfaceControl")
+                    .getMethod("destroyDisplay", IBinder::class.java).invoke(null, token)
+            } catch (e: Throwable) {
+                Log.w(TAG, "destroyDisplay mirror gagal: ${e.message}")
+            }
+        }
+        if (overlayDisplayId >= 0 || overlayOriginal != null) restoreOverlaySetting()
+        overlayDisplayId = -1
+    }
+
+    private fun restoreOverlaySetting() {
+        val original = overlayOriginal ?: "null"
+        putGlobal(KEY_OVERLAY, original)
+        overlayOriginal = null
+    }
+
     override fun releaseVirtualDisplay() {
         releaseVirtualDisplayInternal()
     }
 
     private fun releaseVirtualDisplayInternal() {
+        releaseOverlayInternal()
         val service = idmService
         val callback = idmCallback
         if (service != null && callback != null) {
@@ -306,6 +517,8 @@ class PrivilegedService : IPrivilegedService.Stub {
     }
 
     override fun resizeVirtualDisplay(width: Int, height: Int, dpi: Int): Boolean {
+        // Overlay display tidak bisa di-resize di tempat: aplikasi membuat ulang.
+        if (overlayDisplayId >= 0) return false
         val service = idmService
         val callback = idmCallback
         if (service != null && callback != null) {
@@ -342,6 +555,7 @@ class PrivilegedService : IPrivilegedService.Stub {
     }
 
     override fun setDisplaySurface(surface: Surface): Boolean {
+        if (overlayDisplayId >= 0) return setMirrorSurface(surface)
         val service = idmService
         val callback = idmCallback
         if (service != null && callback != null) {
@@ -582,6 +796,9 @@ class PrivilegedService : IPrivilegedService.Stub {
         private const val KEY_DESKTOP = "force_desktop_mode_on_external_displays"
         private const val KEY_RESIZABLE = "force_resizable_activities"
         private const val INJECT_MODE_ASYNC = 0
+        private const val KEY_OVERLAY = "overlay_display_devices"
+        private const val OVERLAY_MARKER = "should_show_system_decorations"
+        private const val DISPLAY_TYPE_OVERLAY = 4
 
         // DisplayManager.VIRTUAL_DISPLAY_FLAG_* (nilai stabil platform).
         private const val FLAG_PUBLIC = 1 shl 0

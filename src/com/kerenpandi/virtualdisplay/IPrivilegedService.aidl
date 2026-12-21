@@ -78,4 +78,16 @@ interface IPrivilegedService {
 
     /** Diagnostik injeksi: "ok=<n> gagal=<n> terakhir=<true/false/belum>". */
     String inputDiagnostics() = 13;
+
+    /**
+     * Metode overlay display ala Dextop: nyalakan overlay display sistem
+     * (setting global overlay_display_devices, sama seperti opsi developer
+     * "Simulasi layar sekunder"), tunggu display "Overlay #N" muncul, lalu
+     * mirror isinya ke Surface host (SurfaceView). Jendela "Overlay #N"
+     * di layar utama ditutupi jendela overlay aksesibilitas aplikasi.
+     * Hasil sama dengan createVirtualDisplay: "ok:<id>:<flags>:<strategi>"
+     * atau "error:<pesan>". Dilepas lewat releaseVirtualDisplay (setting
+     * overlay_display_devices dipulihkan ke nilai asli).
+     */
+    String createOverlayDisplay(in Surface surface, int width, int height, int dpi) = 14;
 }

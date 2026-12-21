@@ -202,6 +202,12 @@ class SessionController(
 
     // Mode home: "system" = bawaan Android (default), "fallback" = cadangan aplikasi
     private var homeMode = "system"
+
+    // Metode display: "overlay" = overlay display + mirror ala Dextop
+    // (default di mode aksesibilitas), "virtual" = VirtualDisplay langsung.
+    private var displayMethod = "overlay"
+    private val displayMethodChips = mutableListOf<TextView>()
+    private var overlayFallbackReason: String? = null
     private var systemHomeCandidates: List<ComponentName> = emptyList()
     private var systemHomeStatus = "belum dideteksi"
     private var homeDetectReport = "-"
@@ -258,6 +264,7 @@ class SessionController(
         displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         safeModeManual = prefs.getBoolean("safe_mode_manual", false)
         homeMode = prefs.getString("home_mode", "system") ?: "system"
+        displayMethod = prefs.getString("display_method", "overlay") ?: "overlay"
         imeOriginal = prefs.getString("ime_original", null)
         imeSwapActive = prefs.getBoolean("ime_swap_active", false)
         if (imeSwapActive) {
@@ -315,9 +322,24 @@ class SessionController(
         if (activeController != null && activeController !== this) return
         if (isSessionActive) return
         if (!imeSwapActive && imeOriginal == null && guardOriginals == null &&
-            !prefs.contains("ime_hard_kb_original")
+            !prefs.contains("ime_hard_kb_original") &&
+            !prefs.getBoolean("overlay_display_active", false)
         ) return
         fun doRestore() {
+            if (prefs.getBoolean("overlay_display_active", false)) {
+                // Sisa overlay display sesi yang terputus: hapus hanya bila
+                // nilainya masih spek buatan kita.
+                ShizukuShell.run(arrayOf(
+                    "sh", "-c",
+                    "case \"$(settings get global overlay_display_devices)\" in " +
+                        "*should_show_system_decorations*) settings delete global overlay_display_devices;; esac",
+                )) {
+                    handler.post {
+                        prefs.edit().remove("overlay_display_active").apply()
+                        log("Sisa overlay display sesi sebelumnya dibersihkan.")
+                    }
+                }
+            }
             if (imeSwapActive || imeOriginal != null ||
                 prefs.contains("ime_hard_kb_original")
             ) restoreIme()
@@ -823,6 +845,33 @@ class SessionController(
             ).apply { topMargin = dp(8) }
         })
 
+        content.addView(sectionTitle("Metode display"))
+        content.addView(chipRow(
+            listOf("Overlay display (Dextop)", "VirtualDisplay langsung"), displayMethodChips,
+        ) { index ->
+            displayMethod = if (index == 0) "overlay" else "virtual"
+            prefs.edit().putString("display_method", displayMethod).apply()
+            refreshChips()
+            log(
+                "Metode display: ${if (displayMethod == "overlay") "overlay display ala Dextop" else "VirtualDisplay langsung"}" +
+                    (if (displayMethod == "overlay" && mode != Mode.OVERLAY) " (aktif hanya di mode overlay aksesibilitas)" else "") + ".",
+            )
+            if (displayId >= 0) recreateVirtualDisplay()
+            refreshInfo()
+        })
+        content.addView(text(
+            "Overlay display: seperti Dextop — Android membuat layar sekunder " +
+                "\"Overlay #1\" lalu isinya di-mirror ke sini, jendela kecilnya " +
+                "ditutup lapisan aksesibilitas. Launcher secondary bawaan paling " +
+                "mudah muncul. Bila gagal, otomatis pindah ke VirtualDisplay langsung.",
+            12.5f, C.textDim,
+        ).apply {
+            setLineSpacing(0f, 1.4f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        })
+
         content.addView(sectionTitle("Home layar virtual"))
         content.addView(chipRow(
             listOf("Bawaan Android", "Cadangan aplikasi"), homeModeChips,
@@ -1006,6 +1055,9 @@ class SessionController(
         presetChips.forEachIndexed { i, chip -> styleChip(chip, i == selectedPreset) }
         dpiChips.forEachIndexed { i, chip -> styleChip(chip, i == selectedDpi) }
         refreshHomeModeChips()
+        displayMethodChips.forEachIndexed { i, chip ->
+            styleChip(chip, (i == 0) == (displayMethod == "overlay"))
+        }
     }
 
     private fun refreshHomeModeChips() {
@@ -1047,6 +1099,12 @@ class SessionController(
             ) {
                 // Ukuran area atas berubah: resize display mengikuti 1:1,
                 // hanya bila ukuran benar-benar berubah.
+                if (isOverlayStrategy()) {
+                    // Overlay display tidak bisa di-resize di tempat.
+                    log("Area atas berubah ke $w×$h — overlay display dibuat ulang.")
+                    recreateVirtualDisplay()
+                    return
+                }
                 currentWidth = w
                 currentHeight = h
                 if (privilegedDisplay) {
@@ -1277,38 +1335,62 @@ class SessionController(
         val (width, height) = effectiveResolution()
         val dpi = dpiOptions[selectedDpi]
         surfaceView.holder.setFixedSize(width, height)
-        ShizukuShell.createVirtualDisplay(host, width, height, dpi) { result ->
-            handler.post {
-                if (gen != displayGeneration) {
-                    // Sudah dibatalkan/diganti: jangan tinggalkan display yatim.
-                    if (result.startsWith("ok:")) ShizukuShell.releaseVirtualDisplay()
-                    return@post
-                }
-                if (result.startsWith("ok:")) {
-                    val parts = result.split(":", limit = 4)
-                    displayId = parts.getOrNull(1)?.toIntOrNull() ?: -1
-                    displayFlags = parts.getOrNull(2)?.toIntOrNull() ?: 0
-                    displayStrategy = parts.getOrNull(3) ?: "privileged"
-                    privilegedDisplay = true
-                    decoratedTrustedDisplay =
-                        displayStrategy.contains("decorated") &&
-                            displayStrategy.contains("trusted")
-                    currentWidth = width
-                    currentHeight = height
-                    log(
-                        "Layar virtual hidup via Shizuku ($displayStrategy): " +
-                            "ID #$displayId, $width×$height @ $dpi dpi, flags=$displayFlags.",
-                    )
-                    onDisplayCreated(gen)
-                } else {
-                    log(
-                        "Display privileged gagal (${result.take(220)}), " +
-                            "fallback ke display buatan aplikasi.",
-                    )
-                    privilegedUpgradeFailed = true
-                    createAppDisplay(gen)
+        val useOverlay = displayMethod == "overlay" && mode == Mode.OVERLAY
+        if (useOverlay) {
+            log("Membuat overlay display ala Dextop ($width×$height @ $dpi dpi)…")
+            ShizukuShell.createOverlayDisplay(host, width, height, dpi) { result ->
+                handler.post {
+                    if (gen == displayGeneration && !result.startsWith("ok:")) {
+                        overlayFallbackReason = result.removePrefix("error:").take(160)
+                        log("Overlay display gagal (${result.take(220)}), pindah ke VirtualDisplay langsung.")
+                        ShizukuShell.createVirtualDisplay(host, width, height, dpi) { second ->
+                            handler.post { handlePrivilegedResult(gen, second, width, height, dpi) }
+                        }
+                        return@post
+                    }
+                    if (result.startsWith("ok:")) overlayFallbackReason = null
+                    handlePrivilegedResult(gen, result, width, height, dpi)
                 }
             }
+            return
+        }
+        ShizukuShell.createVirtualDisplay(host, width, height, dpi) { result ->
+            handler.post { handlePrivilegedResult(gen, result, width, height, dpi) }
+        }
+    }
+
+    private fun isOverlayStrategy(): Boolean = displayStrategy.startsWith("overlaydisplay")
+
+    private fun handlePrivilegedResult(gen: Int, result: String, width: Int, height: Int, dpi: Int) {
+        if (gen != displayGeneration) {
+            // Sudah dibatalkan/diganti: jangan tinggalkan display yatim.
+            if (result.startsWith("ok:")) ShizukuShell.releaseVirtualDisplay()
+            return
+        }
+        if (result.startsWith("ok:")) {
+            val parts = result.split(":", limit = 4)
+            displayId = parts.getOrNull(1)?.toIntOrNull() ?: -1
+            displayFlags = parts.getOrNull(2)?.toIntOrNull() ?: 0
+            displayStrategy = parts.getOrNull(3) ?: "privileged"
+            privilegedDisplay = true
+            decoratedTrustedDisplay =
+                displayStrategy.contains("decorated") &&
+                    displayStrategy.contains("trusted")
+            currentWidth = width
+            currentHeight = height
+            if (isOverlayStrategy()) prefs.edit().putBoolean("overlay_display_active", true).apply()
+            log(
+                "Layar virtual hidup via Shizuku ($displayStrategy): " +
+                    "ID #$displayId, $width×$height @ $dpi dpi, flags=$displayFlags.",
+            )
+            onDisplayCreated(gen)
+        } else {
+            log(
+                "Display privileged gagal (${result.take(220)}), " +
+                    "fallback ke display buatan aplikasi.",
+            )
+            privilegedUpgradeFailed = true
+            createAppDisplay(gen)
         }
     }
 
@@ -1445,6 +1527,7 @@ class SessionController(
         displayGeneration++
         creatingDisplay = false
         if (privilegedDisplay) ShizukuShell.releaseVirtualDisplay()
+        if (isOverlayStrategy()) prefs.edit().remove("overlay_display_active").apply()
         virtualDisplay?.release()
         virtualDisplay = null
         displayId = -1
@@ -1526,6 +1609,9 @@ class SessionController(
                     "Mode sesi: ${if (mode == Mode.OVERLAY) "overlay aksesibilitas" else "activity (fallback)"}\n" +
                     "Aksesibilitas: ${if (OverlayBridge.isAccessibilityEnabled(context)) "aktif" else "belum aktif"}" +
                     " (${OverlayBridge.overlayStatus})\n" +
+                    "Metode display: ${if (displayMethod == "overlay") "overlay display ala Dextop" else "VirtualDisplay langsung"}" +
+                    (if (displayMethod == "overlay" && mode != Mode.OVERLAY) " (butuh mode overlay aksesibilitas)" else "") +
+                    (overlayFallbackReason?.let { " — fallback: $it" } ?: "") + "\n" +
                     "Mode home: ${if (homeMode == "system") "bawaan Android" else "cadangan aplikasi"}\n" +
                     "Kandidat home bawaan: " +
                     "${systemHomeCandidates.joinToString(", ") { it.flattenToShortString() }.ifEmpty { "-" }}\n" +
