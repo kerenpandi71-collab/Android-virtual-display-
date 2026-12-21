@@ -805,6 +805,9 @@ class SessionController(
     }
 
     private fun buildNavBar(fullscreen: Boolean): View {
+        // Bar ringkas untuk lebar 360dp (720px @2x): semua tombol lebar
+        // tetap, indikator VD hanya titik kecil, tanpa teks status panjang
+        // yang terjepit. Total lebar tombol 332dp + padding 16dp < 360dp.
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -816,56 +819,66 @@ class SessionController(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
             )
         }
-        fun navButton(label: String, onClick: () -> Unit): TextView =
-            text(label, 19f, C.text, bold = true).apply {
-                gravity = Gravity.CENTER
-                isClickable = true
-                isFocusable = true
-                layoutParams = LinearLayout.LayoutParams(dp(38), ViewGroup.LayoutParams.MATCH_PARENT)
-                setOnClickListener { onClick() }
-            }
-        bar.addView(navButton("‹") { sendKeyEvent(4, "Back") })
-        bar.addView(navButton("○") { goHome(openDrawer = false) })
-        bar.addView(navButton("▢") { sendKeyEvent(187, "Recents") })
-        modeText = text("Mode uji lokal", 12f, C.textDim, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { marginStart = dp(6) }
-            maxLines = 2
+        fun navButton(
+            label: String,
+            widthDp: Int,
+            sizeSp: Float = 19f,
+            color: Int = C.text,
+            description: String,
+            onClick: () -> Unit,
+        ): TextView = text(label, sizeSp, color, bold = true).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            maxLines = 1
+            contentDescription = description
+            layoutParams = LinearLayout.LayoutParams(
+                dp(widthDp), ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setOnClickListener { onClick() }
+        }
+        bar.addView(navButton("‹", 40, description = "Back") {
+            sendKeyEvent(4, "Back")
+        })
+        bar.addView(navButton("○", 40, description = "Home") {
+            goHome(openDrawer = false)
+        })
+        bar.addView(navButton("▢", 40, description = "Recents") {
+            sendKeyEvent(187, "Recents")
+        })
+        // Indikator status VD: titik kecil saja; status lengkap ada di
+        // Pengaturan/log diagnosis.
+        modeText = text("●", 11f, C.textDim, bold = true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            contentDescription = "Status virtual display"
+            layoutParams = LinearLayout.LayoutParams(
+                dp(24), ViewGroup.LayoutParams.MATCH_PARENT,
+            )
         }
         bar.addView(modeText)
-        bar.addView(text("Aplikasi", 13f, C.text, bold = true).apply {
-            gravity = Gravity.CENTER
-            isClickable = true
-            setPadding(dp(8), dp(10), dp(8), dp(10))
-            setOnClickListener { goHome(openDrawer = true) }
+        // Ruang lentur di tengah agar tombol kanan menempel ke kanan
+        // tanpa menjepit tombol lain.
+        bar.addView(View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
-        bar.addView(text(
-            if (fullscreen) "BB" else "Full", 13f, C.text, bold = true,
-        ).apply {
-            gravity = Gravity.CENTER
-            isClickable = true
-            setPadding(dp(8), dp(10), dp(8), dp(10))
-            contentDescription = if (fullscreen) {
+        bar.addView(navButton(
+            "Aplikasi", 68, sizeSp = 13f, description = "Aplikasi",
+        ) { goHome(openDrawer = true) })
+        bar.addView(navButton(
+            if (fullscreen) "BB" else "Full", 46, sizeSp = 13f,
+            description = if (fullscreen) {
                 "Ganti ke mode BlackBerry"
             } else {
                 "Ganti ke mode Fullscreen"
-            }
-            setOnClickListener { switchDisplayMode() }
-        })
-        bar.addView(text("Pengaturan", 13f, C.text, bold = true).apply {
-            gravity = Gravity.CENTER
-            isClickable = true
-            setPadding(dp(8), dp(10), dp(8), dp(10))
-            setOnClickListener { openSettings() }
-        })
-        bar.addView(text(
-            "Keluar", 13f, C.red, bold = true,
-        ).apply {
-            gravity = Gravity.CENTER
-            isClickable = true
-            setPadding(dp(8), dp(10), dp(8), dp(10))
-            setOnClickListener { exitSession() }
-        })
+            },
+        ) { switchDisplayMode() })
+        bar.addView(navButton(
+            "⚙", 42, sizeSp = 18f, description = "Pengaturan",
+        ) { openSettings() })
+        bar.addView(navButton(
+            "✕", 42, sizeSp = 16f, color = C.red, description = "Keluar",
+        ) { exitSession() })
         return bar
     }
 
@@ -1353,10 +1366,11 @@ class SessionController(
 
     private fun refreshMode() {
         if (!::modeText.isInitialized) return
-        modeText.text = when {
-            typingToDisplay() -> "● VD aktif"
-            displayId >= 0 -> "● Uji lokal"
-            else -> "● Uji lokal"
+        modeText.text = "●"
+        modeText.contentDescription = when {
+            typingToDisplay() -> "Virtual display aktif"
+            displayId >= 0 -> "Mode uji lokal"
+            else -> "Virtual display belum aktif"
         }
         modeText.setTextColor(if (typingToDisplay()) C.green else C.textDim)
         if (::localCard.isInitialized) {
