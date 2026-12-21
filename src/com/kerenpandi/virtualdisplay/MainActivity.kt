@@ -174,6 +174,7 @@ class MainActivity : Activity() {
     // Mode home: "system" = bawaan Android (default), "fallback" = cadangan aplikasi
     private var homeMode = "system"
     private var systemHomeCandidates: List<ComponentName> = emptyList()
+    private var homeDetectReport = "-"
     private var systemHomeStatus = "belum dideteksi"
     private var homeTaskStatus = "belum dicek"
     private var launchedHomeComponent = "-"
@@ -1402,6 +1403,7 @@ class MainActivity : Activity() {
                     "Mode home: ${if (homeMode == "system") "bawaan Android" else "cadangan aplikasi"}\n" +
                     "Kandidat home bawaan: " +
                     "${systemHomeCandidates.joinToString(", ") { it.flattenToShortString() }.ifEmpty { "-" }}\n" +
+                    "Deteksi (Shizuku): $homeDetectReport\n" +
                     "Home bawaan: $systemHomeStatus\n" +
                     "Komponen home diluncurkan: $launchedHomeComponent\n" +
                     "Task home VD: $homeTaskStatus\n" +
@@ -1645,16 +1647,58 @@ class MainActivity : Activity() {
                 .thenByDescending { it.packageName == defaultLauncherPkg },
         )
         if (sorted.isNotEmpty()) return sorted
-        // Query kosong: komponen khusus display sekunder HyperOS baru.
-        val known = ComponentName(
-            "com.miui.home", "com.miui.home.launcher.SecondaryDisplayLauncher",
-        )
-        val exists = try {
-            pm.getActivityInfo(known, 0).enabled
-        } catch (e: Throwable) {
-            false
+        // Query kosong: cek komponen secondary-display launcher yang dikenal.
+        return KNOWN_SECONDARY_HOMES.filter { known ->
+            try { pm.getActivityInfo(known, 0).enabled } catch (e: Throwable) { false }
         }
-        return if (exists) listOf(known) else emptyList()
+    }
+
+    /**
+     * Deteksi lewat Shizuku (identitas shell melihat SEMUA paket, tanpa batas
+     * package visibility Android 11+): `cmd package query-activities` untuk
+     * MAIN+SECONDARY_HOME, lalu `resolve-activity` = pilihan sistem sendiri.
+     * Hasil digabung dengan deteksi lokal; pilihan sistem diutamakan.
+     */
+    private fun detectSystemHomeCandidatesShell(onResult: (List<ComponentName>) -> Unit) {
+        val local = detectSystemHomeCandidates()
+        if (!ShizukuShell.isReady()) { onResult(local); return }
+        val compRegex = Regex("([a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z0-9_]+)+)/([a-zA-Z0-9_.$]+)")
+        fun parse(out: String): List<ComponentName> = compRegex.findAll(out).mapNotNull { m ->
+            val pkg = m.groupValues[1]
+            var cls = m.groupValues[2]
+            if (cls.startsWith(".")) cls = pkg + cls
+            if (pkg == packageName || pkg == "android") null else ComponentName(pkg, cls)
+        }.distinct().toList()
+        ShizukuShell.run(arrayOf(
+            "cmd", "package", "resolve-activity", "--brief",
+            "-a", Intent.ACTION_MAIN, "-c", "android.intent.category.SECONDARY_HOME",
+        )) { resolved ->
+            ShizukuShell.run(arrayOf(
+                "cmd", "package", "query-activities", "--components",
+                "-a", Intent.ACTION_MAIN, "-c", "android.intent.category.SECONDARY_HOME",
+            )) { queried ->
+                val systemPick = parse(resolved.substringAfter('\n'))
+                val all = parse(queried.substringAfter('\n'))
+                val defaultPkg = try {
+                    packageManager.resolveActivity(
+                        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                        PackageManager.MATCH_DEFAULT_ONLY,
+                    )?.activityInfo?.packageName
+                } catch (e: Throwable) { null }
+                val merged = (systemPick + all + local).distinct().sortedWith(
+                    compareByDescending<ComponentName> { it in systemPick }
+                        .thenByDescending { it.packageName == defaultPkg }
+                        .thenByDescending { it.packageName == "com.miui.home" },
+                )
+                runOnUiThread {
+                    homeDetectReport = "sistem=" + systemPick.joinToString { it.flattenToShortString() }.ifEmpty { "-" } +
+                        " | semua=" + all.joinToString { it.flattenToShortString() }.ifEmpty { "-" } +
+                        " | lokal=" + local.joinToString { it.flattenToShortString() }.ifEmpty { "-" }
+                    log("Deteksi secondary home: $homeDetectReport")
+                    onResult(merged)
+                }
+            }
+        }
     }
 
     /**
@@ -1663,27 +1707,50 @@ class MainActivity : Activity() {
      * ditemukan atau null. Aman: kegagalan parse = null.
      */
     private fun checkHomeTask(onResult: (String?) -> Unit) {
+        if (systemHomeCandidates.isEmpty()) systemHomeCandidates = detectSystemHomeCandidates()
         val target = displayId
         if (target < 0 || !ShizukuShell.isReady()) {
             homeTaskStatus = "tidak bisa dicek (Shizuku belum siap)"
             onResult(null)
             return
         }
-        ShizukuShell.run(arrayOf("am", "stack", "list")) { result ->
+        // `am stack list` menaruh displayId di baris header root task dan komponen
+        // di baris task berikutnya — dulu dicek per baris, jadi home bawaan yang
+        // sudah jalan tidak pernah terdeteksi. Sekarang diparse per blok, lalu
+        // dicek ulang di `dumpsys activity activities` (bagian "Display #id").
+        ShizukuShell.run(arrayOf("am", "stack", "list")) { stackOut ->
+          ShizukuShell.run(arrayOf("dumpsys", "activity", "activities")) { dumpOut ->
             runOnUiThread {
+                val compRegex = Regex("([a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z0-9_]+)+)/([a-zA-Z0-9_.$]+)")
+                val homePkgs = systemHomeCandidates.map { it.packageName }.toSet()
+                fun pick(block: String, requireHomeHint: Boolean): String? {
+                    val hint = block.contains("type=home", true) || block.contains("mActivityType=home", true) ||
+                        block.contains("SECONDARY_HOME") || block.contains("SecondaryDisplay", true)
+                    for (m in compRegex.findAll(block)) {
+                        val pkg = m.groupValues[1]
+                        if (pkg == packageName || pkg == "android") continue
+                        if (pkg in homePkgs || (!requireHomeHint || hint) && block.contains("home", true)) {
+                            return "$pkg/${m.groupValues[2]}"
+                        }
+                    }
+                    return null
+                }
                 var found: String? = null
-                for (line in result.lineSequence()) {
-                    if (!line.contains("displayId=$target")) continue
-                    val isHome = line.contains("type=home", ignoreCase = true) ||
-                        systemHomeCandidates.any { line.contains(it.packageName) }
-                    if (!isHome) continue
-                    val match = Regex(
-                        "([a-zA-Z0-9_.]+)/([a-zA-Z0-9_.$]+)",
-                    ).find(line) ?: continue
-                    val comp = "${match.groupValues[1]}/${match.groupValues[2]}"
-                    if (match.groupValues[1] != packageName) {
-                        found = comp
-                        break
+                // a) am stack list, per blok root task
+                val blocks = stackOut.split(Regex("(?m)^(?=(Stack|RootTask) id=)"))
+                for (b in blocks) {
+                    val header = b.lineSequence().firstOrNull().orEmpty()
+                    if (!Regex("displayId=$target\\b").containsMatchIn(header)) continue
+                    found = pick(b, requireHomeHint = true)
+                    if (found != null) break
+                }
+                // b) dumpsys: bagian "Display #<id>" sampai display berikutnya
+                if (found == null) {
+                    val start = Regex("Display #$target\\b").find(dumpOut)?.range?.first ?: -1
+                    if (start >= 0) {
+                        val rest = dumpOut.substring(start + 1)
+                        val end = Regex("\\n\\s*Display #\\d+").find(rest)?.range?.first ?: rest.length
+                        found = pick(rest.substring(0, end), requireHomeHint = true)
                     }
                 }
                 homeTaskStatus = if (found != null) {
@@ -1693,6 +1760,7 @@ class MainActivity : Activity() {
                 }
                 onResult(found)
             }
+          }
         }
     }
 
@@ -1726,8 +1794,42 @@ class MainActivity : Activity() {
             )
             return
         }
-        systemHomeCandidates = detectSystemHomeCandidates()
-        val candidate = systemHomeCandidates.firstOrNull()
+        detectSystemHomeCandidatesShell { list ->
+            if (displayId != targetDisplay) return@detectSystemHomeCandidatesShell
+            systemHomeCandidates = list
+            launchSystemHome(openDrawer, targetDisplay, 0)
+        }
+    }
+
+    private fun launchSystemHome(openDrawer: Boolean, targetDisplay: Int, attempt: Int) {
+        val candidate = systemHomeCandidates.getOrNull(attempt)
+        if (candidate == null && ShizukuShell.isReady()) {
+            // Semua kandidat eksplisit gagal: biarkan sistem sendiri memilih
+            // secondary home (implicit intent, tanpa -n).
+            log("Kandidat eksplisit gagal; mencoba intent SECONDARY_HOME implisit ke display #$targetDisplay")
+            ShizukuShell.run(arrayOf(
+                "am", "start", "--display", targetDisplay.toString(),
+                "--activityType", "2", "--windowingMode", "1",
+                "-a", Intent.ACTION_MAIN, "-c", "android.intent.category.SECONDARY_HOME",
+                "-f", "0x10200000",
+            )) {
+                handler.postDelayed({
+                    if (displayId != targetDisplay) return@postDelayed
+                    checkHomeTask { found ->
+                        if (found != null) {
+                            systemHomeStatus = "home bawaan aktif (dipilih sistem): $found"
+                            launchedHomeComponent = found
+                            fallbackOffered = false
+                            refreshInfo()
+                        } else {
+                            offerFallbackHome("semua kandidat home bawaan gagal tampil di display #$targetDisplay " +
+                                "(${systemHomeCandidates.joinToString { it.flattenToShortString() }})")
+                        }
+                    }
+                }, 1600)
+            }
+            return
+        }
         if (candidate == null) {
             offerFallbackHome(
                 "home bawaan tidak ditemukan di perangkat ini " +
@@ -1753,11 +1855,9 @@ class MainActivity : Activity() {
                             toast("Drawer bawaan: geser ke atas di home bawaan bro.")
                         }
                     } else {
-                        offerFallbackHome(
-                            "home bawaan gagal tampil di display ini " +
-                                "(${candidate.flattenToShortString()} diluncurkan " +
-                                "tapi task home tidak ditemukan)",
-                        )
+                        log("Home ${candidate.flattenToShortString()} tidak muncul di display #$targetDisplay; coba kandidat berikutnya")
+                        launchSystemHome(openDrawer, targetDisplay, attempt + 1)
+                        return@checkHomeTask
                     }
                     refreshInfo()
                 }
@@ -2369,6 +2469,16 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        /** Secondary-display launcher yang dikenal (dicek bila query kosong). */
+        val KNOWN_SECONDARY_HOMES = listOf(
+            ComponentName("com.miui.home", "com.miui.home.launcher.SecondaryDisplayLauncher"),
+            ComponentName("com.miui.home", "com.miui.home.launcher.secondarydisplay.SecondaryDisplayLauncher"),
+            ComponentName("com.mi.android.globallauncher", "com.miui.home.launcher.SecondaryDisplayLauncher"),
+            ComponentName("com.android.launcher3", "com.android.launcher3.secondarydisplay.SecondaryDisplayLauncher"),
+            ComponentName("com.google.android.apps.nexuslauncher", "com.android.launcher3.secondarydisplay.SecondaryDisplayLauncher"),
+            ComponentName("com.sec.android.app.launcher", "com.android.launcher3.secondarydisplay.SecondaryDisplayLauncher"),
+        )
+
         private const val REQUEST_SHIZUKU_PERMISSION = 1001
         private const val META_SHIFT = 1 // KeyEvent.META_SHIFT_ON
 
