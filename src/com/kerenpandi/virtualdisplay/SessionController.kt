@@ -640,11 +640,22 @@ class SessionController(
                     val repeat = object : Runnable {
                         override fun run() {
                             swipeScroll(dxSign, dySign)
-                            handler.postDelayed(this, 380)
+                            // Interval mengikuti setelan kecepatan scroll;
+                            // dibaca ulang tiap guliran agar perubahan
+                            // slider langsung terasa.
+                            handler.postDelayed(
+                                this,
+                                ScrollSettings.read(prefs).repeatIntervalMs,
+                            )
                         }
                     }
                     repeatRunnable = repeat
-                    handler.postDelayed(repeat, 460)
+                    // Guliran pertama tidak langsung beruntun: beri jeda
+                    // lebih panjang sebelum pengulangan dimulai.
+                    handler.postDelayed(
+                        repeat,
+                        ScrollSettings.read(prefs).repeatInitialDelayMs,
+                    )
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -663,9 +674,15 @@ class SessionController(
 
     /**
      * Satu guliran sentuh halus di tengah virtual display: aliran
-     * MotionEvent jari (down -> move bertahap -> up, ±300ms) diinjeksikan
+     * MotionEvent jari (down -> move bertahap -> up) diinjeksikan
      * async ke display tujuan, persis seperti swipe jari pengguna.
      * Jari bergerak berlawanan arah konten yang ingin dilihat.
+     *
+     * Jarak + durasi mengikuti setelan Pengaturan > Scroll Tombol Arah
+     * ([ScrollSettings], dibaca ulang tiap guliran). Default v2.8.3
+     * jauh lebih pelan dari v2.8.2 yang terbukti kebablasan di HP
+     * pengguna: 20% tinggi / 28% lebar per ketuk, ±450ms, momentum
+     * akhir kecil (nol di setelan kecepatan rendah).
      */
     private fun swipeScroll(dxSign: Int, dySign: Int) {
         if (displayId < 0 || scrollInFlight) return
@@ -674,13 +691,15 @@ class SessionController(
             refreshShizuku()
             return
         }
+        val settings = ScrollSettings.read(prefs)
+        val durationMs = settings.durationMs
         val target = displayId
         val w = currentWidth.toFloat()
         val h = currentHeight.toFloat()
         val cx = w / 2f
         val cy = h / 2f
-        val distX = w * 0.52f
-        val distY = h * 0.42f
+        val distX = w * settings.horizontalPercent / 100f
+        val distY = h * settings.verticalPercent / 100f
         val startX = cx + dxSign * distX / 2f
         val endX = cx - dxSign * distX / 2f
         val startY = cy + dySign * distY / 2f
@@ -691,7 +710,8 @@ class SessionController(
                 arrayOf(
                     "input", "-d", target.toString(), "swipe",
                     startX.toInt().toString(), startY.toInt().toString(),
-                    endX.toInt().toString(), endY.toInt().toString(), "300",
+                    endX.toInt().toString(), endY.toInt().toString(),
+                    durationMs.toString(),
                 ),
                 "Scroll arah (fallback shell)", quiet = true,
             )
@@ -699,8 +719,9 @@ class SessionController(
         }
         scrollInFlight = true
         val downTime = SystemClock.uptimeMillis()
-        val steps = 18
-        val stepMs = 300L / steps
+        // ±60 langkah/detik agar gerakan halus di panel 60Hz.
+        val steps = (durationMs / 16L).toInt().coerceIn(10, 45)
+        val stepMs = durationMs / steps
         fun sendTouch(action: Int, x: Float, y: Float, eventTime: Long) {
             val props = arrayOf(MotionEvent.PointerProperties().apply {
                 id = 0
@@ -729,9 +750,13 @@ class SessionController(
         for (i in 1..steps) {
             handler.postDelayed({
                 val t = i.toFloat() / steps
-                // Akselerasi ringan di akhir agar ada momentum/fling
-                // seperti lemparan jari, bukan berhenti mati.
-                val p = 0.2f * t + 0.8f * t * t
+                // Kurva gerakan mengikuti setelan kecepatan: kecepatan
+                // rendah = melambat (ease-out) dan berhenti tepat di
+                // jarak yang diatur, tanpa fling bablas; kecepatan
+                // tinggi = akselerasi akhir seperti lemparan jari.
+                val easeOut = 1f - (1f - t) * (1f - t)
+                val fling = 0.2f * t + 0.8f * t * t
+                val p = easeOut + (fling - easeOut) * settings.momentum
                 val x = startX + (endX - startX) * p
                 val y = startY + (endY - startY) * p
                 if (i == steps) {
@@ -1435,6 +1460,7 @@ class SessionController(
                 "FPS UI utama (Choreographer): $uiFps (panel maks 60Hz)\n" +
                 "Input langsung async: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}" +
                 " ($inputDiagnostic)\n" +
+                "Scroll tombol arah: ${ScrollSettings.read(prefs).summary()}\n" +
                 "Aksesibilitas: ${if (OverlayBridge.isAccessibilityEnabled(context)) "aktif" else "belum aktif"}" +
                 " (${OverlayBridge.overlayStatus})\n" +
                 "Mode home: ${if (homeMode == "system") "bawaan Android" else "cadangan aplikasi"}\n" +
@@ -2680,11 +2706,21 @@ class SessionController(
         override fun onRightTap() = mouseClick(MotionEvent.BUTTON_SECONDARY)
 
         override fun onScroll(dx: Float, dy: Float) {
-            // Geser dua jari: scroll di posisi kursor.
+            // Geser dua jari: scroll di posisi kursor. Faktor jaraknya
+            // mengikuti setelan Scroll Tombol Arah (default = 1,0x)
+            // agar rasa scroll-nya konsisten: setelan jarak kecil =
+            // scroll dua jari ikut lebih pelan, tidak bablas.
+            val settings = ScrollSettings.read(prefs)
+            val factorX = (settings.horizontalPercent /
+                ScrollSettings.DEFAULT_HORIZONTAL.toFloat())
+                .coerceIn(0.25f, 2.2f)
+            val factorY = (settings.verticalPercent /
+                ScrollSettings.DEFAULT_VERTICAL.toFloat())
+                .coerceIn(0.25f, 2.2f)
             injectMouse(
                 MotionEvent.ACTION_SCROLL,
-                scrollX = dx / 48f,
-                scrollY = dy / 48f,
+                scrollX = dx / 48f * factorX,
+                scrollY = dy / 48f * factorY,
             )
         }
 

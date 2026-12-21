@@ -100,7 +100,10 @@ keyboard, diagnostik, tentang). Logika sesi ada di
   (tekan dua kali), lapisan alt (angka/simbol tercetak di tombol, tekan
   dua kali untuk kunci), tombol 123, panel sym, tekan lama untuk
   karakter alt, gelembung pratinjau karakter, haptic feedback, plus
-  **tombol arah ◀ ▲ ▼ ▶** (scroll sentuh seperti swipe jari Android, tekan lama = guliran berulang) dan
+  **tombol arah ◀ ▲ ▼ ▶** (scroll sentuh seperti swipe jari Android, tekan lama = guliran berulang;
+  jarak atas/bawah + kiri/kanan dan kecepatannya bisa diatur di
+  Pengaturan > Scroll Tombol Arah — default pelan 20%/28% layar per
+  ketuk ±450ms agar tidak kebablasan, ada tombol Reset Scroll) dan
   **trackpad virtual mouse** di bawahnya: kursor panah digambar overlay
   di atas layar virtual, geser satu jari menggerakkannya (hover mouse
   diinjeksikan async), ketuk = klik kiri, ketuk dua jari = klik kanan,

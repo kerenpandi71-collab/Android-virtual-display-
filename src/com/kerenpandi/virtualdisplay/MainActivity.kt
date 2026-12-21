@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -23,6 +24,7 @@ import android.widget.Button
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import rikka.shizuku.Shizuku
@@ -73,6 +75,12 @@ class MainActivity : Activity() {
     private lateinit var diagnosticsText: TextView
     private lateinit var diagLogText: TextView
     private var lastDiagLogShown: String? = null
+    private lateinit var scrollVerticalSlider: SeekBar
+    private lateinit var scrollVerticalValue: TextView
+    private lateinit var scrollHorizontalSlider: SeekBar
+    private lateinit var scrollHorizontalValue: TextView
+    private lateinit var scrollSpeedSlider: SeekBar
+    private lateinit var scrollSpeedValue: TextView
     private val displayModeChips = mutableListOf<TextView>()
     private val homeModeChips = mutableListOf<TextView>()
     private val presetChips = mutableListOf<TextView>()
@@ -307,6 +315,68 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Satu slider setelan scroll: label + nilai di kanan (merah),
+     * slider merah di bawahnya. [format] mengubah progress menjadi
+     * teks nilai; [onProgress] dipanggil hanya saat digeser pengguna.
+     */
+    private fun addScrollSlider(
+        content: LinearLayout,
+        label: String,
+        max: Int,
+        progress: Int,
+        format: (Int) -> String,
+        onProgress: (Int) -> Unit,
+    ): Pair<SeekBar, TextView> {
+        val value = text(format(progress), 14f, C.red, bold = true).apply {
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            )
+        }
+        content.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(18) }
+            addView(text(label, 14f, C.text, bold = true))
+            addView(value)
+        })
+        val slider = SeekBar(this).apply {
+            this.max = max
+            this.progress = progress
+            progressTintList = ColorStateList.valueOf(C.red)
+            thumbTintList = ColorStateList.valueOf(C.red)
+            progressBackgroundTintList = ColorStateList.valueOf(C.surfaceHigh)
+            minimumHeight = dp(48)
+            contentDescription = label
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
+            )
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?, progress: Int, fromUser: Boolean,
+                ) {
+                    value.text = format(progress)
+                    if (fromUser) onProgress(progress)
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    DiagLog.append(
+                        "Setelan scroll diubah: " +
+                            ScrollSettings.read(prefs).summary(),
+                    )
+                }
+            })
+        }
+        content.addView(slider)
+        return slider to value
+    }
+
     private fun showScreen(settings: Boolean) {
         showingSettings = settings
         setContentView(if (settings) buildSettingsUi() else buildHomeUi())
@@ -539,6 +609,101 @@ class MainActivity : Activity() {
                 "Fullscreen keyboard Android bawaanmu berjalan normal " +
                 "dan tidak diganti sama sekali.",
         ))
+
+        // Scroll Tombol Arah
+        content.addView(sectionTitle("Scroll Tombol Arah"))
+        content.addView(guideText(
+            "Atur guliran tombol ◀ ▲ ▼ ▶ di bawah trackpad biar " +
+                "nggak langsung bablas. Jarak = seberapa jauh konten " +
+                "bergeser tiap ketuk; kecepatan = seberapa singkat " +
+                "gulirannya (kecepatan rendah berhenti tepat di jarak " +
+                "yang diatur, tanpa momentum liar). Tekan lama tombol " +
+                "arah menggulir berulang mengikuti setelan ini, dan " +
+                "scroll dua jari trackpad ikut faktor jarak yang sama. " +
+                "Perubahan langsung tersimpan dan berlaku sesi " +
+                "berikutnya tanpa restart aplikasi.",
+        ).apply { (layoutParams as LinearLayout.LayoutParams).topMargin = 0 })
+        val scrollNow = ScrollSettings.read(prefs)
+        val percentRange = ScrollSettings.MAX_PERCENT - ScrollSettings.MIN_PERCENT
+        val (verticalSlider, verticalValue) = addScrollSlider(
+            content,
+            "Jarak scroll atas/bawah ▲▼",
+            percentRange,
+            scrollNow.verticalPercent - ScrollSettings.MIN_PERCENT,
+            { "${it + ScrollSettings.MIN_PERCENT}% layar / ketuk" },
+        ) { progress ->
+            ScrollSettings.save(
+                prefs,
+                ScrollSettings.read(prefs).copy(
+                    verticalPercent = progress + ScrollSettings.MIN_PERCENT,
+                ),
+            )
+        }
+        scrollVerticalSlider = verticalSlider
+        scrollVerticalValue = verticalValue
+        val (horizontalSlider, horizontalValue) = addScrollSlider(
+            content,
+            "Jarak scroll kiri/kanan ◀▶",
+            percentRange,
+            scrollNow.horizontalPercent - ScrollSettings.MIN_PERCENT,
+            { "${it + ScrollSettings.MIN_PERCENT}% layar / ketuk" },
+        ) { progress ->
+            ScrollSettings.save(
+                prefs,
+                ScrollSettings.read(prefs).copy(
+                    horizontalPercent = progress + ScrollSettings.MIN_PERCENT,
+                ),
+            )
+        }
+        scrollHorizontalSlider = horizontalSlider
+        scrollHorizontalValue = horizontalValue
+        val (speedSlider, speedValue) = addScrollSlider(
+            content,
+            "Kecepatan scroll",
+            100,
+            scrollNow.speed,
+            { speed ->
+                val label = when {
+                    speed <= 33 -> "Lambat"
+                    speed <= 66 -> "Sedang"
+                    else -> "Cepat"
+                }
+                "$label • ${700 - 5 * speed} ms"
+            },
+        ) { progress ->
+            ScrollSettings.save(
+                prefs,
+                ScrollSettings.read(prefs).copy(speed = progress),
+            )
+        }
+        scrollSpeedSlider = speedSlider
+        scrollSpeedValue = speedValue
+        content.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(text("◀ Lambat", 12f, C.textDim).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                )
+            })
+            addView(text("Cepat ▶", 12f, C.textDim))
+        })
+        content.addView(pillButton("Reset Scroll") {
+            val defaults = ScrollSettings.reset(prefs)
+            // Listener slider memperbarui label nilai saat progress
+            // diubah programatis; penyimpanan ulang tidak terjadi
+            // karena fromUser=false.
+            scrollVerticalSlider.progress =
+                defaults.verticalPercent - ScrollSettings.MIN_PERCENT
+            scrollHorizontalSlider.progress =
+                defaults.horizontalPercent - ScrollSettings.MIN_PERCENT
+            scrollSpeedSlider.progress = defaults.speed
+            DiagLog.append("Setelan scroll direset: ${defaults.summary()}")
+            toast(
+                "Scroll direset bro: atas/bawah " +
+                    "${defaults.verticalPercent}%, kiri/kanan " +
+                    "${defaults.horizontalPercent}%, kecepatan Sedang.",
+            )
+        }.apply { layoutParams = fullWidth(52, topMarginDp = 18) })
 
         // Diagnostik
         content.addView(sectionTitle("Diagnostik"))
