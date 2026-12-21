@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ikon vektor orisinal: dua layar tumpang tindih (display utama + virtual) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- layar belakang (virtual display) -->
+    <path
+        android:fillColor="#7FB0F7"
+        android:pathData="M34,26 h44 a8,8 0 0 1 8,8 v34 a8,8 0 0 1 -8,8 h-44 a8,8 0 0 1 -8,-8 v-34 a8,8 0 0 1 8,-8 z" />
+    <!-- layar depan (display utama) -->
+    <path
+        android:fillColor="#E3E6EE"
+        android:pathData="M26,40 h44 a8,8 0 0 1 8,8 v26 a8,8 0 0 1 -8,8 h-44 a8,8 0 0 1 -8,-8 v-26 a8,8 0 0 1 8,-8 z" />
+    <!-- titik status -->
+    <path
+        android:fillColor="#0F1115"
+        android:pathData="M48,54 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+</vector>

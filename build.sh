@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Build manual APK Virtual Display tanpa Gradle/AndroidX.
+# Kebutuhan: JDK 17, Android SDK (platform 34 + build-tools 34.0.0),
+# Kotlin compiler (kotlinc), curl + unzip untuk mengambil Shizuku API.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+export JAVA_HOME="${JAVA_HOME:-$HOME/workspace/.toolchain/jdk}"
+export PATH="$JAVA_HOME/bin:$PATH"
+SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/workspace/.toolchain/sdk}}"
+BT="$SDK/build-tools/34.0.0"
+ANDROID_JAR="$SDK/platforms/android-34/android.jar"
+OUT="${OUT:-$PWD/VirtualDisplay.apk}"
+KS_PASS="${KEYSTORE_PASS:-android}"
+SHIZUKU_VERSION="${SHIZUKU_VERSION:-13.1.5}"
+
+# Cari kotlinc: $KOTLINC_HOME, toolchain lokal, lalu PATH.
+if [ -n "${KOTLINC_HOME:-}" ]; then
+  KOTLINC="$KOTLINC_HOME/bin/kotlinc"
+  KOTLIN_STDLIB="$KOTLINC_HOME/lib/kotlin-stdlib.jar"
+elif [ -x "$HOME/workspace/.toolchain/kotlinc/bin/kotlinc" ]; then
+  KOTLINC="$HOME/workspace/.toolchain/kotlinc/bin/kotlinc"
+  KOTLIN_STDLIB="$HOME/workspace/.toolchain/kotlinc/lib/kotlin-stdlib.jar"
+else
+  KOTLINC="$(command -v kotlinc)"
+  KOTLIN_STDLIB="$(dirname "$(dirname "$KOTLINC")")/lib/kotlin-stdlib.jar"
+fi
+echo "kotlinc: $KOTLINC"
+echo "sdk: $SDK"
+
+rm -rf build
+mkdir -p build/gen build/gen-aidl build/classes build/dex build/deps "$(dirname "$OUT")"
+
+echo "== unduh Shizuku API $SHIZUKU_VERSION dari Maven Central =="
+for artifact in api provider aidl shared; do
+  aar="build/deps/shizuku-$artifact.aar"
+  curl -fsSL --retry 3 -o "$aar" \
+    "https://repo1.maven.org/maven2/dev/rikka/shizuku/$artifact/$SHIZUKU_VERSION/$artifact-$SHIZUKU_VERSION.aar"
+  mkdir -p "build/deps/$artifact"
+  unzip -q -o "$aar" -d "build/deps/$artifact"
+  test -f "build/deps/$artifact/classes.jar"
+done
+SHIZUKU_JARS="build/deps/api/classes.jar:build/deps/provider/classes.jar:build/deps/aidl/classes.jar:build/deps/shared/classes.jar"
+
+echo "== aapt2 compile =="
+"$BT/aapt2" compile --dir res -o build/compiled.zip
+
+echo "== aapt2 link =="
+"$BT/aapt2" link -o build/unsigned.apk \
+  -I "$ANDROID_JAR" \
+  --manifest AndroidManifest.xml \
+  --java build/gen \
+  --min-sdk-version 26 \
+  --target-sdk-version 34 \
+  build/compiled.zip
+
+echo "== aidl =="
+"$BT/aidl" -Isrc --out=build/gen-aidl \
+  src/com/kerenpandi/virtualdisplay/IPrivilegedService.aidl
+find build/gen-aidl -name '*.java'
+
+echo "== kotlinc =="
+find src -name '*.kt' > build/kotlin-sources.txt
+cat build/kotlin-sources.txt
+"$KOTLINC" \
+  -classpath "$ANDROID_JAR:$SHIZUKU_JARS" \
+  -jvm-target 1.8 \
+  -d build/classes \
+  @build/kotlin-sources.txt \
+  build/gen-aidl/com/kerenpandi/virtualdisplay/IPrivilegedService.java
+test -f build/classes/com/kerenpandi/virtualdisplay/MainActivity.class
+test -f build/classes/com/kerenpandi/virtualdisplay/PrivilegedService.class
+
+echo "== d8 =="
+jar cf build/classes.jar -C build/classes .
+"$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output build/dex \
+  build/classes.jar \
+  "$KOTLIN_STDLIB" \
+  build/deps/api/classes.jar \
+  build/deps/provider/classes.jar \
+  build/deps/aidl/classes.jar \
+  build/deps/shared/classes.jar
+test -f build/dex/classes.dex
+
+echo "== package dex =="
+(cd build/dex && zip -q -j ../unsigned.apk classes.dex)
+
+echo "== zipalign =="
+"$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+
+if [ ! -f keystore.jks ]; then
+  echo "== buat keystore lokal (tidak untuk di-commit) =="
+  keytool -genkeypair -keystore keystore.jks -alias virtualdisplay \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -storepass "$KS_PASS" -keypass "$KS_PASS" \
+    -dname "CN=Virtual Display, O=Keren Pandi, C=ID" >/dev/null 2>&1
+fi
+
+echo "== sign =="
+"$BT/apksigner" sign --ks keystore.jks --ks-key-alias virtualdisplay \
+  --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
+  --out "$OUT" build/aligned.apk
+
+echo "== verify =="
+"$BT/apksigner" verify --verbose --print-certs "$OUT" | head -5
+"$BT/zipalign" -c -v 4 "$OUT" | tail -2
+"$BT/aapt2" dump badging "$OUT" | head -8
+ls -lh "$OUT"
+echo "SELESAI: $OUT"

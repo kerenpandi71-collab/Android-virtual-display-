@@ -1,0 +1,15 @@
+# Build output
+build/
+*.apk
+*.aab
+
+# Signing — JANGAN PERNAH commit keystore
+keystore.jks
+*.jks
+*.keystore
+
+# Lokal
+local.properties
+.gradle/
+.idea/
+*.iml
