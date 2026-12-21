@@ -102,6 +102,8 @@ class SessionController(
         val height: Int,
         val auto: Boolean = false,
         val custom: Boolean = false,
+        /** Lancar Maksimal: VD 75% area tampil, upscale GPU sekali. */
+        val smoothMax: Boolean = false,
     )
 
     private val presets = listOf(
@@ -111,6 +113,9 @@ class SessionController(
         Preset("1080 × 1920", 1080, 1920),
         // Ukuran/DPI custom dibaca dari ResolutionSettings (Pengaturan).
         Preset("Custom", 0, 0, custom = true),
+        // Indeks 5 = SmoothModeSettings.MAX_PRESET_INDEX (internal,
+        // dipilih dari tombol Lancar Maksimal, bukan chip resolusi).
+        Preset("Lancar Maksimal", 0, 0, smoothMax = true),
     )
     private val dpiOptions = listOf(240, 320, 420, 160)
     private var selectedPreset = 0
@@ -317,7 +322,12 @@ class SessionController(
             (if (touchPredictionEnabled) "aktif" else "mati") +
             ", hover trackpad: " +
             (if (trackpadHoverEnabled) "aktif" else "mati") +
-            (if (SmoothModeSettings.isActive(prefs)) ", Mode Lancar aktif" else ""))
+            (when {
+                SmoothModeSettings.isMaxActive(prefs) ->
+                    ", Lancar Maksimal aktif (VD 75% area tampil)"
+                SmoothModeSettings.isActive(prefs) -> ", Mode Lancar aktif"
+                else -> ""
+            }))
         autoLaunchHome = true
         startVirtualDisplay()
     }
@@ -1299,7 +1309,9 @@ class SessionController(
             val custom = ResolutionSettings.read(prefs)
             return custom.width to custom.height
         }
-        if (!preset.auto) return preset.width to preset.height
+        if (!preset.auto && !preset.smoothMax) {
+            return preset.width to preset.height
+        }
         val viewW = if (::topFrame.isInitialized) {
             topFrame.width.takeIf { it > 0 } ?: 720
         } else {
@@ -1310,16 +1322,26 @@ class SessionController(
         } else {
             1042
         }
+        if (preset.smoothMax) {
+            // VD 75% area tampil: home/aplikasi render ~44% piksel
+            // lebih sedikit, mirror buffer = ukuran VD, SurfaceView
+            // upscale GPU sekali ke area tampil penuh.
+            val pct = SmoothModeSettings.MAX_SCALE_PERCENT
+            return (viewW * pct / 100).coerceAtLeast(1) to
+                (viewH * pct / 100).coerceAtLeast(1)
+        }
         return viewW to viewH
     }
 
-    /** DPI efektif: Custom memakai DPI custom, preset memakai chip DPI. */
-    private fun effectiveDpi(): Int =
-        if (presets[selectedPreset].custom) {
-            ResolutionSettings.read(prefs).dpi
-        } else {
-            dpiOptions[selectedDpi]
-        }
+    /**
+     * DPI efektif: Custom memakai DPI custom, Lancar Maksimal 240
+     * (320 × 75%, ukuran UI di VD tetap sama), preset lain chip DPI.
+     */
+    private fun effectiveDpi(): Int = when {
+        presets[selectedPreset].custom -> ResolutionSettings.read(prefs).dpi
+        presets[selectedPreset].smoothMax -> SmoothModeSettings.MAX_DPI
+        else -> dpiOptions[selectedDpi]
+    }
 
     /** Label resolusi terpilih untuk diagnostik/log, mis. "Custom 1440 × 810 @ 280 dpi". */
     private fun resolutionLabel(): String {
@@ -1596,7 +1618,8 @@ class SessionController(
         // SurfaceView). Koordinat VD tidak berubah, input tetap akurat.
         // Sesuai layar selalu 100% (1:1).
         renderScalePercent = RenderScaleSettings.effectivePercent(
-            prefs, presets[selectedPreset].auto,
+            prefs,
+            presets[selectedPreset].auto || presets[selectedPreset].smoothMax,
         )
         mirrorWidth = (rect.width * renderScalePercent / 100f)
             .roundToInt().coerceAtLeast(1)
@@ -1611,12 +1634,21 @@ class SessionController(
             .putInt("last_mirror_width", mirrorWidth)
             .putInt("last_mirror_height", mirrorHeight)
             .putInt("last_render_scale", renderScalePercent)
+            .putInt("last_host_width", rect.width.roundToInt())
+            .putInt("last_host_height", rect.height.roundToInt())
             .apply()
         log(
             "Membuat overlay display ala Dextop ($width\u00d7$height @ $dpi dpi, " +
                 "buffer mirror ${mirrorWidth}\u00d7$mirrorHeight " +
                 "skala render $renderScalePercent%, " +
-                "resolusi terpilih: ${resolutionLabel()})\u2026",
+                "area tampil ${rect.width.roundToInt()}\u00d7" +
+                "${rect.height.roundToInt()}" +
+                (if (presets[selectedPreset].smoothMax) {
+                    ", Lancar Maksimal VD 75% upscale GPU sekali"
+                } else {
+                    ""
+                }) +
+                ", resolusi terpilih: ${resolutionLabel()})\u2026",
         )
         ShizukuShell.createOverlayDisplay(
             host, width, height, dpi, mirrorWidth, mirrorHeight,
@@ -1928,18 +1960,23 @@ class SessionController(
                 "${if (isFullscreen()) "Fullscreen (keyboard bawaan normal)" else "BlackBerry (keyboard Android ditekan)"}\n" +
                 "Resolusi terpilih: ${resolutionLabel()}\n" +
                 "Resolusi VD aktual: $width \u00d7 $height" +
-                (if (presets[selectedPreset].auto) {
-                    " (host SurfaceView 1:1)\n"
-                } else {
-                    " (letterbox proporsional, tidak gepeng)\n"
+                (when {
+                    presets[selectedPreset].auto ->
+                        " (host SurfaceView 1:1)\n"
+                    presets[selectedPreset].smoothMax ->
+                        " (Lancar Maksimal 75% area tampil, " +
+                            "upscale GPU sekali)\n"
+                    else -> " (letterbox proporsional, tidak gepeng)\n"
                 }) +
                 "Kepadatan: ${effectiveDpi()} dpi\n" +
                 "Skala render mirror: " +
-                "${RenderScaleSettings.summary(RenderScaleSettings.effectivePercent(prefs, presets[selectedPreset].auto))}" +
-                (if (presets[selectedPreset].auto) {
-                    " (Sesuai layar selalu 100% 1:1)\n"
-                } else {
-                    "\n"
+                "${RenderScaleSettings.summary(RenderScaleSettings.effectivePercent(prefs, presets[selectedPreset].auto || presets[selectedPreset].smoothMax))}" +
+                (when {
+                    presets[selectedPreset].auto ->
+                        " (Sesuai layar selalu 100% 1:1)\n"
+                    presets[selectedPreset].smoothMax ->
+                        " (mirror = ukuran VD, upscale ke area tampil)\n"
+                    else -> "\n"
                 }) +
                 "FPS UI utama (sampling Choreographer): $uiFps (panel maks 60Hz)\n" +
                 "Performa: ${PerfStats.summary()}\n" +
@@ -2025,6 +2062,21 @@ class SessionController(
             "-"
         }
         val suffix = if (mirrorWidth > 0) "" else " (konfigurasi sesi terakhir)"
+        val hostW = if (::topFrame.isInitialized && topFrame.width > 0) {
+            topFrame.width
+        } else {
+            prefs.getInt("last_host_width", 0)
+        }
+        val hostH = if (::topFrame.isInitialized && topFrame.height > 0) {
+            topFrame.height
+        } else {
+            prefs.getInt("last_host_height", 0)
+        }
+        val upscale = if (hostW > 0 && lastMirrorW > 0) {
+            String.format(Locale.US, "%.2fx", hostW.toFloat() / lastMirrorW)
+        } else {
+            "-"
+        }
         return "GPU: jendela overlay HW-accelerated=" +
             (when (windowHw) {
                 true -> "YA"; false -> "TIDAK"; null -> "belum terukur"
@@ -2035,7 +2087,9 @@ class SessionController(
             "Jalur gambar: overlay display $vdW\u00d7$vdH -> mirror " +
             "${if (lastMirrorW > 0) "$lastMirrorW\u00d7$lastMirrorH" else "-"} " +
             "(skala render $lastScale%, buffer/VD $scale, scaling sekali) " +
-            "-> SurfaceView$suffix; vote SurfaceView 60Hz fixed-source" +
+            "-> SurfaceView area tampil " +
+            "${if (hostW > 0) "$hostW\u00d7$hostH" else "-"} " +
+            "(upscale $upscale)$suffix; vote SurfaceView 60Hz fixed-source" +
             (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 " seamless"
             } else {
@@ -3566,6 +3620,19 @@ class SessionController(
                 touchDownY = event.y
                 touchDownAt = System.currentTimeMillis()
                 view.parent?.requestDisallowInterceptTouchEvent(true)
+                // Minta MOVE dikirim tanpa batching vsync sistem:
+                // umur event sentuh->submit rata-rata 6,1 ms di log
+                // uji adalah batching bawaan Android (event ditahan
+                // sampai vsync berikutnya), bukan antrean kita —
+                // handler ini langsung menginjeksi tanpa antrean.
+                // Unbuffered dispatch memangkas penahanan itu;
+                // harga: event MOVE lebih sering, injeksi oneway
+                // kita terbukti 0,17 ms jadi sanggup.
+                try {
+                    view.requestUnbufferedDispatch(event)
+                } catch (e: Throwable) {
+                    // ROM menolak: batching bawaan tetap jalan.
+                }
                 resetTouchPrediction()
                 recordTouchSample(event)
             }

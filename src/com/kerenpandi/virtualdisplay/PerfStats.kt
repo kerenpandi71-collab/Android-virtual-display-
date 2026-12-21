@@ -181,7 +181,8 @@ object PerfStats {
             (if (touchAgeCount > 0) {
                 "; sentuh->submit rata-rata " +
                     "${"%.1f".format(touchAgeEmaMs)} ms maks " +
-                    "$touchAgeMaxMs ms (bukan latensi tampil)"
+                    "$touchAgeMaxMs ms (umur event: batching sistem, " +
+                    "unbuffered dispatch aktif; bukan latensi tampil)"
             } else {
                 ""
             }) +

@@ -755,6 +755,19 @@ class MainActivity : Activity() {
             toast("Mode Lancar aktif bro — mulai sesi berikutnya ya.")
             refresh()
         }.apply { layoutParams = fullWidth(52, topMarginDp = 12) })
+        content.addView(pillButton("Aktifkan Lancar Maksimal") {
+            SmoothModeSettings.applyMax(prefs)
+            DiagLog.append(
+                "Lancar Maksimal diaktifkan: VD 75% area tampil " +
+                    "(±540×712 BlackBerry / ±540×1238 Fullscreen), " +
+                    "DPI ${SmoothModeSettings.MAX_DPI}, mirror = " +
+                    "ukuran VD, upscale GPU sekali, prediksi sentuh " +
+                    "aktif, hover trackpad mati " +
+                    "(setelan sebelumnya disimpan).",
+            )
+            toast("Lancar Maksimal aktif bro — mulai sesi berikutnya ya.")
+            refresh()
+        }.apply { layoutParams = fullWidth(52, topMarginDp = 10) })
         smoothRestoreButton = pillButton("Kembali ke setelan sebelumnya") {
             if (SmoothModeSettings.restore(prefs)) {
                 DiagLog.append("Setelan sebelum Mode Lancar dikembalikan.")
@@ -767,10 +780,14 @@ class MainActivity : Activity() {
             "Mode Lancar mendekati layar native, bukan menyamai: " +
                 "mirror overlay display tetap satu komposisi ekstra " +
                 "(±1 frame) yang tidak bisa hilang pada metode ini. " +
-                "Resolusi Custom besar dan home/aplikasi yang berat " +
-                "di dalam layar virtual tetap lebih berat. Sesudah " +
-                "Mode Lancar kamu tetap bebas mengubah setelan manual " +
-                "di bawah.",
+                "Lancar Maksimal menyerang bottleneck berikutnya " +
+                "yang terbukti di log (frame home di layar virtual " +
+                "janky): layar virtual dibuat 75% area tampil " +
+                "dengan DPI disesuaikan agar ukuran UI tetap sama, " +
+                "jadi home/aplikasi render ~44% piksel lebih " +
+                "sedikit lalu di-upscale GPU sekali — lebih mulus, " +
+                "sedikit lebih buram. Sesudahnya kamu tetap bebas " +
+                "mengubah setelan manual di bawah.",
         ))
         content.addView(text("Prediksi sentuh geseran", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1286,7 +1303,9 @@ class MainActivity : Activity() {
         val base = SessionController.lastDiagnostics
         if (base.contains("GPU:") && base.contains("Jalur gambar:")) return base
         val preset = prefs.getInt("selected_preset", 0)
-        val scale = RenderScaleSettings.effectivePercent(prefs, preset == 0)
+        val scale = RenderScaleSettings.effectivePercent(
+            prefs, preset == 0 || preset == SmoothModeSettings.MAX_PRESET_INDEX,
+        )
         val vdW = prefs.getInt("last_vd_width", 0)
         val vdH = prefs.getInt("last_vd_height", 0)
         val mirrorW = prefs.getInt("last_mirror_width", 0)

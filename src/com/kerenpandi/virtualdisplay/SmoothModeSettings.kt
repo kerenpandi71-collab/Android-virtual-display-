@@ -42,6 +42,23 @@ object SmoothModeSettings {
     const val SMOOTH_DPI_INDEX = 1
     const val SMOOTH_DPI = 320
 
+    /**
+     * Lancar Maksimal: VD dibuat 75% dari area tampil (BlackBerry
+     * ±540×712, Fullscreen ±540×1238 di Redmi 12C) dengan DPI 240
+     * (320 × 75%) agar ukuran UI di dalam VD tetap sama, lalu
+     * di-upscale GPU sekali ke area tampil. Home/aplikasi render
+     * ~44% piksel lebih sedikit (0,75² = 0,5625) — menyerang
+     * bottleneck yang terbukti di log: frame home di VD janky
+     * (fps aktif 51, interval >25ms 41 dari 118) padahal sisi
+     * overlay bersih. Harga jujurnya: gambar sedikit lebih buram.
+     * Indeks preset internal 5 (bukan chip resolusi; dipilih dari
+     * tombol Lancar Maksimal, chip preset tidak ada yang menyala).
+     */
+    const val MAX_PRESET_INDEX = 5
+    const val MAX_DPI_INDEX = 0 // 240 dpi
+    const val MAX_DPI = 240
+    const val MAX_SCALE_PERCENT = 75
+
     fun touchPrediction(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(KEY_TOUCH_PREDICTION, false)
 
@@ -59,10 +76,18 @@ object SmoothModeSettings {
     fun hasSnapshot(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(SNAPSHOT_EXISTS, false)
 
-    /** true bila setelan sekarang persis kombinasi Mode Lancar. */
+    /** true bila setelan sekarang persis kombinasi Mode Lancar 1:1. */
     fun isActive(prefs: SharedPreferences): Boolean =
         prefs.getInt("selected_preset", 0) == 0 &&
             prefs.getInt("selected_dpi", 1) == SMOOTH_DPI_INDEX &&
+            RenderScaleSettings.read(prefs) == 100 &&
+            touchPrediction(prefs) &&
+            !trackpadHover(prefs)
+
+    /** true bila setelan sekarang persis kombinasi Lancar Maksimal. */
+    fun isMaxActive(prefs: SharedPreferences): Boolean =
+        prefs.getInt("selected_preset", 0) == MAX_PRESET_INDEX &&
+            prefs.getInt("selected_dpi", 1) == MAX_DPI_INDEX &&
             RenderScaleSettings.read(prefs) == 100 &&
             touchPrediction(prefs) &&
             !trackpadHover(prefs)
@@ -72,7 +97,12 @@ object SmoothModeSettings {
      * bila belum ada, agar ketuk berulang tidak menimpa setelan asli
      * pengguna dengan kombinasi Mode Lancar itu sendiri.
      */
-    fun apply(prefs: SharedPreferences) {
+    fun apply(prefs: SharedPreferences) = applyVariant(prefs, maximal = false)
+
+    /** Terapkan Lancar Maksimal (VD 75% area tampil, DPI 240). */
+    fun applyMax(prefs: SharedPreferences) = applyVariant(prefs, maximal = true)
+
+    private fun applyVariant(prefs: SharedPreferences, maximal: Boolean) {
         val editor = prefs.edit()
         if (!hasSnapshot(prefs)) {
             editor
@@ -84,8 +114,11 @@ object SmoothModeSettings {
                 .putBoolean(SNAP_HOVER, trackpadHover(prefs))
         }
         editor
-            .putInt("selected_preset", 0)
-            .putInt("selected_dpi", SMOOTH_DPI_INDEX)
+            .putInt("selected_preset", if (maximal) MAX_PRESET_INDEX else 0)
+            .putInt(
+                "selected_dpi",
+                if (maximal) MAX_DPI_INDEX else SMOOTH_DPI_INDEX,
+            )
             .putInt(RenderScaleSettings.KEY_PERCENT, 100)
             .putBoolean(KEY_TOUCH_PREDICTION, true)
             .putBoolean(KEY_TRACKPAD_HOVER, false)
@@ -114,15 +147,23 @@ object SmoothModeSettings {
         return true
     }
 
-    fun summary(prefs: SharedPreferences): String =
-        if (isActive(prefs)) {
+    fun summary(prefs: SharedPreferences): String = when {
+        isMaxActive(prefs) ->
+            "Lancar Maksimal AKTIF: layar virtual 75% area tampil " +
+                "(±540×712 BlackBerry / ±540×1238 Fullscreen), DPI " +
+                "$MAX_DPI agar ukuran UI tetap, upscale GPU sekali, " +
+                "prediksi sentuh aktif, hover trackpad mati. Lebih " +
+                "mulus, sedikit lebih buram."
+        isActive(prefs) ->
             "Mode Lancar AKTIF: Sesuai layar 1:1 tanpa scaling, " +
                 "skala render 100%, DPI $SMOOTH_DPI, prediksi sentuh " +
                 "aktif, hover trackpad mati."
-        } else {
-            "Sekali ketuk: Sesuai layar 1:1 tanpa scaling, skala " +
-                "render 100%, DPI $SMOOTH_DPI, prediksi sentuh aktif, " +
-                "hover trackpad mati. Setelanmu sekarang disimpan " +
-                "untuk dikembalikan."
-        }
+        else ->
+            "Mode Lancar: Sesuai layar 1:1 tajam tanpa scaling. " +
+                "Lancar Maksimal: layar virtual 75% area tampil " +
+                "(home render ~44% piksel lebih sedikit, lebih " +
+                "mulus, sedikit lebih buram). Keduanya prediksi " +
+                "sentuh aktif + hover trackpad mati, dan setelanmu " +
+                "sekarang disimpan untuk dikembalikan."
+    }
 }

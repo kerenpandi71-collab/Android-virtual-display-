@@ -58,6 +58,44 @@ Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
 keyboard, diagnostik, tentang). Logika sesi ada di
 `SessionController`, hanya dipakai host overlay.
 
+## v2.9.5 — Lancar Maksimal (VD 75% area tampil)
+
+Log Mode Lancar membuktikan sisi overlay bersih (jank UI 0/1091,
+GPU YA ter-attach, prediksi sentuh 370 event, submit 0,17 ms),
+tetapi frame home di VD janky: `com.kerenpandi.desktop` 120 frame,
+fps aktif 51, interval >25 ms 41, >50 ms 19 dari 118. Bottleneck
+tersisa adalah render home/aplikasi di VD pada 720x949.
+
+- **Lancar Maksimal** (tombol kedua di Pengaturan > Virtual
+  Display > Mode Lancar): VD dibuat **75% dari area tampil**
+  (BlackBerry ±540x712, Fullscreen ±540x1238 di Redmi 12C)
+  dengan **DPI 240** (320 x 75%) agar ukuran UI di dalam VD tetap
+  sama. Mirror buffer = ukuran VD, SurfaceView upscale GPU sekali
+  ke area tampil. Home/aplikasi render **~44% piksel lebih
+  sedikit** (0,75² = 0,5625). Prediksi sentuh aktif, hover
+  trackpad mati, sama seperti Mode Lancar. Pemetaan
+  sentuh/kursor/scroll tetap akurat ke koordinat VD kecil (rect
+  konten yang sama). Jujur: lebih mulus, sedikit lebih buram.
+- **Mode Lancar biasa (1:1 tajam) tetap ada**; pengguna memilih.
+  Ringkasan aktif membedakan keduanya, dan snapshot "Kembali ke
+  setelan sebelumnya" bekerja untuk kedua varian (ketuk varian
+  lain tidak menimpa snapshot asli).
+- Diagnostik Jalur gambar kini menampilkan resolusi VD vs area
+  tampil + faktor upscale; frame VD tetap mengukur paket home
+  yang benar-benar jalan.
+- **Sentuh->submit 6,1 ms ditelusuri**: itu umur event dari
+  **batching bawaan Android** (MOVE ditahan sampai vsync
+  berikutnya), bukan antrean aplikasi ini — handler sentuh
+  langsung menginjeksi tanpa antrean/throttle. Sekarang aplikasi
+  meminta **unbuffered dispatch** saat jari menyentuh
+  (`requestUnbufferedDispatch`) agar MOVE dikirim tanpa penahanan
+  batching itu; harga: event MOVE lebih sering, injeksi oneway
+  terbukti 0,17 ms jadi sanggup. Label diagnostik menyatakan ini
+  jujur (umur event, bukan latensi tampil).
+- Jujur: mirror tetap +1 komposisi (±1 frame); Lancar Maksimal
+  mengurangi beban render home, bukan menghilangkan mirror.
+  Panel maks 60 Hz, ADPF ditolak sistem pengguna.
+
 ## v2.9.4 — Mode Lancar (seperti native) + prediksi sentuh
 
 Log uji terbaru membuktikan sisi aplikasi ini sudah bersih: jendela
