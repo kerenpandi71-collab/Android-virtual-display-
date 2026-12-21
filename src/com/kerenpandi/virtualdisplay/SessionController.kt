@@ -357,9 +357,7 @@ class SessionController(
                 SmoothModeSettings.isActive(prefs) -> ", Mode Lancar aktif"
                 else -> ""
             }) +
-            (if (SmoothModeSettings.isAnyActive(prefs) &&
-                SmoothModeSettings.fastAnimation(prefs)
-            ) {
+            (if (SmoothModeSettings.fastAnimation(prefs)) {
                 ", animasi cepat saat sesi: aktif"
             } else {
                 ""
@@ -1875,6 +1873,11 @@ class SessionController(
                                     launchedHomeComponent = found
                                     goSystemHome(openDrawer)
                                 } else if (found != null) {
+                                    if (chosen != null) {
+                                        homeChoiceStatus =
+                                            "pilihan pengguna: " +
+                                                chosen.flattenToShortString()
+                                    }
                                     systemHomeStatus =
                                         "home bawaan dimulai sistem: $found"
                                     launchedHomeComponent = found
@@ -1946,10 +1949,14 @@ class SessionController(
     )
 
     private fun applyAnimationScalesIfNeeded() {
-        if (!SmoothModeSettings.isAnyActive(prefs) ||
-            !SmoothModeSettings.fastAnimation(prefs)
-        ) {
-            animScaleStatus = "tidak dipakai (bukan Mode Lancar/toggle mati)"
+        // Toggle adalah satu-satunya gerbang: aktivasi varian Lancar
+        // mana pun menyalakannya, dan ia tetap jalan walau pengguna
+        // mengubah toggle lain (hover/prediksi/skala) sesudahnya.
+        // Mati hanya bila pengguna sendiri mematikan toggle ini.
+        if (!SmoothModeSettings.fastAnimation(prefs)) {
+            animScaleStatus =
+                "tidak dipakai (toggle Animasi cepat mati di Pengaturan)"
+            log("Animasi cepat: toggle mati, skala animasi tidak diubah.")
             return
         }
         if (animScaleOriginals != null) {
@@ -2239,8 +2246,9 @@ class SessionController(
         // jatuh ke paket kita sendiri.
         detectSystemHomeCandidatesShell { list ->
             if (token != perfSessionToken) return@detectSystemHomeCandidatesShell
-            systemHomeCandidates = list
-            query(list.firstOrNull()?.packageName ?: pkg)
+            systemHomeCandidates =
+                orderedHomeCandidates(list, authoritative = true)
+            query(systemHomeCandidates.firstOrNull()?.packageName ?: pkg)
         }
     }
 
@@ -2556,6 +2564,7 @@ class SessionController(
      */
     private fun orderedHomeCandidates(
         candidates: List<ComponentName>,
+        authoritative: Boolean = false,
     ): List<ComponentName> {
         val chosen = HomeChoiceSettings.choice(prefs)
         if (chosen == null) {
@@ -2563,14 +2572,23 @@ class SessionController(
             return candidates
         }
         val (ordered, missing) = HomeChoiceSettings.order(prefs, candidates)
-        homeChoiceStatus = if (missing) {
-            "pilihan ${chosen.flattenToShortString()} tidak terdeteksi lagi; " +
-                "sesi ini fallback ke kandidat tersedia " +
-                "(pilihan tersimpan tetap, tidak diganti permanen)"
-        } else {
-            "pilihan pengguna: ${chosen.flattenToShortString()}"
+        // Deteksi lokal dibatasi package visibility (Taskbar tidak
+        // terlihat lokal di log v2.9.7) sehingga "missing" dari daftar
+        // lokal adalah fallback palsu. Hanya daftar hasil deteksi
+        // shell (authoritative) yang boleh menyatakan pilihan hilang.
+        homeChoiceStatus = when {
+            missing && authoritative ->
+                "pilihan ${chosen.flattenToShortString()} tidak terdeteksi lagi; " +
+                    "sesi ini fallback ke kandidat tersedia " +
+                    "(pilihan tersimpan tetap, tidak diganti permanen)"
+            missing ->
+                "pilihan pengguna: ${chosen.flattenToShortString()} " +
+                    "(menunggu deteksi shell)"
+            else -> "pilihan pengguna: ${chosen.flattenToShortString()}"
         }
-        if (missing) log("Home pilihan pengguna tidak terdeteksi: $homeChoiceStatus")
+        if (missing && authoritative) {
+            log("Home pilihan pengguna tidak terdeteksi: $homeChoiceStatus")
+        }
         return ordered
     }
 
@@ -2698,7 +2716,10 @@ class SessionController(
           ShizukuShell.run(arrayOf("dumpsys", "activity", "activities")) { dumpOut ->
             handler.post {
                 val compRegex = Regex("([a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z0-9_]+)+)/([a-zA-Z0-9_.$]+)")
-                val homePkgs = systemHomeCandidates.map { it.packageName }.toSet()
+                val homePkgs = (systemHomeCandidates.map { it.packageName } +
+                    listOfNotNull(
+                        HomeChoiceSettings.choice(prefs)?.packageName,
+                    )).toSet()
                 fun pick(block: String, requireHomeHint: Boolean): String? {
                     val hint = block.contains("type=home", true) || block.contains("mActivityType=home", true) ||
                         block.contains("SECONDARY_HOME") || block.contains("SecondaryDisplay", true)
@@ -2764,7 +2785,7 @@ class SessionController(
         val targetDisplay = displayId
         detectSystemHomeCandidatesShell { list ->
             if (displayId != targetDisplay) return@detectSystemHomeCandidatesShell
-            systemHomeCandidates = orderedHomeCandidates(list)
+            systemHomeCandidates = orderedHomeCandidates(list, authoritative = true)
             launchSystemHome(openDrawer, targetDisplay, 0)
         }
     }

@@ -123,29 +123,26 @@ object SmoothModeSettings {
     fun hasSnapshot(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(SNAPSHOT_EXISTS, false)
 
-    /** true bila setelan sekarang persis kombinasi Mode Lancar 1:1. */
+    // Deteksi varian HANYA dari preset+DPI varian itu. Dulu ikut
+    // mensyaratkan prediksi aktif + hover mati + skala 100%, sehingga
+    // pengguna yang menyalakan hover sesudah aktivasi (log v2.9.7:
+    // hover aktif) membuat varian tidak dikenali dan animasi cepat
+    // tidak pernah jalan. Toggle lain tidak boleh membatalkan varian.
+    /** true bila varian Mode Lancar 1:1 yang sedang dipilih. */
     fun isActive(prefs: SharedPreferences): Boolean =
-        prefs.getInt("selected_preset", 0) == 0 &&
-            prefs.getInt("selected_dpi", 1) == SMOOTH_DPI_INDEX &&
-            RenderScaleSettings.read(prefs) == 100 &&
-            touchPrediction(prefs) &&
-            !trackpadHover(prefs)
+        hasSnapshot(prefs) &&
+            prefs.getInt("selected_preset", 0) == 0 &&
+            prefs.getInt("selected_dpi", 1) == SMOOTH_DPI_INDEX
 
-    /** true bila setelan sekarang persis kombinasi Lancar Maksimal. */
+    /** true bila varian Lancar Maksimal yang sedang dipilih. */
     fun isMaxActive(prefs: SharedPreferences): Boolean =
         prefs.getInt("selected_preset", 0) == MAX_PRESET_INDEX &&
-            prefs.getInt("selected_dpi", 1) == MAX_DPI_INDEX &&
-            RenderScaleSettings.read(prefs) == 100 &&
-            touchPrediction(prefs) &&
-            !trackpadHover(prefs)
+            prefs.getInt("selected_dpi", 1) == MAX_DPI_INDEX
 
-    /** true bila setelan sekarang persis kombinasi Lancar Ekstrem. */
+    /** true bila varian Lancar Ekstrem yang sedang dipilih. */
     fun isExtremeActive(prefs: SharedPreferences): Boolean =
         prefs.getInt("selected_preset", 0) == EXTREME_PRESET_INDEX &&
-            prefs.getInt("selected_dpi", 1) == EXTREME_DPI_INDEX &&
-            RenderScaleSettings.read(prefs) == 100 &&
-            touchPrediction(prefs) &&
-            !trackpadHover(prefs)
+            prefs.getInt("selected_dpi", 1) == EXTREME_DPI_INDEX
 
     /** true bila salah satu varian Mode Lancar aktif. */
     fun isAnyActive(prefs: SharedPreferences): Boolean =

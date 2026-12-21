@@ -58,6 +58,28 @@ Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
 keyboard, diagnostik, tentang). Logika sesi ada di
 `SessionController`, hanya dipakai host overlay.
 
+## v2.9.8 — Perbaikan bug animasi cepat, rotasi, deteksi home
+
+Dari log uji v2.9.7 (Lancar Ekstrem aktif tapi masih berat):
+
+- **Animasi cepat tidak jalan**: deteksi varian Lancar dulu ikut
+  mensyaratkan hover mati + prediksi aktif + skala 100%, sehingga
+  menyalakan hover sesudah aktivasi membatalkan varian dan skala
+  animasi tidak pernah diturunkan. Sekarang varian dikenali dari
+  preset+DPI saja, dan gerbang animasi cepat hanya toggle-nya
+  sendiri (aktivasi varian mana pun menyalakannya; mati hanya bila
+  pengguna mematikannya sesudahnya). Status diagnostik menyebut
+  toggle mati secara akurat.
+- **Rotasi mengacaukan sesi**: memutar HP ke landscape di tengah
+  sesi membuat buffer mirror portrait tampil di area landscape
+  (upscale 2,29x, frame UI turun). Jendela overlay sekarang
+  mengunci orientasi portrait selama sesi, jadi VD/mirror/area
+  tampil/pemetaan sentuh tetap konsisten.
+- **Fallback home palsu**: pilihan home dinilai dari deteksi lokal
+  yang dibatasi package visibility sebelum deteksi shell jalan.
+  Sekarang hanya hasil deteksi shell yang boleh menyatakan pilihan
+  hilang; sebelumnya statusnya "menunggu deteksi shell".
+
 ## v2.9.7 — Diagnostik nyendat, Lancar Ekstrem, animasi cepat
 
 Pengguna masih merasakan berat/delay/nyendat, paling kerasa saat

@@ -1,6 +1,7 @@
 package com.kerenpandi.virtualdisplay
 
 import android.accessibilityservice.AccessibilityService
+import android.content.pm.ActivityInfo
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
@@ -151,6 +152,13 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
+            // Kunci portrait selama sesi: VD/mirror/area tampil dibuat
+            // portrait; rotasi HP di tengah sesi membuat buffer mirror
+            // portrait tampil di area landscape (log v2.9.7: upscale
+            // 2,29x, frame UI 52fps, terburuk 116ms) dan pemetaan
+            // sentuh kacau. Mengunci orientasi jendela overlay adalah
+            // jalur aman; sesi berikutnya tetap portrait seperti desain.
+            screenOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             softInputMode = if (fullscreen) {
                 // Mode Fullscreen: keyboard Android bawaan normal. IME
                 // yang menempel ke layar utama mengecilkan area VD lewat
@@ -181,7 +189,9 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
             OverlayBridge.overlayStatus = "overlay aktif menutupi layar"
             DiagLog.append(
                 "Overlay dimulai — mode " +
-                    if (fullscreen) "Fullscreen" else "BlackBerry",
+                    (if (fullscreen) "Fullscreen" else "BlackBerry") +
+                    " (orientasi dikunci portrait selama sesi agar " +
+                    "VD/mirror/sentuh tidak kacau saat HP diputar)",
             )
             session.attach()
             session.onHostResume()

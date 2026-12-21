@@ -987,12 +987,14 @@ class MainActivity : Activity() {
             refresh()
         })
         content.addView(guideText(
-            "Selama sesi Mode Lancar (semua varian) hidup, skala " +
+            "Selama sesi hidup dan toggle ini Aktif, skala " +
                 "animasi sistem diturunkan sementara ke 0,5 agar " +
                 "buka/pindah aplikasi terasa cepat tanpa " +
-                "menghilangkan umpan balik transisi. Nilai aslimu " +
-                "disimpan dan dipulihkan persis saat sesi berhenti. " +
-                "Default aktif di Mode Lancar.",
+                "menghilangkan umpan balik transisi. Mengaktifkan " +
+                "Mode Lancar varian mana pun (termasuk Ekstrem) " +
+                "menyalakan toggle ini; mati hanya bila kamu " +
+                "mematikannya sendiri sesudahnya. Nilai aslimu " +
+                "disimpan dan dipulihkan persis saat sesi berhenti.",
         ))
         content.addView(text("Hover trackpad", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
