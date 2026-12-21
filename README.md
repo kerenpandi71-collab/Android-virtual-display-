@@ -1,27 +1,42 @@
 # Virtual Display
 
 Aplikasi Android native (Kotlin, tanpa Flutter, tanpa root) yang membuat
-**layar virtual** (`VirtualDisplay`) langsung di dalam HP dan menampilkan
-pratinjau/mirror-nya di dalam aplikasi. Terinspirasi konsep desktop-mode
-Android secara umum (seperti Samsung DeX / proyek Dextop), tapi seluruh kode
-di repo ini ditulis orisinal.
+**layar virtual** (`VirtualDisplay`) langsung di dalam HP, dengan desain dua
+bagian terinspirasi Minimal OS + keyboard fisik BlackBerry:
+
+- **Atas (±63% layar):** layar virtual hitam minimalis aksen merah. Home
+  bawaannya menampilkan hari/tanggal asli bahasa Indonesia, agenda ringkas,
+  dan grid ikon garis (Catatan, Kalender, Jam, Tugas, Telepon, Pesan,
+  Kamera, Memo) yang membuka aplikasi terkait ke layar yang sama.
+- **Bawah (±37% termasuk bar navigasi tipis):** keyboard QWERTY gaya
+  BlackBerry buatan sendiri — 4 baris tombol sculpted ber-fret, label alt,
+  shift/caps lock, panel sym, tekan lama, haptic, animasi tekan halus.
+
+Proporsi dihitung dari ukuran jendela aktual (bobot layout), disesuaikan
+untuk Redmi 12C pemilik repo (720×1650, rasio 20,6:9): area atas ±63%,
+bagian bawah ±37%. Resolusi layar virtual default mengikuti aspek area atas
+(lebar 720, tinggi mengikuti rasio, ±720×1042 di Redmi 12C) supaya aplikasi
+di dalamnya tidak gepeng/terpotong. Seluruh kode di repo ini orisinal.
 
 Dengan bantuan **Shizuku**, aplikasi pihak ketiga bisa diluncurkan ke layar
-virtual itu dan sentuhan pada pratinjau diteruskan ke dalamnya — jadi HP bisa
-dipakai seperti desktop mini multi-jendela versi sederhana.
+virtual itu, ketikan keyboard dikirim ke aplikasi fokus di dalamnya
+(`input -d <id> keyevent/keycombination`), dan sentuhan pratinjau diteruskan.
 
 ## Fitur
 
 - **Buat / hentikan VirtualDisplay** lewat `DisplayManager.createVirtualDisplay`
   dengan `Surface` dari `TextureView`, tanpa root.
-- **Preset resolusi**: 1280×720, 1920×1080, 1600×900, 1080×1920 (portrait),
-  plus pilihan kepadatan **160 / 240 / 320 / 420 dpi**. Mengganti preset saat
-  display hidup akan membuat ulang display-nya.
-- **Pratinjau langsung** di dalam aplikasi dengan aspect ratio yang benar,
-  lengkap dengan badge resolusi, display ID, dan status.
-- **Activity demo bawaan** (jam berjalan + animasi + info display) yang bisa
-  diluncurkan ke virtual display untuk membuktikan display-nya hidup —
-  ini jalan **tanpa Shizuku**.
+- **Preset resolusi**: *Sesuai layar* (default, mengikuti aspek area atas),
+  1280×720, 1920×1080, 1080×1920 (portrait), plus kepadatan
+  **160 / 240 / 320 / 420 dpi** di menu Atur. Preset yang aspeknya beda
+  ditampilkan letterbox tanpa gepeng.
+- **Home demo gaya Minimal OS** yang otomatis diluncurkan ke layar virtual
+  saat aplikasi dibuka — jalan **tanpa Shizuku**.
+- **Keyboard BlackBerry**: shift sekali / caps lock (tekan dua kali),
+  lapisan alt (angka/simbol tercetak di tombol, tekan dua kali untuk kunci),
+  tombol 123, panel sym, tekan lama untuk karakter alt, gelembung pratinjau
+  karakter, haptic feedback. Tanpa Shizuku, ketikan masuk **kolom uji lokal**
+  (kartu putih) dengan indikator mode yang jelas.
 - **Pemilih aplikasi terinstall** (yang punya ikon peluncur, ada pencarian).
 - **Integrasi Shizuku API 13.1.5** (resmi, dari Maven Central):
   - Kartu status: *belum terinstall / belum jalan / izin belum diberikan /
@@ -31,15 +46,19 @@ dipakai seperti desktop mini multi-jendela versi sederhana.
     `am start --display <displayId> -n <komponen>` untuk meluncurkan aplikasi
     pihak ketiga ke virtual display. Output/error perintah ditampilkan apa
     adanya di catatan aplikasi.
+  - Ketikan keyboard dikirim sebagai `input -d <displayId> keyevent` dan
+    `keycombination` (shift) per tombol, antre berurutan agar tidak tertukar.
   - Sentuhan pratinjau diteruskan sebagai `input -d <displayId> tap/swipe`:
     tap, swipe, dan tekan-lama (swipe diam 600 ms), dengan pemetaan koordinat
     pratinjau → koordinat display.
-  - Tombol navigasi **Back / Home / Recents** untuk display itu lewat
-    `input -d <displayId> keyevent`.
+  - Tombol navigasi **Back / Home / Recents** di bar tipis antara layar dan
+    keyboard, lewat `input -d <displayId> keyevent`.
 - **Fallback tanpa Shizuku**: aplikasi tidak crash; virtual display + demo
   tetap jalan, peluncuran aplikasi pihak ketiga dicoba langsung dan kegagalan
   dilaporkan jujur di UI.
-- UI Material 3 gaya Google Pixel, dark mode, bahasa Indonesia.
+- UI hitam minimalis aksen merah gaya Minimal OS, fullscreen immersive, bahasa Indonesia.
+- **Izin sangat sempit**: hanya persetujuan Shizuku + `<queries>` intent peluncur.
+  Analisis lengkap izin yang dipakai/tidak dipakai ada di [docs/PERMISSIONS.md](docs/PERMISSIONS.md).
 
 ## Cara kerja singkat
 
@@ -70,14 +89,16 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
 
 ## Cara pakai
 
-1. Pilih preset resolusi dan DPI (mulai dari 1280×720 @ 240 dpi).
-2. Tekan **Buat Virtual Display**. Pratinjau aktif dan status menunjukkan
-   display ID.
-3. Tekan **Luncurkan Demo** untuk memastikan display hidup (jam berjalan di
-   pratinjau), atau **Pilih Aplikasi…** untuk meluncurkan aplikasi lain.
-4. Tap / swipe / tekan-lama langsung di area pratinjau; gunakan tombol
-   Back/Home/Recents di bawah pratinjau untuk navigasi.
-5. Tekan **Hentikan Virtual Display** untuk mematikan layar virtual.
+1. Buka aplikasi — layar virtual dibuat otomatis dan home demo muncul di
+   bagian atas.
+2. Nyalakan Shizuku + beri izin (menu **Atur**) agar ketikan dan aplikasi
+   pihak ketiga bisa masuk ke layar virtual. Indikator di bar navigasi
+   menunjukkan mode: **● VD aktif** atau **● Uji lokal**.
+3. Ketik dengan keyboard BlackBerry di bawah; tap/swipe langsung di area
+   layar virtual; navigasi Back/Home/Recents ada di bar tipis.
+4. Tombol **Aplikasi** untuk meluncurkan aplikasi lain ke layar virtual.
+5. Menu **Atur** untuk preset resolusi/DPI, status Shizuku, catatan, dan
+   menghentikan layar virtual.
 
 ## Batasan (jujur)
 
@@ -124,9 +145,12 @@ push ke `main` dan mengunggahnya sebagai artifact **VirtualDisplay-apk**.
 AndroidManifest.xml
 build.sh
 res/                        tema, ikon vektor
+docs/PERMISSIONS.md         analisis izin yang dipakai / tidak dipakai
 src/com/kerenpandi/virtualdisplay/
-  MainActivity.kt           UI, VirtualDisplay, pemilih aplikasi, Shizuku
-  DemoActivity.kt           activity demo di virtual display
+  MainActivity.kt           layout dua bagian, VirtualDisplay, pemilih aplikasi
+  KeyboardView.kt           keyboard QWERTY gaya BlackBerry (Canvas)
+  DemoActivity.kt           home gaya Minimal OS di virtual display
+  ShizukuShell.kt           pembantu bersama proses privileged Shizuku
   IPrivilegedService.aidl   antarmuka proses privileged Shizuku
   PrivilegedService.kt      UserService Shizuku (jalan sebagai shell)
 .github/workflows/build-apk.yml
@@ -140,4 +164,5 @@ Package: `com.kerenpandi.virtualdisplay` • minSdk 26 • targetSdk 34
   lewat `IInputManager.injectInputEvent` dari proses privileged.
 - Mode freeform multi-jendela dan workspace (simpan susunan aplikasi).
 - Dukungan keyboard/mouse fisik dan pemetaan tombol.
+- Shortcut keyboard ala BlackBerry (tekan lama huruf = buka aplikasi).
 - Preset resolusi kustom dan rotasi display.

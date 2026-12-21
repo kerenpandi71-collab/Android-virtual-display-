@@ -1,16 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Tema gelap gaya Google Pixel / Material 3 (tanpa AndroidX) -->
+    <!-- Tema hitam pekat gaya Minimal OS, fullscreen sampai tepi layar -->
     <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#0F1115</item>
-        <item name="android:colorBackground">#0F1115</item>
-        <item name="android:textColorPrimary">#E3E6EE</item>
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:colorBackground">#000000</item>
+        <item name="android:textColorPrimary">#FFFFFF</item>
         <item name="android:textColorSecondary">#A8AEC0</item>
-        <item name="android:colorPrimary">#A8C7FA</item>
-        <item name="android:colorAccent">#A8C7FA</item>
-        <item name="android:statusBarColor">#0F1115</item>
-        <item name="android:navigationBarColor">#0F1115</item>
+        <item name="android:colorPrimary">#E5484D</item>
+        <item name="android:colorAccent">#E5484D</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#08090A</item>
         <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
         <item name="android:fontFamily">sans</item>
     </style>
 </resources>
