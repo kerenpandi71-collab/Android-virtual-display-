@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kerenpandi.virtualdisplay"
-    android:versionCode="6"
-    android:versionName="2.3.0">
+    android:versionCode="7"
+    android:versionName="2.4.0">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -17,6 +17,19 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- Deteksi secondary home BAWAAN Android (default v2.4) -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.SECONDARY_HOME" />
+            <category android:name="android.intent.category.DEFAULT" />
+        </intent>
+        <!-- Deteksi launcher default pengguna (prioritas kandidat home) -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+            <category android:name="android.intent.category.DEFAULT" />
+        </intent>
+        <package android:name="com.miui.home" />
         <!-- Agar keberadaan aplikasi Shizuku bisa dideteksi -->
         <package android:name="moe.shizuku.privileged.api" />
         <!-- Ikon grid secondary home: aplikasi terkait yang bisa dibuka -->
@@ -82,20 +95,18 @@
             android:value="true" />
 
         <!--
-          Secondary home: lapisan desktop display sekunder, mengikuti cara
-          desktop display sistem (seperti Dextop). singleTask + taskAffinity
-          sendiri agar selalu satu task di bawah jendela aplikasi dan tombol
-          Home mengembalikannya ke depan tanpa task baru. Tema wallpaper
-          fullscreen: latar wallpaper sistem tembus di belakang widget
-          Minimal OS. Pada display trusted+decorated, WindowManager sendiri
-          yang memulai SECONDARY_HOME ini; MainActivity hanya meluncurkan
-          manual bila sistem tidak memulainya (fallback), jadi exported=true
-          dipertahankan untuk jalur shell/manual itu.
+          Home CADANGAN aplikasi (fallback eksplisit saja, v2.4).
+          Default secondary home sekarang BAWAAN Android pengguna
+          (HyperOS/MIUI Home): activity ini SENGAJA tidak lagi menyatakan
+          kategori SECONDARY_HOME agar resolver sistem tidak memilihnya.
+          Ia hanya diluncurkan sebagai komponen eksplisit bila pengguna
+          memilih mode cadangan atau home bawaan tidak ditemukan/gagal
+          dan pengguna menekan tombol fallback.
         -->
         <activity
             android:name=".SecondaryHomeActivity"
             android:exported="true"
-            android:label="Virtual Display Home"
+            android:label="Home Cadangan Virtual Display"
             android:launchMode="singleTask"
             android:taskAffinity="com.kerenpandi.virtualdisplay.secondaryhome"
             android:excludeFromRecents="true"
@@ -103,12 +114,26 @@
             android:hardwareAccelerated="true"
             android:theme="@android:style/Theme.Wallpaper.NoTitleBar.Fullscreen"
             android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode">
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" />
+
+        <!--
+          Keyboard BlackBerry sebagai IME sistem sungguhan. Tanpa ini,
+          aplikasi di virtual display yang memfokuskan kolom teks akan
+          memanggil IME default pengguna (Gboard/MIUI) yang mengganggu.
+          Selama VD aktif IME ini dijadikan aktif SEMENTARA lewat Shizuku
+          lalu IME asli pengguna dipulihkan persis saat VD berhenti.
+        -->
+        <service
+            android:name=".BlackBerryInputMethodService"
+            android:label="Keyboard BlackBerry"
+            android:exported="true"
+            android:permission="android.permission.BIND_INPUT_METHOD">
             <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.SECONDARY_HOME" />
-                <category android:name="android.intent.category.DEFAULT" />
+                <action android:name="android.view.InputMethod" />
             </intent-filter>
-        </activity>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/blackberry_input_method" />
+        </service>
     </application>
 </manifest>

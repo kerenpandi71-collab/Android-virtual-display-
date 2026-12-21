@@ -41,12 +41,12 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Secondary home (kategori SECONDARY_HOME): lapisan desktop virtual
- * display, mengikuti cara desktop display sistem (seperti Dextop, kode
- * orisinal). singleTask + taskAffinity sendiri + tema wallpaper fullscreen
- * membuatnya selalu di bawah jendela aplikasi; pada display
- * trusted+decorated WindowManager sendiri yang memulainya, MainActivity
- * hanya fallback manual. Wallpaper sistem tembus di belakang lapisan
+ * Home CADANGAN aplikasi (fallback eksplisit saja sejak v2.4; default
+ * secondary home adalah bawaan Android pengguna, activity ini tidak
+ * lagi menyatakan kategori SECONDARY_HOME). Lapisan desktop virtual
+ * display: singleTask + taskAffinity sendiri + tema wallpaper fullscreen
+ * membuatnya selalu di bawah jendela aplikasi. Wallpaper sistem tembus
+ * di belakang lapisan
  * Minimal OS gelap semi-transparan; jam/tanggal/agenda adalah widget
  * desktop, dock aplikasi cepat menempel di bawah area display.
  *

@@ -2,6 +2,7 @@ package com.kerenpandi.virtualdisplay
 
 import android.app.Activity
 import android.app.ActivityOptions
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,6 +17,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyCharacterMap
@@ -45,7 +47,7 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Virtual Display v2.3 — desain dua bagian gaya Minimal OS / BlackBerry,
+ * Virtual Display v2.4 — desain dua bagian gaya Minimal OS / BlackBerry,
  * mesin display mengikuti cara desktop display sistem (seperti Dextop,
  * kode orisinal):
  *
@@ -55,21 +57,26 @@ import kotlin.math.roundToInt
  *   TextureView+SurfaceTexture di v2.2 yang terasa lemot). Ukuran buffer
  *   persis piksel area atas (720×±1042 di Redmi 12C 720×1650) sehingga
  *   pemetaan sentuhan 1:1 dan tidak ada scaling.
- * - Di dalam layar virtual berjalan SecondaryHomeActivity (secondary home
- *   launcher): grid + drawer semua aplikasi. Aplikasi dibuka dari home itu
- *   secara fullscreen, bukan diluncurkan satu-satu dari sini. MainActivity
- *   hanya membuat display, pratinjau, keyboard, navigasi, dan pengaturan.
- * - Bar navigasi tipis: Back / Home (kembali ke secondary home) / Recents,
- *   indikator mode ketik, tombol Aplikasi (drawer di home) dan Atur.
- * - Bawah (±31% + bar navigasi tipis, total ±37%): keyboard QWERTY gaya BlackBerry buatan sendiri
- *   ([KeyboardView]). Ketikan dikirim ke aplikasi fokus di virtual display
- *   via injeksi InputEvent langsung Shizuku (fallback `input -d`); bila Shizuku
- *   belum siap, ketikan masuk kolom uji lokal.
+ * - Di dalam layar virtual berjalan secondary home BAWAAN Android pengguna
+ *   (HyperOS/MIUI Home, default v2.4): aplikasi dibuka dari home bawaan
+ *   itu, bukan diluncurkan satu-satu dari sini. Home buatan aplikasi
+ *   (SecondaryHomeActivity) hanya fallback eksplisit bila home bawaan
+ *   tidak ditemukan/gagal atau pengguna memilih mode cadangan di Atur.
+ * - Bar navigasi tipis: Back / Home (kembali ke home bawaan di VD) /
+ *   Recents, indikator mode ketik, tombol Aplikasi dan Atur.
+ * - Bawah (±31% + bar navigasi tipis, total ±37%): keyboard QWERTY gaya
+ *   BlackBerry ([KeyboardView]) yang juga IME sistem sungguhan
+ *   ([BlackBerryInputMethodService]). Selama VD aktif IME BlackBerry
+ *   dijadikan aktif sementara lewat Shizuku agar keyboard Android
+ *   pengguna tidak muncul menimpa saat kolom teks di VD fokus; IME asli
+ *   dipulihkan persis saat VD berhenti. Ketikan panel diteruskan lewat
+ *   InputConnection IME bila terhubung, selain itu injeksi InputEvent
+ *   langsung Shizuku; bila Shizuku belum siap, ketikan masuk uji lokal.
  *
  * Display dibuat proses privileged Shizuku lewat IDisplayManager sistem
  * (trusted + SHOW_SYSTEM_DECORATIONS) agar dikenal WindowManager/SystemUI
  * seperti secondary display sistem dan sistem sendiri memulai
- * SECONDARY_HOME di sana. Bila jalur itu gagal, fallback berurutan:
+ * SECONDARY_HOME bawaan di sana. Bila jalur itu gagal, fallback berurutan:
  * DisplayManager konteks shell + freeform guard + mode aman, lalu display
  * buatan aplikasi tanpa Shizuku.
  *
@@ -164,6 +171,26 @@ class MainActivity : Activity() {
     private var decoratedTrustedDisplay = false
     private var hostSurface: Surface? = null
 
+    // Mode home: "system" = bawaan Android (default), "fallback" = cadangan aplikasi
+    private var homeMode = "system"
+    private var systemHomeCandidates: List<ComponentName> = emptyList()
+    private var systemHomeStatus = "belum dideteksi"
+    private var homeTaskStatus = "belum dicek"
+    private var launchedHomeComponent = "-"
+    private var fallbackOffered = false
+    private lateinit var homeBanner: LinearLayout
+    private lateinit var homeBannerText: TextView
+    private val homeModeChips = mutableListOf<TextView>()
+    private lateinit var fallbackHomeButton: Button
+    private lateinit var imeSettingsButton: Button
+
+    // Penggantian IME sementara selama VD aktif
+    private var imeOriginal: String? = null
+    private var imeActiveNow = "-"
+    private var imeStatus = "belum diganti"
+    private var imeSwapActive = false
+    private var imeSwapInProgress = false
+
     private fun effectiveSafeMode(): Boolean = safeModeManual || safeModeAuto
 
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -201,6 +228,12 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         safeModeManual = prefs.getBoolean("safe_mode_manual", false)
+        homeMode = prefs.getString("home_mode", "system") ?: "system"
+        imeOriginal = prefs.getString("ime_original", null)
+        imeSwapActive = prefs.getBoolean("ime_swap_active", false)
+        if (imeSwapActive) {
+            imeStatus = "sisa sesi sebelumnya terdeteksi, akan dipulihkan"
+        }
         guardOriginals = prefs.getString("guard_originals", null)
         if (guardOriginals != null) {
             guardStatus = "sisa sesi sebelumnya terdeteksi, akan dipulihkan saat Shizuku siap"
@@ -256,6 +289,8 @@ class MainActivity : Activity() {
     }
 
     private fun hideSystemIme() {
+        // Jangan sembunyikan IME kita sendiri bila sedang aktif melayani VD.
+        if (currentDefaultIme() == ourImeComponent()) return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 window.insetsController?.hide(WindowInsets.Type.ime())
@@ -263,7 +298,7 @@ class MainActivity : Activity() {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
             imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
         } catch (e: Throwable) {
-            // Keyboard BlackBerry adalah panel aplikasi; IME sistem tidak dipakai.
+            // IME sistem pengguna disembunyikan dari activity kita saja.
         }
     }
 
@@ -367,6 +402,8 @@ class MainActivity : Activity() {
         topFrame.addView(localCard)
         settingsPanel = buildSettingsPanel()
         topFrame.addView(settingsPanel)
+        homeBanner = buildHomeBanner()
+        topFrame.addView(homeBanner)
         root.addView(topFrame)
 
         // ===== Bar navigasi tipis =====
@@ -378,6 +415,9 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 33f,
             )
             listener = keyboardListener
+            addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+                if (bottom - top > 0) ImeBridge.panelHeightPx = bottom - top
+            }
         }
         root.addView(keyboard)
         return root
@@ -485,6 +525,43 @@ class MainActivity : Activity() {
         return card
     }
 
+    /** Banner jujur bila home bawaan tidak ditemukan/gagal di VD. */
+    private fun buildHomeBanner(): LinearLayout {
+        val banner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(C.surface, 16, C.outline)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
+            ).apply { setMargins(dp(18), 0, dp(18), dp(18)) }
+        }
+        homeBannerText = text("", 14.5f, C.text).apply {
+            setLineSpacing(0f, 1.4f)
+        }
+        banner.addView(homeBannerText)
+        banner.addView(pillButton("Pakai home cadangan aplikasi", primary = true) {
+            fallbackOffered = false
+            goFallbackHome(openDrawer = false)
+            refreshInfo()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
+            ).apply { topMargin = dp(12) }
+        })
+        banner.addView(pillButton("Coba lagi home bawaan") {
+            fallbackOffered = false
+            goSystemHome(openDrawer = false)
+            refreshInfo()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
+            ).apply { topMargin = dp(8) }
+        })
+        return banner
+    }
+
     private fun buildNavBar(): View {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -504,7 +581,7 @@ class MainActivity : Activity() {
                 setOnClickListener { onClick() }
             }
         bar.addView(navButton("‹") { sendKeyEvent(4, "Back") })
-        bar.addView(navButton("○") { goSecondaryHome(openDrawer = false) })
+        bar.addView(navButton("○") { goHome(openDrawer = false) })
         bar.addView(navButton("▢") { sendKeyEvent(187, "Recents") })
         modeText = text("Mode uji lokal", 12f, C.textDim, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -516,7 +593,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             isClickable = true
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            setOnClickListener { goSecondaryHome(openDrawer = true) }
+            setOnClickListener { goHome(openDrawer = true) }
         })
         bar.addView(text("Atur", 13.5f, C.red, bold = true).apply {
             gravity = Gravity.CENTER
@@ -591,10 +668,10 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(10) }
         }
-        actionRow.addView(pillButton("Secondary Home") { goSecondaryHome(openDrawer = false) }.apply {
+        actionRow.addView(pillButton("Home") { goHome(openDrawer = false) }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginEnd = dp(6) }
         })
-        actionRow.addView(pillButton("Semua Aplikasi") { goSecondaryHome(openDrawer = true) }.apply {
+        actionRow.addView(pillButton("Semua Aplikasi") { goHome(openDrawer = true) }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginStart = dp(6) }
         })
         content.addView(actionRow)
@@ -611,9 +688,70 @@ class MainActivity : Activity() {
         }
         content.addView(safeModeButton)
         content.addView(text(
-            "Mode aman: hanya secondary home + keyboard, aplikasi pihak ketiga " +
+            "Mode aman: hanya home + keyboard, aplikasi pihak ketiga " +
                 "tidak dibuka. Otomatis aktif bila display decorated+trusted " +
                 "gagal dan freeform guard juga gagal disiapkan.",
+            12.5f, C.textDim,
+        ).apply {
+            setLineSpacing(0f, 1.4f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        })
+
+        content.addView(sectionTitle("Home layar virtual"))
+        content.addView(chipRow(
+            listOf("Bawaan Android", "Cadangan aplikasi"), homeModeChips,
+        ) { index ->
+            homeMode = if (index == 0) "system" else "fallback"
+            prefs.edit().putString("home_mode", homeMode).apply()
+            fallbackOffered = false
+            refreshHomeModeChips()
+            log("Mode home: ${if (homeMode == "system") "bawaan Android" else "cadangan aplikasi"}.")
+            if (displayId >= 0) goHome(openDrawer = false)
+            refreshInfo()
+        })
+        fallbackHomeButton = pillButton("Pakai home cadangan aplikasi") {
+            fallbackOffered = false
+            goFallbackHome(openDrawer = false)
+            refreshInfo()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50),
+            ).apply { topMargin = dp(10) }
+        }
+        content.addView(fallbackHomeButton)
+        content.addView(text(
+            "Default: secondary home bawaan Android-mu (HyperOS/MIUI Home) " +
+                "yang berjalan di layar virtual; aplikasi dibuka dari sana. " +
+                "Home cadangan aplikasi hanya dipakai bila kamu memilihnya " +
+                "atau home bawaan tidak ditemukan/gagal — tidak pernah " +
+                "diganti diam-diam.",
+            12.5f, C.textDim,
+        ).apply {
+            setLineSpacing(0f, 1.4f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        })
+
+        content.addView(sectionTitle("Keyboard BlackBerry (IME)"))
+        imeSettingsButton = pillButton("Pengaturan Keyboard Sistem") {
+            openImeSettings()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50),
+            )
+        }
+        content.addView(imeSettingsButton)
+        content.addView(text(
+            "Selama layar virtual aktif, Keyboard BlackBerry dijadikan " +
+                "keyboard aktif sementara agar keyboard Android-mu tidak " +
+                "muncul menimpa saat mengetik di aplikasi layar virtual. " +
+                "Saat layar virtual berhenti, keyboard aslimu dipulihkan " +
+                "persis. Bila penggantian otomatis ditolak HyperOS, aktifkan " +
+                "\u201cKeyboard BlackBerry\u201d manual sekali di pengaturan " +
+                "keyboard sistem lewat tombol di atas.",
             12.5f, C.textDim,
         ).apply {
             setLineSpacing(0f, 1.4f)
@@ -660,7 +798,7 @@ class MainActivity : Activity() {
                 "• Ketikan & sentuhan diteruskan apa adanya, async tanpa throttle, " +
                 "via Shizuku; fallback perintah shell hanya bila injeksi ditolak.\n" +
                 "• Sebagian aplikasi menolak display sekunder atau tampil hitam (DRM).\n" +
-                "• Aplikasi dibuka fullscreen dari secondary home di layar virtual; " +
+                "• Aplikasi dibuka fullscreen dari home bawaan Android di layar virtual; " +
                 "mode freeform sengaja dihindari (membuat SystemUI HyperOS crash).\n" +
                 "• Satu-satunya izin yang diminta aplikasi ini adalah persetujuan Shizuku.",
             13.5f, C.textDim,
@@ -672,7 +810,7 @@ class MainActivity : Activity() {
         }
         content.addView(logText)
         content.addView(text(
-            "Virtual Display v2.3 • SurfaceView + IDisplayManager • tanpa root",
+            "Virtual Display v2.4 • home bawaan + IME BlackBerry • tanpa root",
             12f, C.textDim,
         ).apply {
             gravity = Gravity.CENTER
@@ -743,6 +881,13 @@ class MainActivity : Activity() {
     private fun refreshChips() {
         presetChips.forEachIndexed { i, chip -> styleChip(chip, i == selectedPreset) }
         dpiChips.forEachIndexed { i, chip -> styleChip(chip, i == selectedDpi) }
+        refreshHomeModeChips()
+    }
+
+    private fun refreshHomeModeChips() {
+        homeModeChips.forEachIndexed { i, chip ->
+            styleChip(chip, (i == 0) == (homeMode == "system"))
+        }
     }
 
     private fun styleChip(chip: TextView, selected: Boolean) {
@@ -856,7 +1001,7 @@ class MainActivity : Activity() {
         if (displayId >= 0 && ShizukuShell.isReady()) {
             // Fokuskan secondary home dulu, beri jeda transisi selesai,
             // baru display lama dilepas dan yang baru dibuat.
-            goSecondaryHome(openDrawer = false)
+            goHome(openDrawer = false)
             val gen = displayGeneration
             handler.postDelayed({
                 if (gen != displayGeneration) return@postDelayed
@@ -909,6 +1054,14 @@ class MainActivity : Activity() {
      * hanya disiapkan sesudahnya bila strategi display jatuh ke fallback.
      */
     private fun restoreLeftoverGuardThenCreate(gen: Int) {
+        if (imeSwapActive && !imeSwapInProgress) {
+            // Sisa sesi sebelumnya: pulihkan IME asli pengguna dulu;
+            // penggantian sementara dilakukan lagi setelah VD hidup.
+            restoreIme {
+                if (gen == displayGeneration) restoreLeftoverGuardThenCreate(gen)
+            }
+            return
+        }
         val leftover = guardOriginals
         if (leftover != null && !guardActive) {
             log("Memulihkan setting freeform sisa sesi sebelumnya…")
@@ -1099,6 +1252,8 @@ class MainActivity : Activity() {
         pendingOpenDrawer = false
         val shouldLaunch = autoLaunchHome
         autoLaunchHome = false
+        // Selama VD aktif IME BlackBerry jadi aktif sementara.
+        activateBlackBerryIme()
         if (decoratedTrustedDisplay) {
             // Jalur sistem: freeform/desktop tidak dimatikan, mode aman mati.
             // WindowManager seharusnya memulai SECONDARY_HOME sendiri di
@@ -1110,11 +1265,30 @@ class MainActivity : Activity() {
             if (shouldLaunch) {
                 handler.postDelayed({
                     if (gen != displayGeneration) return@postDelayed
-                    if (DrawerBridge.homeDisplayId == displayId && !openDrawer) {
-                        log("Secondary home sudah dimulai sistem di display #$displayId.")
-                        refreshInfo()
-                    } else {
-                        goSecondaryHome(openDrawer)
+                    when {
+                        homeMode != "system" &&
+                            DrawerBridge.homeDisplayId == displayId && !openDrawer -> {
+                            log("Home cadangan sudah jalan di display #$displayId.")
+                            refreshInfo()
+                        }
+                        homeMode == "system" -> {
+                            // Beri kesempatan sistem memulai home bawaan
+                            // sendiri; cek task dulu, jangan duplikat.
+                            checkHomeTask { found ->
+                                if (gen != displayGeneration) return@checkHomeTask
+                                if (found != null) {
+                                    systemHomeStatus =
+                                        "home bawaan dimulai sistem: $found"
+                                    launchedHomeComponent = found
+                                    fallbackOffered = false
+                                    log("Home bawaan sudah dimulai sistem di display #$displayId: $found")
+                                    refreshInfo()
+                                } else {
+                                    goSystemHome(openDrawer)
+                                }
+                            }
+                        }
+                        else -> goHome(openDrawer)
                     }
                 }, 1200)
             }
@@ -1127,7 +1301,7 @@ class MainActivity : Activity() {
                 refreshInfo()
                 if (shouldLaunch && gen == displayGeneration) {
                     handler.postDelayed({
-                        if (gen == displayGeneration) goSecondaryHome(openDrawer)
+                        if (gen == displayGeneration) goHome(openDrawer)
                     }, 300)
                 }
             }
@@ -1137,7 +1311,7 @@ class MainActivity : Activity() {
             refreshInfo()
             if (shouldLaunch) {
                 handler.postDelayed({
-                    if (gen == displayGeneration) goSecondaryHome(openDrawer)
+                    if (gen == displayGeneration) goHome(openDrawer)
                 }, 400)
             }
         }
@@ -1163,7 +1337,8 @@ class MainActivity : Activity() {
             // Jangan lepas display selagi task bertransisi: kembali ke
             // secondary home dulu, jeda, baru lepas + pulihkan guard.
             stoppingDisplay = true
-            goSecondaryHome(openDrawer = false)
+            goHome(openDrawer = false)
+            restoreImeAfterStop()
             handler.postDelayed({
                 stoppingDisplay = false
                 releaseDisplayOnly()
@@ -1176,6 +1351,7 @@ class MainActivity : Activity() {
             return
         }
         releaseDisplayOnly()
+        restoreImeAfterStop()
         if (!silent) handler.postDelayed({ restoreGuardAfterStop() }, 350)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (wasRunning && !silent) log("Layar virtual dihentikan.")
@@ -1223,6 +1399,15 @@ class MainActivity : Activity() {
                     " ($inputDiagnostic)\n" +
                     "Mode aman: ${if (effectiveSafeMode()) "AKTIF" else "mati"}" +
                     " (manual=$safeModeManual, otomatis=$safeModeAuto)\n" +
+                    "Mode home: ${if (homeMode == "system") "bawaan Android" else "cadangan aplikasi"}\n" +
+                    "Kandidat home bawaan: " +
+                    "${systemHomeCandidates.joinToString(", ") { it.flattenToShortString() }.ifEmpty { "-" }}\n" +
+                    "Home bawaan: $systemHomeStatus\n" +
+                    "Komponen home diluncurkan: $launchedHomeComponent\n" +
+                    "Task home VD: $homeTaskStatus\n" +
+                    "IME asli pengguna: ${imeOriginal ?: "-"}\n" +
+                    "IME aktif sekarang: ${currentDefaultIme() ?: imeActiveNow}\n" +
+                    "IME BlackBerry: $imeStatus\n" +
                     "Freeform guard: $guardStatus\n" +
                     "Setting asli freeform|desktop|resizable: $settingsDiagnostic\n" +
                     "Display terdeteksi sistem: $displays"
@@ -1234,6 +1419,18 @@ class MainActivity : Activity() {
                 "Mode Aman Manual: mati (ketuk untuk aktifkan)"
             }
         }
+        if (::homeBanner.isInitialized) {
+            homeBanner.visibility =
+                if (fallbackOffered && alive) View.VISIBLE else View.GONE
+            if (fallbackOffered) {
+                homeBannerText.text =
+                    "Home bawaan Android tidak bisa dipakai di layar " +
+                    "virtual ini bro.\n$systemHomeStatus\n\n" +
+                    "Kamu bisa pakai home cadangan aplikasi, atau coba " +
+                    "lagi home bawaan. Detailnya ada di menu Atur."
+            }
+        }
+        refreshHomeModeChips()
         refreshMode()
     }
 
@@ -1274,7 +1471,7 @@ class MainActivity : Activity() {
                 "●  Shizuku belum terinstall", C.red,
                 "Install Shizuku dari Play Store / GitHub (moe.shizuku.privileged.api), " +
                     "lalu nyalakan lewat Wireless debugging. Tanpa Shizuku, layar virtual + " +
-                    "secondary home tetap jalan dan keyboard bisa dicoba di mode uji lokal.",
+                    "home cadangan tetap jalan dan keyboard bisa dicoba di mode uji lokal.",
                 "Shizuku Belum Ada",
             )
             ShizukuState.NOT_RUNNING -> arrayOf(
@@ -1287,7 +1484,7 @@ class MainActivity : Activity() {
             ShizukuState.NO_PERMISSION -> arrayOf(
                 "●  Shizuku jalan, izin belum diberikan", C.amber,
                 "Berikan izin agar aplikasi ini bisa memakai proses privileged Shizuku untuk " +
-                    "membuat layar virtual trusted dan meneruskan ketikan/sentuhan ke secondary home. " +
+                    "membuat layar virtual trusted, menjalankan home bawaan Android di sana, dan meneruskan ketikan/sentuhan. " +
                     "Ini satu-satunya izin yang diminta aplikasi ini.",
                 "Minta Izin Shizuku",
             )
@@ -1300,7 +1497,7 @@ class MainActivity : Activity() {
                 val uid = try { Shizuku.getUid() } catch (e: Throwable) { -1 }
                 arrayOf(
                     "●  Siap — proses privileged terhubung (uid $uid)", C.green,
-                    "Layar virtual trusted dibuat Shizuku; aplikasi dibuka fullscreen dari secondary home, ketikan + " +
+                    "Layar virtual trusted dibuat Shizuku; home bawaan Android berjalan di layar virtual, ketikan + " +
                         "sentuhan pratinjau diteruskan ke layar virtual.",
                     "Shizuku Siap ✓",
                 )
@@ -1393,22 +1590,179 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------ Peluncuran
 
     /**
-     * Satu-satunya peluncuran dari MainActivity: secondary home ke layar
-     * virtual, selalu fullscreen (windowingMode 1). Aplikasi lain dibuka
-     * dari drawer/grid di dalam secondary home itu, bukan dari sini.
-     * Tombol Aplikasi/Home cukup memfokuskan home (drawer terbuka/tertutup).
+     * Satu-satunya peluncuran dari MainActivity: home ke layar virtual.
+     * Default (v2.4) home BAWAAN Android pengguna; home cadangan aplikasi
+     * hanya bila mode cadangan dipilih. Aplikasi lain dibuka dari home
+     * itu, bukan diluncurkan satu-satu dari sini.
      */
-    private fun goSecondaryHome(openDrawer: Boolean) {
+    private fun goHome(openDrawer: Boolean) {
         showSettings(false)
         if (displayId < 0) {
             autoLaunchHome = true
             pendingOpenDrawer = openDrawer
             startVirtualDisplay()
-            toast("Menyiapkan layar virtual + secondary home…")
+            toast("Menyiapkan layar virtual + home…")
+            return
+        }
+        if (homeMode == "system") goSystemHome(openDrawer)
+        else goFallbackHome(openDrawer)
+    }
+
+    /**
+     * Deteksi kandidat secondary home bawaan di perangkat:
+     * query MAIN+SECONDARY_HOME+DEFAULT (package kita disaring),
+     * utamakan com.miui.home, lalu launcher default pengguna, lalu
+     * kandidat lain. Bila query kosong, cek komponen HyperOS yang
+     * diketahui keberadaannya secara eksplisit.
+     */
+    private fun detectSystemHomeCandidates(): List<ComponentName> {
+        val pm = packageManager
+        val intent = Intent(Intent.ACTION_MAIN)
+            .addCategory("android.intent.category.SECONDARY_HOME")
+            .addCategory(Intent.CATEGORY_DEFAULT)
+        val found = try {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+        } catch (e: Throwable) {
+            emptyList()
+        }.mapNotNull { info ->
+            val ai = info.activityInfo ?: return@mapNotNull null
+            if (ai.packageName == packageName || !ai.enabled) null
+            else ComponentName(ai.packageName, ai.name)
+        }.distinct()
+        val defaultLauncherPkg = try {
+            pm.resolveActivity(
+                Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    .addCategory(Intent.CATEGORY_DEFAULT),
+                PackageManager.MATCH_DEFAULT_ONLY,
+            )?.activityInfo?.packageName
+        } catch (e: Throwable) {
+            null
+        }
+        val sorted = found.sortedWith(
+            compareByDescending<ComponentName> { it.packageName == "com.miui.home" }
+                .thenByDescending { it.packageName == defaultLauncherPkg },
+        )
+        if (sorted.isNotEmpty()) return sorted
+        // Query kosong: komponen khusus display sekunder HyperOS baru.
+        val known = ComponentName(
+            "com.miui.home", "com.miui.home.launcher.SecondaryDisplayLauncher",
+        )
+        val exists = try {
+            pm.getActivityInfo(known, 0).enabled
+        } catch (e: Throwable) {
+            false
+        }
+        return if (exists) listOf(known) else emptyList()
+    }
+
+    /**
+     * Cek apakah sudah ada task home (bukan home cadangan kita) di VD,
+     * lewat `am stack list` proses privileged. Callback komponen yang
+     * ditemukan atau null. Aman: kegagalan parse = null.
+     */
+    private fun checkHomeTask(onResult: (String?) -> Unit) {
+        val target = displayId
+        if (target < 0 || !ShizukuShell.isReady()) {
+            homeTaskStatus = "tidak bisa dicek (Shizuku belum siap)"
+            onResult(null)
+            return
+        }
+        ShizukuShell.run(arrayOf("am", "stack", "list")) { result ->
+            runOnUiThread {
+                var found: String? = null
+                for (line in result.lineSequence()) {
+                    if (!line.contains("displayId=$target")) continue
+                    val isHome = line.contains("type=home", ignoreCase = true) ||
+                        systemHomeCandidates.any { line.contains(it.packageName) }
+                    if (!isHome) continue
+                    val match = Regex(
+                        "([a-zA-Z0-9_.]+)/([a-zA-Z0-9_.$]+)",
+                    ).find(line) ?: continue
+                    val comp = "${match.groupValues[1]}/${match.groupValues[2]}"
+                    if (match.groupValues[1] != packageName) {
+                        found = comp
+                        break
+                    }
+                }
+                homeTaskStatus = if (found != null) {
+                    "task home di display #$target: $found"
+                } else {
+                    "belum ada task home bawaan di display #$target"
+                }
+                onResult(found)
+            }
+        }
+    }
+
+    /** Home bawaan tidak ditemukan/gagal: jujur ke pengguna, tawarkan fallback. */
+    private fun offerFallbackHome(reason: String) {
+        systemHomeStatus = reason
+        fallbackOffered = true
+        log("Home bawaan: $reason")
+        toast("Home bawaan tidak bisa dipakai di display ini bro — cek banner/menu Atur.")
+        refreshInfo()
+    }
+
+    /**
+     * Luncurkan/fokuskan home bawaan Android ke VD sebagai activity type
+     * HOME fullscreen. Bila kandidat tidak ada atau peluncuran gagal dan
+     * task home tidak muncul, tawarkan home cadangan (tidak otomatis).
+     */
+    private fun goSystemHome(openDrawer: Boolean) {
+        showSettings(false)
+        if (displayId < 0) {
+            autoLaunchHome = true
+            pendingOpenDrawer = openDrawer
+            startVirtualDisplay()
             return
         }
         val targetDisplay = displayId
-        DrawerBridge.safeMode = effectiveSafeMode()
+        if (effectiveSafeMode()) {
+            offerFallbackHome(
+                "mode aman aktif (display fallback + guard gagal); " +
+                    "home bawaan tidak dipaksa agar SystemUI tidak crash",
+            )
+            return
+        }
+        systemHomeCandidates = detectSystemHomeCandidates()
+        val candidate = systemHomeCandidates.firstOrNull()
+        if (candidate == null) {
+            offerFallbackHome(
+                "home bawaan tidak ditemukan di perangkat ini " +
+                    "(tidak ada kandidat SECONDARY_HOME; " +
+                    "SecondaryDisplayLauncher HyperOS juga tidak ada)",
+            )
+            return
+        }
+        systemHomeStatus = "kandidat terdeteksi: " +
+            systemHomeCandidates.joinToString(", ") { it.flattenToShortString() }
+        launchedHomeComponent = candidate.flattenToShortString()
+        log("Meluncurkan home bawaan $launchedHomeComponent ke display #$targetDisplay…")
+        refreshInfo()
+        fun verifyLaunched() {
+            handler.postDelayed({
+                if (displayId != targetDisplay) return@postDelayed
+                checkHomeTask { found ->
+                    if (found != null) {
+                        systemHomeStatus = "home bawaan aktif: $found"
+                        launchedHomeComponent = found
+                        fallbackOffered = false
+                        if (openDrawer) {
+                            toast("Drawer bawaan: geser ke atas di home bawaan bro.")
+                        }
+                    } else {
+                        offerFallbackHome(
+                            "home bawaan gagal tampil di display ini " +
+                                "(${candidate.flattenToShortString()} diluncurkan " +
+                                "tapi task home tidak ditemukan)",
+                        )
+                    }
+                    refreshInfo()
+                }
+            }, 1600)
+        }
         if (ShizukuShell.isReady()) {
             fun homeCommand(activityType: Boolean): Array<String> {
                 val cmd = mutableListOf(
@@ -1421,6 +1775,70 @@ class MainActivity : Activity() {
                     "-a", Intent.ACTION_MAIN,
                     "-c", "android.intent.category.SECONDARY_HOME",
                     "-f", "0x10200000",
+                    "-n", candidate.flattenToString(),
+                ))
+                return cmd.toTypedArray()
+            }
+            ShizukuShell.run(homeCommand(true)) { result ->
+                if (!result.startsWith("exit=0")) {
+                    runPrivileged(
+                        homeCommand(false),
+                        "Home bawaan fullscreen ke display #$targetDisplay (fallback)",
+                        quiet = true,
+                    )
+                }
+                runOnUiThread { verifyLaunched() }
+            }
+            return
+        }
+        // Tanpa Shizuku: coba langsung (hanya berhasil bila exported).
+        try {
+            val intent = Intent(Intent.ACTION_MAIN)
+                .addCategory("android.intent.category.SECONDARY_HOME")
+                .setComponent(candidate)
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                )
+            val options = ActivityOptions.makeBasic()
+                .setLaunchDisplayId(targetDisplay)
+            startActivity(intent, options.toBundle())
+            verifyLaunched()
+        } catch (e: Exception) {
+            offerFallbackHome(
+                "home bawaan gagal diluncurkan tanpa Shizuku: " +
+                    "${e.javaClass.simpleName}: ${e.message}",
+            )
+        }
+    }
+
+    /**
+     * Home cadangan aplikasi: komponen eksplisit (bukan kandidat
+     * SECONDARY_HOME lagi), selalu fullscreen.
+     */
+    private fun goFallbackHome(openDrawer: Boolean) {
+        showSettings(false)
+        if (displayId < 0) {
+            autoLaunchHome = true
+            pendingOpenDrawer = openDrawer
+            startVirtualDisplay()
+            toast("Menyiapkan layar virtual + home cadangan…")
+            return
+        }
+        val targetDisplay = displayId
+        DrawerBridge.safeMode = effectiveSafeMode()
+        launchedHomeComponent = "$packageName/.SecondaryHomeActivity (cadangan)"
+        if (ShizukuShell.isReady()) {
+            fun homeCommand(activityType: Boolean): Array<String> {
+                val cmd = mutableListOf(
+                    "am", "start",
+                    "--display", targetDisplay.toString(),
+                    "--windowingMode", "1",
+                )
+                if (activityType) { cmd.add("--activityType"); cmd.add("2") }
+                cmd.addAll(listOf(
+                    "-a", Intent.ACTION_MAIN,
+                    "-f", "0x10200000",
                     "--ez", SecondaryHomeActivity.EXTRA_OPEN_DRAWER, openDrawer.toString(),
                     "--ez", SecondaryHomeActivity.EXTRA_SAFE_MODE, effectiveSafeMode().toString(),
                     "-n", "$packageName/${SecondaryHomeActivity::class.java.name}",
@@ -1429,19 +1847,16 @@ class MainActivity : Activity() {
             }
             ShizukuShell.run(homeCommand(true)) { result ->
                 if (!result.startsWith("exit=0")) {
-                    // Shell lama/HyperOS menolak --activityType: fallback aman.
                     runPrivileged(
                         homeCommand(false),
-                        "Secondary home fullscreen ke display #$targetDisplay (fallback)",
+                        "Home cadangan fullscreen ke display #$targetDisplay (fallback)",
                         quiet = true,
                     )
                 }
             }
             return
         }
-        // Tanpa Shizuku: coba langsung (home adalah activity sendiri).
         val intent = Intent(Intent.ACTION_MAIN)
-            .addCategory("android.intent.category.SECONDARY_HOME")
             .setClass(this, SecondaryHomeActivity::class.java)
             .putExtra(SecondaryHomeActivity.EXTRA_OPEN_DRAWER, openDrawer)
             .putExtra(SecondaryHomeActivity.EXTRA_SAFE_MODE, effectiveSafeMode())
@@ -1459,11 +1874,205 @@ class MainActivity : Activity() {
         }
         try {
             startActivity(intent, options.toBundle())
-            log("Secondary home diluncurkan ke display #$targetDisplay (tanpa Shizuku).")
+            log("Home cadangan diluncurkan ke display #$targetDisplay (tanpa Shizuku).")
         } catch (e: Exception) {
-            log("Gagal meluncurkan secondary home: ${e.javaClass.simpleName}: ${e.message}")
-            toast("Gagal membuka secondary home: ${e.message}")
+            log("Gagal meluncurkan home cadangan: ${e.javaClass.simpleName}: ${e.message}")
+            toast("Gagal membuka home cadangan: ${e.message}")
         }
+    }
+
+    // ------------------------------------------- IME BlackBerry sementara
+
+    private fun ourImeComponent(): String =
+        "$packageName/${BlackBerryInputMethodService::class.java.name}"
+
+    private fun currentDefaultIme(): String? = try {
+        Settings.Secure.getString(
+            contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD,
+        )
+    } catch (e: Throwable) {
+        null
+    }
+
+    private fun openImeSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+        } catch (e: Exception) {
+            toast("Pengaturan keyboard tidak bisa dibuka: ${e.message}")
+        }
+    }
+
+    /**
+     * Jadikan IME BlackBerry aktif SEMENTARA selama VD hidup: simpan IME
+     * asli persis (persist), ime enable + ime set via Shizuku, verifikasi.
+     * Gagal -> fallback show_ime_with_hard_keyboard=0 sementara + panduan
+     * manual. Status selalu terlihat di menu Atur.
+     */
+    private fun activateBlackBerryIme() {
+        imeActiveNow = currentDefaultIme() ?: "-"
+        if (!ShizukuShell.isReady() || imeSwapInProgress) {
+            if (!ShizukuShell.isReady()) {
+                imeStatus = "menunggu Shizuku untuk mengganti IME sementara"
+            }
+            refreshInfo()
+            return
+        }
+        if (imeSwapActive && imeActiveNow == ourImeComponent()) {
+            imeStatus = "aktif sementara (IME asli tersimpan: ${imeOriginal ?: "-"})"
+            refreshInfo()
+            return
+        }
+        imeSwapInProgress = true
+        ShizukuShell.run(
+            arrayOf("settings", "get", "secure", "default_input_method"),
+        ) { getResult ->
+            runOnUiThread {
+                val current = getResult.substringAfter('\n', "").trim()
+                    .takeIf { it.isNotEmpty() && it != "null" }
+                if (current != null && current != ourImeComponent()) {
+                    imeOriginal = current
+                }
+                // Persist sebelum mengubah apa pun, agar bisa dipulihkan
+                // walau aplikasi terbunuh di tengah sesi.
+                prefs.edit()
+                    .putString("ime_original", imeOriginal)
+                    .putBoolean("ime_swap_active", true)
+                    .apply()
+                imeSwapActive = true
+                ShizukuShell.run(
+                    arrayOf("ime", "enable", ourImeComponent()),
+                ) { enableResult ->
+                    ShizukuShell.run(
+                        arrayOf("ime", "set", ourImeComponent()),
+                    ) { setResult ->
+                        runOnUiThread {
+                            imeSwapInProgress = false
+                            imeActiveNow = currentDefaultIme() ?: "-"
+                            if (imeActiveNow == ourImeComponent()) {
+                                imeStatus = "aktif sementara; IME asli " +
+                                    "(${imeOriginal ?: "-"}) dipulihkan saat VD berhenti"
+                                log("IME BlackBerry aktif sementara. IME asli: ${imeOriginal ?: "-"}")
+                            } else {
+                                imeStatus = "penggantian otomatis ditolak " +
+                                    "(enable: ${enableResult.lineSequence().firstOrNull()}, " +
+                                    "set: ${setResult.lineSequence().firstOrNull()}); " +
+                                    "aktifkan manual di Pengaturan Keyboard Sistem"
+                                log("ime enable/set ditolak HyperOS, fallback penekanan IME.")
+                                suppressSystemImeFallback()
+                            }
+                            refreshInfo()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Fallback bila ime set ditolak: matikan show_ime_with_hard_keyboard
+     * sementara (simpan+pulihkan nilai asli) agar IME sistem tidak
+     * muncul di atas ketikan hardware/keyevent BlackBerry.
+     */
+    private fun suppressSystemImeFallback() {
+        if (!ShizukuShell.isReady()) return
+        ShizukuShell.run(
+            arrayOf("settings", "get", "secure", "show_ime_with_hard_keyboard"),
+        ) { getResult ->
+            runOnUiThread {
+                val current = getResult.substringAfter('\n', "").trim()
+                if (!prefs.contains("ime_hard_kb_original")) {
+                    prefs.edit()
+                        .putString("ime_hard_kb_original", current)
+                        .apply()
+                }
+                ShizukuShell.run(
+                    arrayOf(
+                        "settings", "put", "secure",
+                        "show_ime_with_hard_keyboard", "0",
+                    ),
+                ) { putResult ->
+                    runOnUiThread {
+                        if (putResult.startsWith("exit=0")) {
+                            imeStatus += "; show_ime_with_hard_keyboard=0 sementara"
+                        }
+                        refreshInfo()
+                    }
+                }
+            }
+        }
+    }
+
+    /** Pulihkan IME asli pengguna persis + setting hard keyboard. */
+    private fun restoreIme(onDone: () -> Unit = {}) {
+        if (!imeSwapActive && imeOriginal == null &&
+            !prefs.contains("ime_hard_kb_original")
+        ) {
+            onDone()
+            return
+        }
+        if (!ShizukuShell.isReady()) {
+            imeStatus = "menunggu Shizuku untuk memulihkan IME asli"
+            refreshInfo()
+            onDone()
+            return
+        }
+        imeSwapInProgress = true
+        val original = imeOriginal
+        fun finish() {
+            // Pulihkan show_ime_with_hard_keyboard bila sempat diubah.
+            val hardKb = prefs.getString("ime_hard_kb_original", null)
+            val done = {
+                imeSwapInProgress = false
+                imeSwapActive = false
+                imeActiveNow = currentDefaultIme() ?: "-"
+                imeStatus = "dipulihkan ke IME asli (${original ?: "-"})"
+                prefs.edit()
+                    .remove("ime_original")
+                    .remove("ime_swap_active")
+                    .remove("ime_hard_kb_original")
+                    .apply()
+                imeOriginal = null
+                log("IME asli pengguna dipulihkan: ${original ?: "-"}")
+                refreshInfo()
+                onDone()
+            }
+            if (hardKb == null) {
+                done()
+            } else {
+                val cmd = if (hardKb.isEmpty() || hardKb == "null") {
+                    arrayOf(
+                        "settings", "delete", "secure",
+                        "show_ime_with_hard_keyboard",
+                    )
+                } else {
+                    arrayOf(
+                        "settings", "put", "secure",
+                        "show_ime_with_hard_keyboard", hardKb,
+                    )
+                }
+                ShizukuShell.run(cmd) { runOnUiThread { done() } }
+            }
+        }
+        if (original.isNullOrEmpty()) {
+            finish()
+        } else {
+            ShizukuShell.run(arrayOf("ime", "set", original)) { result ->
+                runOnUiThread {
+                    if (!result.startsWith("exit=0") &&
+                        currentDefaultIme() != original
+                    ) {
+                        imeStatus = "GAGAL memulihkan IME asli, akan dicoba " +
+                            "lagi saat aplikasi dibuka"
+                        log("Gagal memulihkan IME: ${result.take(180)}")
+                    }
+                    finish()
+                }
+            }
+        }
+    }
+
+    private fun restoreImeAfterStop() {
+        if (imeSwapActive || imeOriginal != null) restoreIme()
     }
 
     // ------------------------------------------------------- Input & keyboard
@@ -1550,10 +2159,12 @@ class MainActivity : Activity() {
         override fun onChar(c: Char) {
             hideSystemIme()
             if (DrawerBridge.consumeChar(c)) return
+            if (ImeBridge.routeChar(c)) return
             typeChar(c)
         }
         override fun onBackspace() {
             if (DrawerBridge.consumeBackspace()) return
+            if (ImeBridge.routeBackspace()) return
             if (typingToDisplay()) {
                 sendKeyEvent(67, "Backspace") // KEYCODE_DEL
             } else if (localBuffer.isNotEmpty()) {
@@ -1563,6 +2174,7 @@ class MainActivity : Activity() {
         }
         override fun onEnter() {
             if (DrawerBridge.consumeEnter()) return
+            if (ImeBridge.routeEnter()) return
             if (typingToDisplay()) {
                 sendKeyEvent(66, "Enter") // KEYCODE_ENTER
             } else {
@@ -1572,6 +2184,7 @@ class MainActivity : Activity() {
         }
         override fun onSpace() {
             if (DrawerBridge.consumeSpace()) return
+            if (ImeBridge.routeSpace()) return
             if (typingToDisplay()) {
                 sendKeyEvent(62, "Spasi") // KEYCODE_SPACE
             } else {

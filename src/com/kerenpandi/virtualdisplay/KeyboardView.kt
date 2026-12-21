@@ -14,8 +14,9 @@ import android.view.View
 import kotlin.math.min
 
 /**
- * Keyboard QWERTY gaya BlackBerry buatan sendiri (panel di dalam aplikasi,
- * bukan IME sistem). Empat baris tombol "sculpted" dipisahkan garis fret
+ * Keyboard QWERTY gaya BlackBerry buatan sendiri. Dipakai panel bawah
+ * MainActivity DAN IME sistem (BlackBerryInputMethodService) agar
+ * tampilannya satu keyboard yang sama. Empat baris tombol "sculpted" dipisahkan garis fret
  * horizontal, huruf putih di tombol hitam, label alt kecil di atas huruf.
  *
  * Fitur: shift sekali / caps lock (tekan dua kali), lapisan alt
@@ -36,6 +37,14 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     var listener: Listener? = null
+
+    /** Lapisan alt terkunci (angka/simbol) untuk kolom number/phone. */
+    fun setAltLockMode(enabled: Boolean) {
+        altLock = enabled
+        altOnce = false
+        symMode = false
+        invalidate()
+    }
 
     private enum class KeyType { CHAR, BACKSPACE, ENTER, SHIFT, ALT, SYM, NUM, SPACE, ABC }
 

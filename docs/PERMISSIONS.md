@@ -15,9 +15,13 @@ Shizuku itu sendiri.
   Proses itu membuat display lewat IDisplayManager sistem
   (trusted + SHOW_SYSTEM_DECORATIONS, Surface host SurfaceView diteruskan
   lewat AIDL; fallback DisplayManager konteks shell), menjalankan
-  `am start --display <id> --windowingMode 1 ...` (secondary home sebagai
-  activity type HOME dan aplikasi yang dibuka dari home itu, selalu
-  fullscreen), injeksi InputEvent langsung async untuk ketikan/sentuhan
+  `am start --display <id> --windowingMode 1 ...` (home bawaan Android
+  sebagai activity type HOME, selalu fullscreen), injeksi InputEvent
+  langsung async untuk ketikan/sentuhan, penggantian IME sementara
+  (`ime enable`/`ime set` Keyboard BlackBerry selama VD aktif, IME asli
+  pengguna disimpan persis dan dipulihkan saat VD berhenti; fallback
+  `show_ime_with_hard_keyboard=0` sementara dengan simpan+pulihkan bila
+  ditolak),
   (AIDL oneway, fallback `input -d <id> ...`), serta — **hanya di jalur
   aman fallback** bila display decorated+trusted gagal — **freeform guard
   sementara**: membaca nilai asli `enable_freeform_support` dan
@@ -27,9 +31,10 @@ Shizuku itu sendiri.
   decorated+trusted setting global itu tidak diubah sama sekali. Nilai
   asli disimpan di SharedPreferences aplikasi dan di proses privileged.
   `force_resizable_activities` hanya dibaca untuk diagnostik di menu Atur.
-  Tidak ada izin Android baru untuk arsitektur secondary home ini:
-  `SecondaryHomeActivity` hanya deklarasi intent-filter
-  `MAIN` + `SECONDARY_HOME` + `DEFAULT` di manifest.
+  Home bawaan dideteksi lewat `<queries>` `MAIN`+`SECONDARY_HOME`+
+  `DEFAULT` dan `MAIN`+`HOME`+`DEFAULT` plus package `com.miui.home`;
+  home cadangan aplikasi tidak lagi menyatakan kategori
+  `SECONDARY_HOME` agar resolver sistem tidak memilihnya.
 - **Bentuknya:** `<uses-permission>` dari artefak resmi
   `dev.rikka.shizuku:provider`, `<provider rikka.shizuku.ShizukuProvider>`
   dengan `android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"`,
@@ -37,15 +42,37 @@ Shizuku itu sendiri.
   runtime lewat `Shizuku.requestPermission()` — hanya saat pengguna menekan
   tombol "Minta Izin Shizuku".
 - **Tanpa izin ini:** aplikasi tetap jalan — virtual display buatan
-  aplikasi + secondary home berfungsi; display tidak trusted, membuka
-  aplikasi pihak ketiga dari home dan penerusan sentuhan/ketikan tidak
+  aplikasi + home cadangan berfungsi; display tidak trusted, home
+  bawaan/penggantian IME otomatis dan penerusan sentuhan/ketikan tidak
   bisa diandalkan (batasan Android, bukan pilihan kami).
 
-### 2. `<queries>` intent peluncur (bukan izin)
+### 2. `BIND_INPUT_METHOD` — IME Keyboard BlackBerry
 
-- **Untuk apa:** drawer secondary home perlu melihat aplikasi yang punya
-  ikon peluncur (`ACTION_MAIN` + `CATEGORY_LAUNCHER`) dan keberadaan
-  aplikasi Shizuku (`moe.shizuku.privileged.api`) di Android 11+.
+- **Untuk apa:** keyboard BlackBerry menjadi IME sistem sungguhan
+  (`BlackBerryInputMethodService` + meta-data `android.view.im`).
+  Tanpa ini, aplikasi di virtual display yang memfokuskan kolom teks
+  memanggil IME default pengguna (Gboard/MIUI keyboard) yang menimpa
+  dan mengganggu, karena panel keyboard di dalam aplikasi tidak
+  dikenal Android sebagai keyboard; `stateAlwaysHidden`/
+  `hideSoftInputFromWindow` hanya berlaku untuk activity sendiri.
+- **Penggantian hanya sementara:** selama VD aktif, IME asli dibaca+
+  disimpan persis (SharedPreferences) lalu Keyboard BlackBerry
+  diaktifkan via Shizuku; saat VD berhenti/aplikasi ditutup/dibuka lagi
+  dengan sisa sesi, IME asli dipulihkan persis. Aplikasi tidak pernah
+  meninggalkan pengguna dengan IME ini sebagai default di luar sesi VD.
+  Bila penggantian otomatis ditolak, pengguna bisa mengaktifkan manual
+  sekali di pengaturan keyboard sistem (tombol di menu Atur).
+- **Bentuknya:** deklarasi `<service>` dengan
+  `android:permission="android.permission.BIND_INPUT_METHOD"` — izin
+  ini dipegang sistem, bukan diminta ke pengguna; yang menentukan IME
+  aktif tetap pengguna/sistem.
+
+### 3. `<queries>` intent peluncur (bukan izin)
+
+- **Untuk apa:** deteksi home bawaan (`SECONDARY_HOME`/`HOME`), drawer
+  home cadangan perlu melihat aplikasi yang punya ikon peluncur
+  (`ACTION_MAIN` + `CATEGORY_LAUNCHER`), dan keberadaan aplikasi
+  Shizuku (`moe.shizuku.privileged.api`) di Android 11+.
 - **Kenapa bukan `QUERY_ALL_PACKAGES`:** izin itu terlalu luas (melihat semua
   paket terinstall) dan dibatasi kebijakan Play Store. Deklarasi `<queries>`
   yang sempit sudah cukup dan tidak butuh persetujuan pengguna.
@@ -60,7 +87,7 @@ Shizuku itu sendiri.
 | `WAKE_LOCK` | ❌ Tidak | Cukup `FLAG_KEEP_SCREEN_ON` pada jendela selama display hidup; tidak perlu menahan CPU saat layar mati. |
 | `SYSTEM_ALERT_WINDOW` (overlay) | ❌ Tidak | Semua UI (pratinjau, keyboard, panel pengaturan) berada di dalam jendela aplikasi sendiri. |
 | `AccessibilityService` | ❌ Tidak | Input diinjeksi lewat Shizuku, bukan aksesibilitas. Layanan aksesibilitas izinnya sangat sensitif dan tidak diperlukan. |
-| `BIND_INPUT_METHOD` (jadi IME sistem) | ❌ Tidak | Keyboard adalah panel di dalam aplikasi; pencarian drawer diperbarui lewat jembatan internal tanpa EditText/IME, dan ketikan diinjeksi via Shizuku. Menjadi IME sistem akan meminta pengguna mengganti keyboard default — tidak perlu dan mengganggu. Kedua activity memakai `stateAlwaysHidden` dan menyembunyikan IME sistem. |
+| `QUERY_ALL_PACKAGES` untuk cari home | ❌ Tidak | `<queries>` SECONDARY_HOME/HOME + package com.miui.home cukup untuk deteksi kandidat home bawaan. |
 | `INTERNET` | ❌ Tidak | Aplikasi tidak mengakses jaringan sama sekali. (Build mengunduh Shizuku API dari Maven Central, tapi itu di mesin build, bukan di HP.) |
 | `VIBRATE` | ❌ Tidak | Haptic keyboard memakai `View.performHapticFeedback()`, yang tidak butuh izin. |
 | `RECORD_AUDIO` / kamera / lokasi / kontak / storage | ❌ Tidak | Tidak ada fitur yang membutuhkannya. Ikon grid secondary home hanya membuka aplikasi terkait (telepon/kamera/dll) ke display yang sama; izin aplikasi itu urusan aplikasi tersebut. |
@@ -69,4 +96,6 @@ Shizuku itu sendiri.
 
 Satu-satunya persetujuan yang akan kamu lihat adalah dialog **Shizuku**
 ("izinkan Virtual Display memakai Shizuku?") saat kamu menekan tombolnya.
+Keyboard BlackBerry hanya menjadi keyboard aktif **sementara** selama
+layar virtual hidup dan keyboard aslimu dipulihkan otomatis setelahnya.
 Tidak ada izin Android lain yang diminta aplikasi ini.
