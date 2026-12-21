@@ -96,13 +96,21 @@ class SessionController(
         val amber = Color.parseColor("#F2C572")
     }
 
-    private data class Preset(val label: String, val width: Int, val height: Int, val auto: Boolean = false)
+    private data class Preset(
+        val label: String,
+        val width: Int,
+        val height: Int,
+        val auto: Boolean = false,
+        val custom: Boolean = false,
+    )
 
     private val presets = listOf(
         Preset("Sesuai layar", 720, 1040, auto = true),
         Preset("1280 × 720", 1280, 720),
         Preset("1920 × 1080", 1920, 1080),
         Preset("1080 × 1920", 1080, 1920),
+        // Ukuran/DPI custom dibaca dari ResolutionSettings (Pengaturan).
+        Preset("Custom", 0, 0, custom = true),
     )
     private val dpiOptions = listOf(240, 320, 420, 160)
     private var selectedPreset = 0
@@ -264,7 +272,8 @@ class SessionController(
         selectedPreset = prefs.getInt("selected_preset", 0).coerceIn(presets.indices)
         selectedDpi = prefs.getInt("selected_dpi", 1).coerceIn(dpiOptions.indices)
         log("Sesi dimulai — mode tampilan: " +
-            if (isFullscreen()) "Fullscreen" else "BlackBerry")
+            (if (isFullscreen()) "Fullscreen" else "BlackBerry") +
+            ", resolusi terpilih: ${resolutionLabel()}")
         autoLaunchHome = true
         startVirtualDisplay()
     }
@@ -454,6 +463,17 @@ class SessionController(
         }
         surfaceView.holder.addCallback(surfaceCallback)
         topFrame.addView(surfaceView)
+        // Area tampilan berubah ukuran (mis. inset keyboard bawaan di
+        // mode Fullscreen): rect letterbox dihitung ulang agar aspek
+        // custom/preset tetap proporsional dan pemetaan input akurat.
+        topFrame.addOnLayoutChangeListener { _, left, top, right, bottom,
+                oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft ||
+                bottom - top != oldBottom - oldTop
+            ) {
+                applySurfaceLayout()
+            }
+        }
         if (withCursor) {
             // Kursor virtual mouse digambar overlay di atas area VD;
             // tidak menerima sentuhan (sentuhan langsung tetap jalan).
@@ -1045,7 +1065,7 @@ class SessionController(
                 currentWidth = w
                 currentHeight = h
                 // Overlay display tidak bisa di-resize di tempat.
-                ShizukuShell.resizeVirtualDisplay(w, h, dpiOptions[selectedDpi])
+                ShizukuShell.resizeVirtualDisplay(w, h, effectiveDpi())
                 log("Display di-resize mengikuti area atas: $w×$h.")
                 refreshInfo()
             } else if (displayId >= 0) {
@@ -1080,14 +1100,125 @@ class SessionController(
 
     /**
      * Resolusi efektif: preset otomatis = persis piksel area atas
-     * (720×±1042 di Redmi 12C) agar buffer 1:1 tanpa scaling.
+     * (720×±1042 di Redmi 12C) agar buffer 1:1 tanpa scaling; preset
+     * tetap = ukuran preset; Custom = isian pengguna di Pengaturan
+     * ([ResolutionSettings], sudah tervalidasi saat disimpan).
      */
     private fun effectiveResolution(): Pair<Int, Int> {
         val preset = presets[selectedPreset]
+        if (preset.custom) {
+            val custom = ResolutionSettings.read(prefs)
+            return custom.width to custom.height
+        }
         if (!preset.auto) return preset.width to preset.height
-        val viewW = topFrame.width.takeIf { it > 0 } ?: 720
-        val viewH = topFrame.height.takeIf { it > 0 } ?: 1042
+        val viewW = if (::topFrame.isInitialized) {
+            topFrame.width.takeIf { it > 0 } ?: 720
+        } else {
+            720
+        }
+        val viewH = if (::topFrame.isInitialized) {
+            topFrame.height.takeIf { it > 0 } ?: 1042
+        } else {
+            1042
+        }
         return viewW to viewH
+    }
+
+    /** DPI efektif: Custom memakai DPI custom, preset memakai chip DPI. */
+    private fun effectiveDpi(): Int =
+        if (presets[selectedPreset].custom) {
+            ResolutionSettings.read(prefs).dpi
+        } else {
+            dpiOptions[selectedDpi]
+        }
+
+    /** Label resolusi terpilih untuk diagnostik/log, mis. "Custom 1440 × 810 @ 280 dpi". */
+    private fun resolutionLabel(): String {
+        val preset = presets[selectedPreset]
+        val (w, h) = effectiveResolution()
+        return if (preset.custom) {
+            ResolutionSettings.read(prefs).summary()
+        } else {
+            "${preset.label} ($w × $h @ ${effectiveDpi()} dpi)"
+        }
+    }
+
+    /**
+     * Rect konten VD di dalam area tampilan (topFrame), skala
+     * proporsional (fit) dan terpusat: aspek berbeda dari area
+     * tampilan menjadi letterbox/pillarbox hitam, gambar TIDAK gepeng.
+     * Preset "Sesuai layar" selalu memenuhi area (1:1).
+     *
+     * Transformasi host<->VD eksplisit memakai rect ini:
+     * - visual: SurfaceView di-layout persis sebesar rect ini;
+     * - sentuhan langsung: koordinat relatif SurfaceView diskala
+     *   uniform ke ukuran VD;
+     * - kursor trackpad: posisi di topFrame dikurangi offset rect
+     *   lalu diskala ke ukuran VD, dan ter-clamp di dalam rect;
+     * - scroll tombol arah: sudah dalam koordinat VD (% ukuran VD).
+     */
+    private data class ContentRect(
+        val left: Float,
+        val top: Float,
+        val width: Float,
+        val height: Float,
+    )
+
+    private fun contentRect(): ContentRect {
+        val hostW = if (::topFrame.isInitialized) topFrame.width else 0
+        val hostH = if (::topFrame.isInitialized) topFrame.height else 0
+        if (hostW <= 0 || hostH <= 0) return ContentRect(0f, 0f, 720f, 1042f)
+        if (presets[selectedPreset].auto) {
+            return ContentRect(0f, 0f, hostW.toFloat(), hostH.toFloat())
+        }
+        val (vdW, vdH) = if (displayId >= 0) {
+            currentWidth to currentHeight
+        } else {
+            effectiveResolution()
+        }
+        val scale = minOf(hostW.toFloat() / vdW, hostH.toFloat() / vdH)
+        val contentW = vdW * scale
+        val contentH = vdH * scale
+        return ContentRect(
+            left = (hostW - contentW) / 2f,
+            top = (hostH - contentH) / 2f,
+            width = contentW,
+            height = contentH,
+        )
+    }
+
+    /**
+     * Layout SurfaceView persis sebesar rect konten (letterbox):
+     * buffer VD diskala SurfaceFlinger secara proporsional ke view
+     * ini, sisa area topFrame hitam. Preset otomatis = MATCH_PARENT
+     * persis seperti sebelumnya (1:1, tidak disentuh).
+     */
+    private fun applySurfaceLayout() {
+        if (!::surfaceView.isInitialized || !::topFrame.isInitialized) return
+        if (topFrame.width <= 0 || topFrame.height <= 0) return
+        val params = surfaceView.layoutParams as? FrameLayout.LayoutParams
+            ?: return
+        if (presets[selectedPreset].auto) {
+            if (params.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+                params.height != ViewGroup.LayoutParams.MATCH_PARENT
+            ) {
+                surfaceView.layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            }
+            return
+        }
+        val rect = contentRect()
+        val w = rect.width.toInt().coerceAtLeast(1)
+        val h = rect.height.toInt().coerceAtLeast(1)
+        if (params.width != w || params.height != h ||
+            params.gravity != Gravity.CENTER
+        ) {
+            surfaceView.layoutParams = FrameLayout.LayoutParams(
+                w, h, Gravity.CENTER,
+            )
+        }
     }
 
     private fun startVirtualDisplay() {
@@ -1261,9 +1392,15 @@ class SessionController(
     private fun createOverlayDisplay(gen: Int) {
         val host = hostSurface ?: run { creatingDisplay = false; return }
         val (width, height) = effectiveResolution()
-        val dpi = dpiOptions[selectedDpi]
+        val dpi = effectiveDpi()
+        // Letterbox dulu (SurfaceView sebesar rect konten proporsional),
+        // baru buffer VD persis ukuran terpilih: gambar tidak gepeng.
+        applySurfaceLayout()
         surfaceView.holder.setFixedSize(width, height)
-        log("Membuat overlay display ala Dextop ($width\u00d7$height @ $dpi dpi)\u2026")
+        log(
+            "Membuat overlay display ala Dextop ($width\u00d7$height @ $dpi dpi, " +
+                "resolusi terpilih: ${resolutionLabel()})\u2026",
+        )
         ShizukuShell.createOverlayDisplay(host, width, height, dpi) { result ->
             handler.post {
                 if (result.startsWith("ok:")) overlayError = null
@@ -1455,8 +1592,14 @@ class SessionController(
                 "${if (decoratedTrustedDisplay) "YA" else "tidak (jalur guard)"}\n" +
                 "Mode tampilan: " +
                 "${if (isFullscreen()) "Fullscreen (keyboard bawaan normal)" else "BlackBerry (keyboard Android ditekan)"}\n" +
-                "Resolusi: $width \u00d7 $height (host SurfaceView 1:1)\n" +
-                "Kepadatan: ${dpiOptions[selectedDpi]} dpi\n" +
+                "Resolusi terpilih: ${resolutionLabel()}\n" +
+                "Resolusi VD aktual: $width \u00d7 $height" +
+                (if (presets[selectedPreset].auto) {
+                    " (host SurfaceView 1:1)\n"
+                } else {
+                    " (letterbox proporsional, tidak gepeng)\n"
+                }) +
+                "Kepadatan: ${effectiveDpi()} dpi\n" +
                 "FPS UI utama (Choreographer): $uiFps (panel maks 60Hz)\n" +
                 "Input langsung async: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}" +
                 " ($inputDiagnostic)\n" +
@@ -2559,12 +2702,32 @@ class SessionController(
 
     // ------------------------------------------- Trackpad + virtual mouse
 
-    /** Pastikan kursor punya posisi awal (tengah area VD). */
+    /**
+     * Batas rect konten VD dalam koordinat topFrame, diambil dari
+     * bounds SurfaceView yang benar-benar ter-layout (letterbox)
+     * agar kursor visual dan pemetaan input selalu sepakat.
+     */
+    private fun cursorBounds(): ContentRect {
+        if (::surfaceView.isInitialized && surfaceView.width > 0 &&
+            surfaceView.height > 0
+        ) {
+            return ContentRect(
+                left = surfaceView.left.toFloat(),
+                top = surfaceView.top.toFloat(),
+                width = surfaceView.width.toFloat(),
+                height = surfaceView.height.toFloat(),
+            )
+        }
+        return contentRect()
+    }
+
+    /** Pastikan kursor punya posisi awal (tengah rect konten VD). */
     private fun ensureCursor() {
         if (!::topFrame.isInitialized) return
-        if (cursorX < 0f && topFrame.width > 0 && topFrame.height > 0) {
-            cursorX = topFrame.width / 2f
-            cursorY = topFrame.height / 2f
+        val bounds = cursorBounds()
+        if (cursorX < 0f && bounds.width > 0 && bounds.height > 0) {
+            cursorX = bounds.left + bounds.width / 2f
+            cursorY = bounds.top + bounds.height / 2f
             cursorView?.moveTo(cursorX, cursorY)
         }
     }
@@ -2575,19 +2738,32 @@ class SessionController(
         // Sensitivitas + akselerasi ringan ala trackpad laptop.
         val speed = hypot(dx, dy)
         val factor = 1.55f + (speed / 60f).coerceAtMost(1.2f)
+        // Ter-clamp di dalam rect konten VD (bukan area hitam letterbox).
+        val bounds = cursorBounds()
         cursorX = (cursorX + dx * factor)
-            .coerceIn(0f, (topFrame.width - 1).toFloat())
+            .coerceIn(bounds.left, bounds.left + bounds.width - 1f)
         cursorY = (cursorY + dy * factor)
-            .coerceIn(0f, (topFrame.height - 1).toFloat())
+            .coerceIn(bounds.top, bounds.top + bounds.height - 1f)
         cursorView?.moveTo(cursorX, cursorY)
     }
 
-    /** Posisi kursor dalam koordinat virtual display. */
+    /**
+     * Posisi kursor dalam koordinat virtual display: offset rect
+     * konten dikurangi dulu, lalu diskala proporsional ke ukuran VD
+     * aktual (custom/preset berapa pun aspeknya tetap akurat).
+     */
     private fun cursorDisplayPos(): Pair<Float, Float> {
-        val w = if (::topFrame.isInitialized) topFrame.width else 0
-        val h = if (::topFrame.isInitialized) topFrame.height else 0
-        val x = if (w > 0) cursorX / w * currentWidth else cursorX
-        val y = if (h > 0) cursorY / h * currentHeight else cursorY
+        val bounds = cursorBounds()
+        val x = if (bounds.width > 0) {
+            (cursorX - bounds.left) / bounds.width * currentWidth
+        } else {
+            cursorX
+        }
+        val y = if (bounds.height > 0) {
+            (cursorY - bounds.top) / bounds.height * currentHeight
+        } else {
+            cursorY
+        }
         return x.coerceIn(0f, (currentWidth - 1).toFloat()) to
             y.coerceIn(0f, (currentHeight - 1).toFloat())
     }
@@ -2755,7 +2931,11 @@ class SessionController(
     // Sentuhan host: MotionEvent diteruskan apa adanya (downTime/eventTime
     // asli, historical points, semua pointer) lewat AIDL oneway, tanpa
     // throttle buatan dan tanpa kerja berat/IPC sinkron di thread UI.
-    // Pemetaan 1:1 pada preset otomatis; preset lain diskala proporsional.
+    // Koordinat sentuhan relatif terhadap SurfaceView yang sudah
+    // di-layout sebesar rect konten letterbox (aspek = aspek VD), jadi
+    // skala ke koordinat VD uniform/proporsional untuk preset/custom
+    // berapa pun; sentuhan di area hitam letterbox tidak masuk VD.
+    // Preset otomatis 1:1 persis seperti sebelumnya.
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var touchDownAt = 0L

@@ -84,6 +84,16 @@ keyboard, diagnostik, tentang). Logika sesi ada di
   1280×720, 1920×1080, 1080×1920 (portrait), plus kepadatan
   **160 / 240 / 320 / 420 dpi** di Pengaturan. Preset yang aspeknya beda
   ditampilkan letterbox tanpa gepeng.
+- **Resolusi Custom** (v2.8.4): chip *Custom* di Pengaturan > Virtual
+  Display membuka isian **Lebar (px) / Tinggi (px) / DPI custom**
+  (lebar/tinggi 320–2560, DPI 120–640, validasi ramah, tombol Terapkan +
+  Reset Custom, default 1440×810 @ 280 dpi). Berlaku sesi berikutnya di
+  mode BlackBerry maupun Fullscreen. Aspek yang beda dari area tampilan
+  ditampilkan letterbox/pillarbox hitam proporsional (SurfaceView
+  di-layout sebesar rect konten); sentuhan langsung, kursor trackpad
+  (klik/klik kanan/scroll/drag), dan scroll tombol arah (% ukuran VD)
+  dipetakan lewat rect konten yang sama sehingga tetap akurat.
+  Resolusi sangat tinggi diberi peringatan bisa berat di Redmi 12C.
 - **Home bawaan Android (default v2.4):** kandidat secondary home
   dideteksi di perangkat (query `MAIN`+`SECONDARY_HOME`+`DEFAULT`,
   package sendiri disaring, `com.miui.home` diutamakan lalu launcher
@@ -302,8 +312,10 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
   kursor mouse-nya sendiri sehingga kursor terlihat dobel.
 - Injeksi input langsung bergantung API tersembunyi Android; bila HyperOS
   menolaknya, fallback perintah shell lebih lambat. Statusnya di Pengaturan > Diagnostik.
-- Preset resolusi selain *Sesuai layar* diskala SurfaceView ke area atas
-  (tidak letterbox); preset default 1:1 tanpa scaling.
+- Preset/Custom selain *Sesuai layar* ditampilkan letterbox/pillarbox
+  proporsional di area tampilan (bar hitam, tidak gepeng); preset default
+  1:1 tanpa scaling. Resolusi custom sangat tinggi (mendekati
+  2560×2560) bisa terasa berat di Redmi 12C.
 - Sebagian aplikasi menolak berjalan di display sekunder, memaksa portrait,
   atau tampil hitam (mis. aplikasi streaming ber-DRM).
 - Tombol Recents yang dikirim ke display sekunder bisa berperilaku berbeda
@@ -368,4 +380,4 @@ Package: `com.kerenpandi.virtualdisplay` • minSdk 26 • targetSdk 34
   bila terbukti aman dari crash SystemUI di HyperOS.
 - Dukungan keyboard/mouse fisik dan pemetaan tombol.
 - Shortcut keyboard ala BlackBerry (tekan lama huruf = buka aplikasi).
-- Preset resolusi kustom dan rotasi display.
+- Rotasi display.

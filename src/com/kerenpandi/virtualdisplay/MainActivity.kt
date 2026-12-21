@@ -20,7 +20,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -85,11 +88,18 @@ class MainActivity : Activity() {
     private val homeModeChips = mutableListOf<TextView>()
     private val presetChips = mutableListOf<TextView>()
     private val dpiChips = mutableListOf<TextView>()
+    private lateinit var customPanel: LinearLayout
+    private lateinit var customSummary: TextView
+    private lateinit var customWidthInput: EditText
+    private lateinit var customHeightInput: EditText
+    private lateinit var customDpiInput: EditText
 
     private val prefs by lazy {
         getSharedPreferences("virtual_display", Context.MODE_PRIVATE)
     }
-    private val presetLabels = listOf("Sesuai layar", "1280 × 720", "1920 × 1080", "1080 × 1920")
+    private val presetLabels = listOf(
+        "Sesuai layar", "1280 × 720", "1920 × 1080", "1080 × 1920", "Custom",
+    )
     private val dpiOptions = listOf(240, 320, 420, 160)
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
@@ -313,6 +323,148 @@ class MainActivity : Activity() {
             chip.background = rounded(C.surfaceHigh, 999, C.outline)
             chip.setTextColor(C.text)
         }
+    }
+
+    /** Kolom angka resolusi custom: hanya digit, gaya sama dengan chip. */
+    private fun numberInput(label: String, value: Int): EditText =
+        EditText(this).apply {
+            setText(value.toString())
+            hint = label
+            contentDescription = label
+            inputType = InputType.TYPE_CLASS_NUMBER
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            isSingleLine = true
+            gravity = Gravity.CENTER
+            textSize = 16f
+            setTextColor(C.text)
+            setHintTextColor(C.textDim)
+            background = rounded(C.surfaceHigh, 14, C.outline)
+            setPadding(dp(8), dp(12), dp(8), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+    private fun labeledInput(label: String, input: EditText): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            )
+            addView(text(label, 12.5f, C.textDim, bold = true).apply {
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(6) }
+            })
+            addView(input)
+        }
+
+    /**
+     * Panel resolusi Custom (tampil saat chip Custom dipilih): isian
+     * Lebar/Tinggi/DPI, Terapkan dengan validasi ramah, Reset Custom.
+     * Nilai tersimpan persisten; berlaku sesi berikutnya mode
+     * BlackBerry maupun Fullscreen, aspek beda = letterbox.
+     */
+    private fun buildCustomPanel(): LinearLayout {
+        val saved = ResolutionSettings.read(prefs)
+        customSummary = text(saved.summary(), 14f, C.red, bold = true)
+        customWidthInput = numberInput("Lebar (px)", saved.width)
+        customHeightInput = numberInput("Tinggi (px)", saved.height)
+        customDpiInput = numberInput("DPI custom", saved.dpi)
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(C.surface, 16, C.outline)
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
+            visibility = View.GONE
+        }
+        panel.addView(customSummary)
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
+            addView(labeledInput("Lebar (px)", customWidthInput))
+            addView(labeledInput("Tinggi (px)", customHeightInput).apply {
+                (layoutParams as LinearLayout.LayoutParams).marginStart = dp(8)
+            })
+            addView(labeledInput("DPI custom", customDpiInput).apply {
+                (layoutParams as LinearLayout.LayoutParams).marginStart = dp(8)
+            })
+        })
+        panel.addView(guideText(
+            "Lebar/tinggi ${ResolutionSettings.MIN_SIZE}–" +
+                "${ResolutionSettings.MAX_SIZE} px, DPI " +
+                "${ResolutionSettings.MIN_DPI}–${ResolutionSettings.MAX_DPI}. " +
+                "Aspek yang beda dari area tampilan ditampilkan letterbox " +
+                "(bar hitam, gambar tidak gepeng) dan sentuhan/kursor " +
+                "tetap akurat. Resolusi sangat tinggi bisa terasa berat " +
+                "di Redmi 12C. DPI custom ini yang dipakai saat Custom " +
+                "dipilih; chip DPI di bawah untuk preset lain.",
+        ))
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(14) }
+            addView(pillButton("Terapkan", primary = true) {
+                applyCustomResolution()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
+                    .apply { marginEnd = dp(6) }
+            })
+            addView(pillButton("Reset Custom") {
+                val defaults = ResolutionSettings.reset(prefs)
+                customWidthInput.setText(defaults.width.toString())
+                customHeightInput.setText(defaults.height.toString())
+                customDpiInput.setText(defaults.dpi.toString())
+                customSummary.text = defaults.summary()
+                DiagLog.append(
+                    "Resolusi custom direset: ${defaults.summary()}",
+                )
+                toast("Custom direset bro: ${defaults.summary()}.")
+                refresh()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
+                    .apply { marginStart = dp(6) }
+            })
+        })
+        return panel
+    }
+
+    private fun applyCustomResolution() {
+        val widthText = customWidthInput.text.toString()
+        val heightText = customHeightInput.text.toString()
+        val dpiText = customDpiInput.text.toString()
+        val error = ResolutionSettings.validate(widthText, heightText, dpiText)
+        if (error != null) {
+            // Nilai invalid tidak disimpan; isian pengguna tidak diubah.
+            toast(error)
+            return
+        }
+        val values = ResolutionSettings.parse(widthText, heightText, dpiText)
+        ResolutionSettings.save(prefs, values)
+        prefs.edit()
+            .putInt("selected_preset", ResolutionSettings.CUSTOM_PRESET_INDEX)
+            .apply()
+        customSummary.text = values.summary()
+        DiagLog.append("Resolusi custom diterapkan: ${values.summary()}")
+        toast(
+            if (values.isHeavy) {
+                "${values.summary()} diterapkan bro — resolusi setinggi " +
+                    "ini bisa terasa berat di Redmi 12C ya."
+            } else {
+                "${values.summary()} diterapkan bro, berlaku sesi berikutnya."
+            },
+        )
+        refresh()
     }
 
     /**
@@ -577,8 +729,18 @@ class MainActivity : Activity() {
         })
         content.addView(chipRow(presetLabels, presetChips) { index ->
             prefs.edit().putInt("selected_preset", index).apply()
+            DiagLog.append(
+                "Resolusi dipilih di Pengaturan: " +
+                    if (index == ResolutionSettings.CUSTOM_PRESET_INDEX) {
+                        ResolutionSettings.read(prefs).summary()
+                    } else {
+                        presetLabels[index]
+                    },
+            )
             refresh()
         })
+        customPanel = buildCustomPanel()
+        content.addView(customPanel)
         content.addView(text("Kepadatan (DPI)", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -590,7 +752,10 @@ class MainActivity : Activity() {
         })
         content.addView(guideText(
             "Pilihan di bagian ini berlaku mulai sesi berikutnya " +
-                "(mode tampilan juga bisa diganti dari bar navigasi overlay).",
+                "(mode tampilan juga bisa diganti dari bar navigasi overlay). " +
+                "\"Sesuai layar\" (default) persis mengikuti area tampilan; " +
+                "preset/Custom yang aspeknya beda ditampilkan letterbox " +
+                "proporsional, tidak gepeng.",
         ))
 
         // Keyboard
@@ -846,6 +1011,17 @@ class MainActivity : Activity() {
             }
             val preset = prefs.getInt("selected_preset", 0)
             presetChips.forEachIndexed { i, chip -> styleChip(chip, i == preset) }
+            if (::customPanel.isInitialized) {
+                customPanel.visibility =
+                    if (preset == ResolutionSettings.CUSTOM_PRESET_INDEX) {
+                        View.VISIBLE
+                    } else {
+                        View.GONE
+                    }
+                // Ringkasan mengikuti nilai tersimpan; kolom isian tidak
+                // ditimpa refresh agar ketikan pengguna tidak hilang.
+                customSummary.text = ResolutionSettings.read(prefs).summary()
+            }
             val dpi = prefs.getInt("selected_dpi", 1)
             dpiChips.forEachIndexed { i, chip -> styleChip(chip, i == dpi) }
             val imeNow = try {

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kerenpandi.virtualdisplay"
-    android:versionCode="14"
-    android:versionName="2.8.3">
+    android:versionCode="15"
+    android:versionName="2.8.4">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -73,7 +73,7 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|density"
-            android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
             android:hardwareAccelerated="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
