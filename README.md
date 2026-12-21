@@ -10,7 +10,7 @@ bagian terinspirasi Minimal OS + keyboard fisik BlackBerry:
   fullscreen, bukan diluncurkan satu-satu dari aplikasi utama. Home
   Minimal OS buatan aplikasi (`SecondaryHomeActivity`) hanya **fallback
   eksplisit** bila home bawaan tidak ditemukan/gagal atau pengguna
-  memilih mode cadangan di menu Atur; tidak pernah diganti diam-diam.
+  memilih mode cadangan di Pengaturan; tidak pernah diganti diam-diam.
 - **Bawah (±37% termasuk bar navigasi tipis):** keyboard QWERTY gaya
   BlackBerry buatan sendiri — 4 baris tombol sculpted ber-fret, label alt,
   shift/caps lock, panel sym, tekan lama, haptic, animasi tekan halus —
@@ -22,28 +22,29 @@ bagian bawah ±37%. Resolusi layar virtual default mengikuti aspek area atas
 (lebar 720, tinggi mengikuti rasio, ±720×1042 di Redmi 12C) supaya aplikasi
 di dalamnya tidak gepeng/terpotong. Seluruh kode di repo ini orisinal.
 
-Mesin display mengikuti **cara kerja desktop display sistem** (seperti
-yang dipakai [NarYuki/Dextop](https://github.com/NarYuki/Dextop); kode di
-repo ini orisinal, bukan salinan Dextop yang berlisensi GPL-3.0): host
-**SurfaceView** 1:1, display dibuat proses privileged Shizuku lewat
-**IDisplayManager** sistem sebagai display *trusted* +
-`SHOW_SYSTEM_DECORATIONS`, dan input diteruskan apa adanya secara
-async. Freeform guard v2.2 hanya dipakai di jalur aman fallback.
+Mesin display mengikuti **metode overlay display** seperti yang dipakai
+[NarYuki/Dextop](https://github.com/NarYuki/Dextop) (kode di repo ini
+orisinal, bukan salinan Dextop yang berlisensi GPL-3.0): proses
+privileged Shizuku menyalakan **overlay display sistem** lewat setting
+global `overlay_display_devices` (`own_content_only` +
+`should_show_system_decorations`, sama seperti opsi developer
+"Simulasi layar sekunder"), menunggu display "Overlay #N" muncul, lalu
+mirror isinya ke host **SurfaceView** 1:1. Jendela "Overlay #N" di
+layar utama ditutupi jendela fullscreen `TYPE_ACCESSIBILITY_OVERLAY`
+dari layanan aksesibilitas (`OverlayDisplayService`) berisi susunan
+BlackBerry, tanpa izin `SYSTEM_ALERT_WINDOW`. Setting
+`overlay_display_devices` dipulihkan persis saat sesi berhenti.
 
-Sejak v2.5, susunan dua bagian itu ditampilkan dengan **metode overlay
-display** seperti Dextop: jendela fullscreen `TYPE_ACCESSIBILITY_OVERLAY`
-dari layanan aksesibilitas (`OverlayDisplayService`) menutupi seluruh
-layar utama, sehingga layar virtual + keyboard BlackBerry tetap di
-depan walau aplikasi di layar utama berubah — tanpa izin
-`SYSTEM_ALERT_WINDOW`. `MainActivity` menjadi layar kontrol
-(status Shizuku + aksesibilitas, mulai/hentikan overlay); mode activity
-lama tetap tersedia sebagai fallback bila aksesibilitas belum aktif.
-Logika sesi bersama ada di `SessionController`, dipakai kedua mode agar
-tidak ada dua virtual display atau dua penggantian IME bersamaan.
+Sejak v2.7 ini **satu-satunya metode** virtual display: metode
+VirtualDisplay langsung dan mode activity sudah dihapus. UI utama
+hanya dua fitur: **Mulai Virtual Display** (status ringkas Shizuku /
+Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
+keyboard, diagnostik, tentang). Logika sesi ada di
+`SessionController`, hanya dipakai host overlay.
 
 ## Fitur
 
-- **Overlay aksesibilitas fullscreen (v2.5, default):** jendela
+- **Overlay aksesibilitas fullscreen (satu-satunya metode):** jendela
   `TYPE_ACCESSIBILITY_OVERLAY` (`FLAG_LAYOUT_IN_SCREEN |
   FLAG_LAYOUT_NO_LIMITS | FLAG_HARDWARE_ACCELERATED |
   FLAG_NOT_FOCUSABLE`, cutout always, fitInsets 0) berisi SurfaceView +
@@ -57,15 +58,15 @@ tidak ada dua virtual display atau dua penggantian IME bersamaan.
   bila abu-abu karena pengaturan terbatas HyperOS untuk aplikasi
   sideload, izinkan dulu lewat Pengaturan > Aplikasi > Virtual Display
   > menu titik tiga > Izinkan pengaturan terbatas. Tanpa
-  aksesibilitas, **Mode Activity (Fallback)** di layar kontrol tetap
-  bisa dipakai.
+  aksesibilitas, virtual display tidak bisa dimulai; tombol Mulai
+  mengarahkan pengguna ke Pengaturan untuk menyelesaikannya.
 - **Host SurfaceView 1:1** (v2.3, menggantikan TextureView v2.2 yang ada
   salinan GPU ekstra): buffer VirtualDisplay ditulis langsung ke surface
   SurfaceView dan dikomposisi SurfaceFlinger; ukuran buffer persis piksel
   area atas, vote frame rate 60Hz fixed-source, sentuhan dipetakan 1:1.
 - **Preset resolusi**: *Sesuai layar* (default, mengikuti aspek area atas),
   1280×720, 1920×1080, 1080×1920 (portrait), plus kepadatan
-  **160 / 240 / 320 / 420 dpi** di menu Atur. Preset yang aspeknya beda
+  **160 / 240 / 320 / 420 dpi** di Pengaturan. Preset yang aspeknya beda
   ditampilkan letterbox tanpa gepeng.
 - **Home bawaan Android (default v2.4):** kandidat secondary home
   dideteksi di perangkat (query `MAIN`+`SECONDARY_HOME`+`DEFAULT`,
@@ -76,8 +77,8 @@ tidak ada dua virtual display atau dua penggantian IME bersamaan.
   di display decorated+trusted (dicek via `am stack list`); bila belum,
   kandidat diluncurkan eksplisit sebagai activity type HOME fullscreen.
   Bila tidak ditemukan/gagal, statusnya ditampilkan jujur (banner +
-  menu Atur) dan pengguna ditawari tombol **Pakai home cadangan
-  aplikasi** — tidak otomatis diganti. Mode home bisa dipilih di Atur:
+  Pengaturan) dan pengguna ditawari tombol **Pakai home cadangan
+  aplikasi** — tidak otomatis diganti. Mode home bisa dipilih di Pengaturan:
   *Bawaan Android* (default) atau *Cadangan aplikasi*.
 - **Keyboard BlackBerry**: shift sekali / caps lock (tekan dua kali),
   lapisan alt (angka/simbol tercetak di tombol, tekan dua kali untuk kunci),
@@ -92,20 +93,17 @@ tidak ada dua virtual display atau dua penggantian IME bersamaan.
   - Kartu status: *belum terinstall / belum jalan / izin belum diberikan /
     menghubungkan / siap*, tombol minta izin, tombol buka aplikasi Shizuku,
     dan panduan singkat menyalakan Shizuku.
-  - Proses privileged (`UserService` + AIDL) **membuat display lewat
-    IDisplayManager sistem** (`VirtualDisplayConfig.Builder` refleksi,
-    package `com.android.shell`, `setRequestedRefreshRate(60)` di
-    Android 14+). Tangga flag mulai
-    `PUBLIC|PRESENTATION|OWN_CONTENT_ONLY|SUPPORTS_TOUCH|SHOW_SYSTEM_DECORATIONS|TRUSTED`,
-    lalu kemampuan opsional dikurangi bertahap bila firmware menolak;
-    fallback berikutnya DisplayManager konteks shell, lalu display buatan
-    aplikasi. `OWN_FOCUS` sengaja tidak dipakai (IME tidak mengikuti
-    jendela aktif di HyperOS). Strategi yang berhasil tampil di menu Atur.
+  - Proses privileged (`UserService` + AIDL) **membuat overlay display
+    sistem** (`overlay_display_devices`, spek decorated dulu lalu spek
+    polos sebagai cadangan bila ROM menolak) dan mirror isinya ke
+    SurfaceView host (mirror DisplayManager Android 14+ / SurfaceControl
+    layer stack). Tidak ada lagi VirtualDisplay langsung. Strategi
+    yang berhasil tampil di Pengaturan > Diagnostik.
   - Ketikan dan sentuhan diteruskan **apa adanya** sebagai
     KeyEvent/MotionEvent (downTime/eventTime asli, historical points,
     semua pointer) lewat AIDL **oneway** + injeksi async — tanpa throttle
     buatan, tanpa antrean proses shell. Perintah shell `input -d` hanya
-    fallback bila injeksi langsung terbukti ditolak (diagnostik di Atur).
+    fallback bila injeksi langsung terbukti ditolak (diagnostik di Pengaturan).
   - **Freeform guard hanya jalur aman fallback**: bila strategi
     decorated+trusted gagal, nilai asli `enable_freeform_support` dan
     `force_desktop_mode_on_external_displays` dibaca/disimpan
@@ -114,7 +112,7 @@ tidak ada dua virtual display atau dua penggantian IME bersamaan.
     null — saat display berhenti/aplikasi dibuka lagi. Di jalur utama
     decorated+trusted setting itu **tidak** diubah, agar secondary home
     sistem tidak terhalang. `force_resizable_activities` hanya dibaca.
-  - **Mode aman** (manual di menu Atur, otomatis bila display fallback dan
+  - **Mode aman** (manual di Pengaturan, otomatis bila display tidak decorated dan
     guard gagal): hanya secondary home + keyboard, aplikasi pihak ketiga
     tidak dibuka.
   - Tombol navigasi **Back / Recents** lewat injeksi keyevent;
@@ -129,11 +127,11 @@ tidak ada dua virtual display atau dua penggantian IME bersamaan.
   bila terhubung (anti dobel), selain itu injeksi keyevent. Bila
   `ime enable/set` ditolak HyperOS: fallback
   `show_ime_with_hard_keyboard=0` sementara (simpan+pulihkan) dan
-  tombol **Pengaturan Keyboard Sistem** di Atur untuk mengaktifkan
-  manual sekali. Status IME asli/aktif selalu tampil di Atur.
-- **Fallback tanpa Shizuku**: aplikasi tidak crash; virtual display buatan
-  aplikasi + home cadangan tetap jalan, home bawaan dicoba langsung dan
-  kegagalan dilaporkan jujur di UI.
+  tombol **Pengaturan Keyboard Sistem** di Pengaturan untuk mengaktifkan
+  manual sekali. Status IME asli/aktif selalu tampil di Pengaturan.
+- **Tanpa Shizuku**: virtual display tidak bisa dimulai (overlay
+  display butuh proses privileged); tombol Mulai mengarahkan pengguna
+  ke Pengaturan, kegagalan dilaporkan jujur di UI/diagnostik.
 - UI hitam minimalis aksen merah gaya Minimal OS, fullscreen immersive, bahasa Indonesia.
 - **Izin sangat sempit**: persetujuan Shizuku + `<queries>` sempit +
   `BIND_INPUT_METHOD` untuk IME Keyboard BlackBerry +
@@ -142,25 +140,22 @@ tidak ada dua virtual display atau dua penggantian IME bersamaan.
 
 ## Cara kerja singkat
 
-1. Pengguna memulai sesi dari layar kontrol `MainActivity`. Mode utama:
+1. Pengguna menekan **Mulai Virtual Display** di `MainActivity`.
    `OverlayDisplayService` menambahkan jendela overlay aksesibilitas
-   fullscreen; fallback: susunan yang sama di dalam activity. Keduanya
-   memakai `SessionController` yang sama.
-2. Host area atas adalah **SurfaceView**; buffer VirtualDisplay ditulis
-   langsung ke surface-nya dan dikomposisi SurfaceFlinger (v2.2 memakai
-   TextureView+SurfaceTexture: ada salinan GPU ekstra, terasa lemot).
-   Ukuran buffer persis piksel area atas (720×±1042 di Redmi 12C).
-3. Bila Shizuku siap, proses privileged membuat display lewat
-   **IDisplayManager** sistem dengan tangga flag decorated+trusted di
-   atas. Display seperti itu dikenal WindowManager/SystemUI seperti
+   fullscreen berisi sesi `SessionController`.
+2. Host area atas adalah **SurfaceView**; isi overlay display di-mirror
+   ke surface-nya dan dikomposisi SurfaceFlinger. Ukuran buffer persis
+   piksel area atas (720×±1042 di Redmi 12C).
+3. Proses privileged Shizuku menyalakan **overlay display sistem**
+   (`overlay_display_devices` decorated; spek polos cadangan bila ROM
+   menolak), menunggu display "Overlay #N" muncul, lalu mirror isinya
+   ke SurfaceView. Display itu dikenal WindowManager/SystemUI seperti
    secondary display sistem, sehingga sistem sendiri yang memulai
-   `SECONDARY_HOME` **bawaan** di sana dan dekorasi jendela tidak
-   menabrak `Display` null (crash `CaptionWindowDecoration` HyperOS di
-   versi lama). Aplikasi menunggu sebentar, mengecek task home via
-   `am stack list`, dan tidak meluncurkan duplikat bila home bawaan
-   sudah jalan; bila belum, kandidat bawaan terdeteksi diluncurkan
-   eksplisit (`am start --display <id> --activityType 2
-   --windowingMode 1 -n <komponen bawaan>`).
+   `SECONDARY_HOME` **bawaan** di sana. Aplikasi menunggu sebentar,
+   mengecek task home via `am stack list`, dan tidak meluncurkan
+   duplikat bila home bawaan sudah jalan; bila belum, kandidat bawaan
+   terdeteksi diluncurkan eksplisit (`am start --display <id>
+   --activityType 2 --windowingMode 1 -n <komponen bawaan>`).
 4. Home cadangan aplikasi (`SecondaryHomeActivity`, tanpa kategori
    `SECONDARY_HOME` lagi) hanya fallback eksplisit: lapisan desktop
    Minimal OS dengan dock + drawer, diluncurkan sebagai komponen
@@ -172,12 +167,13 @@ tidak ada dua virtual display atau dua penggantian IME bersamaan.
 6. Sentuhan diteruskan apa adanya (semua pointer + historical points)
    lewat AIDL oneway dan diinjeksi async; ketikan KeyEvent down/up async.
    Tidak ada throttle buatan dan tidak ada proses shell per event.
-7. Menghentikan display (tombol **Keluar** di overlay / **Kontrol** di
-   mode activity): home difokuskan dulu dan diberi jeda agar transisi
-   task selesai, baru display dilepas, IME asli pengguna dipulihkan,
-   setting guard (bila jalur fallback) dipulihkan, dan jendela overlay
-   dihapus. `onUnbind`/`onDestroy` service juga membersihkan overlay
-   dan memulihkan IME/setting.
+7. Menghentikan display (tombol **Keluar** di overlay atau
+   **Hentikan Virtual Display** di layar utama): home difokuskan dulu
+   dan diberi jeda agar transisi task selesai, baru overlay display
+   dilepas dan setting `overlay_display_devices` dipulihkan persis,
+   IME asli pengguna dipulihkan, setting guard (bila jalur aman)
+   dipulihkan, dan jendela overlay dihapus. `onUnbind`/`onDestroy`
+   service juga membersihkan overlay dan memulihkan IME/setting.
 
 ## Menyiapkan Shizuku
 
@@ -190,25 +186,23 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
    - Buka aplikasi Shizuku → **Start via Wireless debugging** → ikuti pairing
      dengan kode 6 digit dari menu Debugging nirkabel.
    - Setelah reboot HP, Shizuku perlu dinyalakan lagi dengan cara yang sama.
-3. Buka aplikasi **Virtual Display**, lihat kartu **Shizuku**, tekan
+3. Buka aplikasi **Virtual Display** > **Pengaturan**, tekan
    **Minta Izin Shizuku**, lalu setujui di dialog Shizuku.
-4. Status berubah jadi **Siap** — layar virtual dibuat ulang sebagai
-   display trusted, home bawaan Android berjalan di sana, dan sentuhan
-   pratinjau diteruskan.
+4. Status Shizuku di layar utama berubah jadi **Siap**.
 
 ## Cara pakai
 
-1. Buka aplikasi — layar kontrol menampilkan status Shizuku dan
-   aksesibilitas. Nyalakan Shizuku + beri izin, lalu aktifkan
-   aksesibilitas Virtual Display sekali di Pengaturan (panduan +
-   tombolnya ada di layar kontrol; perhatikan catatan pengaturan
-   terbatas HyperOS di atas bila tombolnya abu-abu).
-2. Tekan **Mulai Overlay BlackBerry** — overlay fullscreen menutupi
-   layar, layar virtual dibuat, dan home bawaan Android-mu muncul di
-   bagian atas (bila terdeteksi; bila tidak, banner menawarkan home
+1. Buka aplikasi — layar utama hanya menampilkan status Shizuku,
+   Aksesibilitas, dan Sesi, plus tombol **Mulai Virtual Display** dan
+   **Pengaturan**. Selesaikan yang belum siap di Pengaturan (nyalakan
+   Shizuku + beri izin, aktifkan aksesibilitas Virtual Display sekali;
+   perhatikan catatan pengaturan terbatas HyperOS di atas bila
+   tombolnya abu-abu).
+2. Tekan **Mulai Virtual Display** — overlay fullscreen menutupi
+   layar, overlay display dibuat, dan home bawaan Android-mu muncul
+   di bagian atas (bila terdeteksi; bila tidak, banner menawarkan home
    cadangan aplikasi). Indikator di bar navigasi menunjukkan mode:
-   **● VD aktif** atau **● Uji lokal**. Tanpa aksesibilitas, pakai
-   **Mode Activity (Fallback)**.
+   **● VD aktif** atau **● Uji lokal**.
 3. Ketik dengan keyboard BlackBerry di bawah; tap/swipe langsung di area
    layar virtual; navigasi Back/Home/Recents ada di bar tipis (Home
    kembali ke home bawaan). Saat mengetik di kolom teks aplikasi,
@@ -217,22 +211,21 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
    kembali seperti semula.
 4. Tombol **Aplikasi** mengarahkan ke home bawaan; buka drawer bawaan
    dengan geser ke atas di sana.
-5. Menu **Atur** di tampilan sesi untuk mode home, status
-   aksesibilitas/overlay, status IME, preset resolusi/DPI, status
-   Shizuku, catatan, dan menghentikan layar virtual. Tombol
-   **Keluar** (overlay) / **Kontrol** (activity) mengakhiri sesi dan
-   memulihkan keyboard aslimu.
+5. Tombol **Pengaturan** (di layar utama maupun di bar navigasi
+   overlay — yang terakhir menghentikan sesi dulu) membuka satu layar
+   Pengaturan yang sama: koneksi, mode home, preset resolusi/DPI, mode
+   aman, keyboard, diagnostik, dan tentang. Tombol **Keluar** di
+   overlay mengakhiri sesi dan memulihkan keyboard aslimu.
 
 ## Batasan (jujur)
 
 - **Crash SystemUI** (`CaptionWindowDecoration` NPE) terjadi di v2.1.0
   dan v2.2.0 di Redmi 12C/HyperOS pemilik repo. v2.3.0 mengganti mesinnya
-  ke cara sistem/Dextop (SurfaceView 1:1 + IDisplayManager
-  decorated+trusted + secondary home lapisan desktop); display decorated
-  yang dikenal sistem adalah obat arsitekturalnya, tapi **belum teruji di
-  HP fisik dan crash tidak diklaim pasti hilang**. Bila strategi itu
-  gagal dibuat, jalur aman v2.2 (guard + peluncuran manual + mode aman)
-  tetap melindungi. Menu Atur menampilkan strategi display, status
+  ke cara Dextop (overlay display sistem decorated + mirror SurfaceView
+  1:1); display yang dikenal sistem adalah obat arsitekturalnya, tapi
+  **belum teruji di HP fisik dan crash tidak diklaim pasti hilang**.
+  Bila spek decorated ditolak, spek polos + jalur aman (guard + mode
+  aman) tetap melindungi. Pengaturan > Diagnostik menampilkan strategi display, status
   decorated+trusted, kandidat/komponen/task home bawaan, IME asli/aktif,
   guard, nilai setting asli, FPS UI utama (Choreographer, bukan FPS
   buffer display), diagnostik input, mode aman.
@@ -246,17 +239,18 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
   menampilkan status jujur dan menawarkan home cadangan, bukan
   memaksakan launcher utama (yang bisa memindahkan task home dari
   layar utama). Kandidat terdeteksi, komponen diluncurkan, dan hasil
-  cek task home tampil di menu Atur.
+  cek task home tampil di Pengaturan > Diagnostik.
 - Overlay aksesibilitas bergantung aktivasi manual sekali oleh
   pengguna; HyperOS bisa membatasi aksesibilitas aplikasi sideload
-  (pengaturan terbatas — lihat panduan di layar kontrol) atau
-  membunuh service di latar. Bila itu terjadi, mode activity fallback
-  tetap jalan dan status aksesibilitas tampil di layar kontrol + Atur.
+  (pengaturan terbatas — lihat panduan di Pengaturan) atau membunuh
+  service di latar. Bila itu terjadi, virtual display tidak bisa
+  dimulai sampai aksesibilitas aktif lagi; statusnya tampil di layar
+  utama dan Pengaturan.
 - Penggantian IME sementara bergantung `ime enable/set` sebagai shell;
   bila HyperOS menolak, fallback penekanan IME + aktivasi manual sekali
-  di pengaturan keyboard sistem (status di Atur).
+  di pengaturan keyboard sistem (status di Pengaturan).
 - Injeksi input langsung bergantung API tersembunyi Android; bila HyperOS
-  menolaknya, fallback perintah shell lebih lambat. Statusnya di menu Atur.
+  menolaknya, fallback perintah shell lebih lambat. Statusnya di Pengaturan > Diagnostik.
 - Preset resolusi selain *Sesuai layar* diskala SurfaceView ke area atas
   (tidak letterbox); preset default 1:1 tanpa scaling.
 - Sebagian aplikasi menolak berjalan di display sekunder, memaksa portrait,
@@ -298,10 +292,10 @@ build.sh
 res/                        tema, ikon vektor
 docs/PERMISSIONS.md         analisis izin yang dipakai / tidak dipakai
 src/com/kerenpandi/virtualdisplay/
-  MainActivity.kt           layar kontrol (status, mulai/hentikan overlay)
-  SessionController.kt      sesi bersama: layout, VirtualDisplay, navigasi
+  MainActivity.kt           layar utama: Mulai Virtual Display + Pengaturan
+  SessionController.kt      sesi overlay: layout, overlay display, navigasi
   OverlayDisplayService.kt  jendela overlay aksesibilitas fullscreen
-  OverlayBridge.kt          jembatan kontrol <-> service + deteksi aksesibilitas
+  OverlayBridge.kt          jembatan UI utama <-> service + deteksi aksesibilitas
   KeyboardView.kt           keyboard QWERTY gaya BlackBerry (Canvas)
   SecondaryHomeActivity.kt  home cadangan aplikasi + drawer (fallback)
   BlackBerryInputMethodService.kt  IME Keyboard BlackBerry sistem

@@ -9,9 +9,8 @@ import android.view.Surface;
  * Proses ini berjalan dengan identitas shell (uid 2000) atau root,
  * sehingga bisa:
  *
- * - Membuat VirtualDisplay lewat IDisplayManager sistem (trusted +
- *   SHOW_SYSTEM_DECORATIONS, cara yang sama seperti desktop mode /
- *   secondary display sistem) agar dikenal SystemUI/WindowManager.
+ * - Membuat overlay display sistem (overlay_display_devices) dan
+ *   mirror isinya ke SurfaceView host - satu-satunya metode display.
  * - Menginjeksi MotionEvent/KeyEvent langsung ke display tujuan.
  * - Menjalankan perintah seperti `am start --display ... --windowingMode 1`.
  */
@@ -26,19 +25,10 @@ interface IPrivilegedService {
      */
     String runCommand(in String[] command) = 1;
 
-    /**
-     * Buat VirtualDisplay dari proses privileged dengan Surface host
-     * (SurfaceView aplikasi). Mengembalikan
-     * "ok:<displayId>:<displayFlags>:<strategi>" bila berhasil, atau
-     * "error:<pesan>" bila semua strategi gagal. Strategi diawali
-     * "idisplaymanager+decorated+trusted" untuk jalur utama ala sistem.
-     */
-    String createVirtualDisplay(in Surface surface, int width, int height, int dpi) = 2;
-
-    /** Lepaskan VirtualDisplay privileged yang sedang hidup (bila ada). */
+    /** Lepaskan overlay display yang sedang hidup (bila ada). */
     void releaseVirtualDisplay() = 3;
 
-    /** Ubah ukuran VirtualDisplay privileged. true bila berhasil. */
+    /** Overlay display tidak bisa di-resize di tempat; selalu false. */
     boolean resizeVirtualDisplay(int width, int height, int dpi) = 4;
 
     /**
@@ -73,7 +63,7 @@ interface IPrivilegedService {
     /** Injeksi KeyEvent (down atau up) langsung, async. */
     oneway void injectKeyEvent(in KeyEvent event, int displayId) = 11;
 
-    /** Ikat ulang Surface host ke VirtualDisplay yang hidup (surfaceChanged). */
+    /** Ikat ulang Surface host ke mirror overlay display (surfaceChanged). */
     boolean setDisplaySurface(in Surface surface) = 12;
 
     /** Diagnostik injeksi: "ok=<n> gagal=<n> terakhir=<true/false/belum>". */
@@ -85,7 +75,7 @@ interface IPrivilegedService {
      * "Simulasi layar sekunder"), tunggu display "Overlay #N" muncul, lalu
      * mirror isinya ke Surface host (SurfaceView). Jendela "Overlay #N"
      * di layar utama ditutupi jendela overlay aksesibilitas aplikasi.
-     * Hasil sama dengan createVirtualDisplay: "ok:<id>:<flags>:<strategi>"
+     * Hasil: "ok:<id>:<flags>:<strategi>"
      * atau "error:<pesan>". Dilepas lewat releaseVirtualDisplay (setting
      * overlay_display_devices dipulihkan ke nilai asli).
      */

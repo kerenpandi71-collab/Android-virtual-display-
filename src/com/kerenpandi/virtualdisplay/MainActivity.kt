@@ -17,8 +17,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.view.WindowManager
 import android.widget.Button
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -26,18 +26,18 @@ import android.widget.Toast
 import rikka.shizuku.Shizuku
 
 /**
- * Virtual Display v2.5 — layar kontrol/pengaturan.
+ * Virtual Display v2.7 — UI utama hanya dua fitur: **Mulai Virtual
+ * Display** dan **Pengaturan**.
  *
- * Metode utama sekarang overlay display ala Dextop: jendela
- * TYPE_ACCESSIBILITY_OVERLAY fullscreen dari [OverlayDisplayService]
- * menutupi layar utama berisi layar virtual + keyboard BlackBerry
- * (logika sesi bersama di [SessionController]). MainActivity hanya
- * mengendalikan sesi itu: status Shizuku + aksesibilitas, mulai/hentikan
- * overlay, dan panduan aktivasi.
- *
- * Bila aksesibilitas belum aktif, mode activity lama tetap tersedia
- * sebagai fallback (sesi yang sama di dalam activity ini), dan menu Atur
- * lengkap ada di dalam tampilan sesi.
+ * Satu-satunya metode virtual display adalah overlay display
+ * aksesibilitas ala Dextop ([OverlayDisplayService] memasang jendela
+ * TYPE_ACCESSIBILITY_OVERLAY fullscreen berisi layar virtual + keyboard
+ * BlackBerry). Metode virtual display langsung di dalam activity sudah
+ * dihapus. Layar utama menampilkan status ringkas (Shizuku,
+ * Aksesibilitas, Sesi), tombol Mulai/Hentikan, dan tombol Pengaturan;
+ * semua panduan, pilihan, dan diagnostik ada di satu layar Pengaturan
+ * (tombol Pengaturan di dalam overlay juga membuka layar yang sama
+ * setelah sesi berhenti).
  */
 class MainActivity : Activity() {
 
@@ -55,18 +55,36 @@ class MainActivity : Activity() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private var sessionController: SessionController? = null
+    private var showingSettings = false
 
+    // Layar utama
     private lateinit var shizukuStatusText: TextView
     private lateinit var accessibilityStatusText: TextView
-    private lateinit var overlayButton: Button
-    private lateinit var infoText: TextView
+    private lateinit var sessionStatusText: TextView
+    private lateinit var startButton: Button
+
+    // Layar Pengaturan
+    private lateinit var settingsShizukuStatus: TextView
+    private lateinit var settingsShizukuButton: Button
+    private lateinit var settingsAccessibilityStatus: TextView
+    private lateinit var safeModeButton: Button
+    private lateinit var imeStatusText: TextView
+    private lateinit var diagnosticsText: TextView
+    private val homeModeChips = mutableListOf<TextView>()
+    private val presetChips = mutableListOf<TextView>()
+    private val dpiChips = mutableListOf<TextView>()
+
+    private val prefs by lazy {
+        getSharedPreferences("virtual_display", Context.MODE_PRIVATE)
+    }
+    private val presetLabels = listOf("Sesuai layar", "1280 × 720", "1920 × 1080", "1080 × 1920")
+    private val dpiOptions = listOf(240, 320, 420, 160)
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        runOnUiThread { refreshControl() }
+        runOnUiThread { refresh() }
     }
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        runOnUiThread { refreshControl() }
+        runOnUiThread { refresh() }
     }
     private val permissionResultListener =
         Shizuku.OnRequestPermissionResultListener { _, grantResult ->
@@ -74,43 +92,52 @@ class MainActivity : Activity() {
                 if (grantResult != PackageManager.PERMISSION_GRANTED) {
                     toast("Izin Shizuku ditolak bro.")
                 }
-                refreshControl()
+                refresh()
             }
         }
 
+    private val refreshTick = object : Runnable {
+        override fun run() {
+            refresh()
+            handler.postDelayed(this, 1000)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(buildControlUi())
         try {
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
             Shizuku.addBinderDeadListener(binderDeadListener)
             Shizuku.addRequestPermissionResultListener(permissionResultListener)
         } catch (e: Throwable) {
-            // Listener Shizuku opsional untuk layar kontrol.
+            // Listener Shizuku opsional untuk layar utama.
         }
-        refreshControl()
+        showScreen(settings = intent?.getBooleanExtra(EXTRA_OPEN_SETTINGS, false) == true)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false)) {
+            showScreen(settings = true)
+        }
     }
 
     override fun onResume() {
         super.onResume()
         applyImmersive()
-        sessionController?.onHostResume()
-        if (sessionController == null) {
-            refreshControl()
-            // Pulihkan sisa sesi sebelumnya bila tidak ada sesi aktif.
-            if (SessionController.activeController == null &&
-                !OverlayBridge.overlayRunning
-            ) {
-                SessionController(
-                    this, SessionController.Mode.ACTIVITY, noopHost,
-                    autoStart = false,
-                ).restoreLeftoversIfAny()
-            }
+        // Pulihkan sisa sesi sebelumnya (IME asli/setting) bila tidak ada
+        // sesi overlay aktif.
+        if (SessionController.activeController == null && !OverlayBridge.overlayRunning) {
+            SessionController(this, noopHost, autoStart = false)
+                .restoreLeftoversIfAny()
         }
+        handler.removeCallbacks(refreshTick)
+        handler.post(refreshTick)
     }
 
     override fun onPause() {
-        sessionController?.onHostPause()
+        handler.removeCallbacks(refreshTick)
         super.onPause()
     }
 
@@ -121,8 +148,8 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (sessionController != null) {
-            exitSessionToControl()
+        if (showingSettings) {
+            showScreen(settings = false)
         } else {
             @Suppress("DEPRECATION")
             super.onBackPressed()
@@ -137,17 +164,19 @@ class MainActivity : Activity() {
         } catch (e: Throwable) {
             // Abaikan saat aplikasi ditutup.
         }
-        sessionController?.detach()
-        sessionController = null
         super.onDestroy()
+    }
+
+    private val noopHost = object : SessionController.Host {
+        override fun onExitSession() {}
+        override fun openExternal(intent: Intent) {}
     }
 
     private fun applyImmersive() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.insetsController?.let { controller ->
                 controller.hide(
-                    WindowInsets.Type.statusBars() or
-                        WindowInsets.Type.navigationBars(),
+                    WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars(),
                 )
                 controller.systemBarsBehavior =
                     WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -164,7 +193,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------------------ UI kontrol
+    // ------------------------------------------------------------- Komponen UI
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -192,16 +221,20 @@ class MainActivity : Activity() {
             textSize = 15f
             isAllCaps = false
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(if (primary) Color.WHITE else C.text)
+            setTextColor(Color.WHITE)
             background = rounded(if (primary) C.red else C.surfaceHigh, 999)
             stateListAnimator = null
             setOnClickListener { onClick() }
         }
 
+    private fun fullWidth(heightDp: Int, topMarginDp: Int = 0) =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp))
+            .apply { topMargin = dp(topMarginDp) }
+
     private fun sectionTitle(s: String): TextView = text(s, 16f, C.text, bold = true).apply {
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(26); bottomMargin = dp(10) }
+        ).apply { topMargin = dp(28); bottomMargin = dp(10) }
     }
 
     private fun guideText(s: String): TextView = text(s, 13.5f, C.textDim).apply {
@@ -211,62 +244,201 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(10) }
     }
 
-    private fun buildControlUi(): View {
+    private fun statusRow(label: String): Pair<LinearLayout, TextView> {
+        val value = text("Mengecek…", 14.5f, C.textDim, bold = true).apply {
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            )
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(C.surface, 16, C.outline)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) }
+            addView(text(label, 15f, C.text, bold = true))
+            addView(value)
+        }
+        return row to value
+    }
+
+    private fun chipRow(
+        labels: List<String>,
+        store: MutableList<TextView>,
+        onSelect: (Int) -> Unit,
+    ): View {
+        store.clear()
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        labels.forEachIndexed { index, label ->
+            val chip = text(label, 14f, C.text, bold = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(10), dp(16), dp(10))
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { if (index > 0) marginStart = dp(8) }
+                setOnClickListener { onSelect(index) }
+            }
+            store.add(chip)
+            row.addView(chip)
+        }
+        return HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(row)
+        }
+    }
+
+    private fun styleChip(chip: TextView, selected: Boolean) {
+        if (selected) {
+            chip.background = rounded(C.red, 999)
+            chip.setTextColor(Color.WHITE)
+        } else {
+            chip.background = rounded(C.surfaceHigh, 999, C.outline)
+            chip.setTextColor(C.text)
+        }
+    }
+
+    private fun showScreen(settings: Boolean) {
+        showingSettings = settings
+        setContentView(if (settings) buildSettingsUi() else buildHomeUi())
+        applyImmersive()
+        refresh()
+    }
+
+    // ------------------------------------------------------------ Layar utama
+
+    private fun buildHomeUi(): View {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(C.black)
-            setPadding(dp(24), dp(30), dp(24), dp(30))
+            setPadding(dp(24), dp(36), dp(24), dp(30))
         }
-        content.addView(text("VIRTUAL DISPLAY", 11f, C.textDim, bold = true))
-        content.addView(text("BlackBerry Overlay", 34f, C.text, bold = true).apply {
+        content.addView(text("VIRTUAL DISPLAY", 11f, C.red, bold = true))
+        content.addView(text("BlackBerry", 40f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(10) }
         })
         content.addView(guideText(
             "Atas layar virtual dengan home bawaan Android-mu, bawah " +
-                "keyboard BlackBerry. Mode utama sekarang overlay " +
-                "aksesibilitas fullscreen (seperti Dextop) yang menutupi " +
-                "seluruh layar; tombol Keluar di bar navigasi overlay " +
-                "menghentikan sesi dan memulihkan keyboard aslimu.",
+                "keyboard BlackBerry — menutupi seluruh layar.",
         ))
 
-        content.addView(sectionTitle("1. Shizuku"))
-        shizukuStatusText = text("Mengecek…", 14.5f, C.textDim, bold = true)
-        content.addView(shizukuStatusText)
+        val (shizukuRow, shizukuValue) = statusRow("Shizuku")
+        shizukuStatusText = shizukuValue
+        content.addView(shizukuRow.apply {
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
+        })
+        val (a11yRow, a11yValue) = statusRow("Aksesibilitas")
+        accessibilityStatusText = a11yValue
+        content.addView(a11yRow)
+        val (sessionRow, sessionValue) = statusRow("Sesi")
+        sessionStatusText = sessionValue
+        content.addView(sessionRow)
+
+        startButton = pillButton("Mulai Virtual Display", primary = true) {
+            onStartButton()
+        }.apply {
+            textSize = 17f
+            layoutParams = fullWidth(64, topMarginDp = 32)
+        }
+        content.addView(startButton)
+        content.addView(pillButton("Pengaturan") {
+            showScreen(settings = true)
+        }.apply {
+            textSize = 16f
+            layoutParams = fullWidth(56, topMarginDp = 12)
+        })
+
+        content.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            )
+        })
+        content.addView(text(
+            "Tombol Keluar di bar navigasi overlay menghentikan sesi " +
+                "dan memulihkan keyboard aslimu.",
+            12.5f, C.textDim,
+        ).apply {
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.4f)
+        })
+
+        return ScrollView(this).apply {
+            setBackgroundColor(C.black)
+            isFillViewport = true
+            addView(content)
+        }
+    }
+
+    // ------------------------------------------------------- Layar Pengaturan
+
+    private fun buildSettingsUi(): View {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(C.black)
+            setPadding(dp(24), dp(30), dp(24), dp(30))
+        }
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        header.addView(text("Pengaturan", 28f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            )
+        })
+        header.addView(text("Tutup ✕", 15f, C.red, bold = true).apply {
+            isClickable = true
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { showScreen(settings = false) }
+        })
+        content.addView(header)
+
+        // Koneksi
+        content.addView(sectionTitle("Koneksi"))
+        settingsShizukuStatus = text("Mengecek…", 14.5f, C.textDim, bold = true)
+        content.addView(settingsShizukuStatus)
         val shizukuRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(14) }
         }
-        shizukuRow.addView(pillButton("Minta Izin Shizuku", primary = true) {
+        settingsShizukuButton = pillButton("Minta Izin Shizuku", primary = true) {
             onShizukuButton()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
                 .apply { marginEnd = dp(6) }
-        })
+        }
+        shizukuRow.addView(settingsShizukuButton)
         shizukuRow.addView(pillButton("Buka Shizuku") { openShizukuApp() }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
                 .apply { marginStart = dp(6) }
         })
         content.addView(shizukuRow)
+        content.addView(guideText(
+            "Shizuku membuat layar virtual trusted, menjalankan home " +
+                "bawaan Android di sana, dan meneruskan ketikan/sentuhan. " +
+                "Nyalakan lewat Wireless debugging; setelah reboot HP, " +
+                "Shizuku perlu dinyalakan lagi.",
+        ))
 
-        content.addView(sectionTitle("2. Aksesibilitas (overlay)"))
-        accessibilityStatusText = text("Mengecek…", 14.5f, C.textDim, bold = true)
-        content.addView(accessibilityStatusText)
+        settingsAccessibilityStatus = text("Mengecek…", 14.5f, C.textDim, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20) }
+        }
+        content.addView(settingsAccessibilityStatus)
         content.addView(pillButton("Pengaturan Aksesibilitas Sistem") {
             openAccessibilitySettings()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
-            ).apply { topMargin = dp(14) }
-        })
+        }.apply { layoutParams = fullWidth(52, topMarginDp = 14) })
         content.addView(guideText(
             "Aktifkan sekali: Pengaturan > Aksesibilitas > Aplikasi " +
                 "terinstall > Virtual Display > aktifkan. Layanan ini hanya " +
-                "menampilkan jendela overlay; tidak membaca isi layar dan " +
-                "tidak merekam ketikan aplikasi lain.\n\n" +
+                "menampilkan jendela overlay yang menutupi layar; tidak " +
+                "membaca isi layar dan tidak merekam ketikan aplikasi lain.\n\n" +
                 "Bila tombolnya abu-abu karena \"pengaturan terbatas\" " +
                 "HyperOS untuk aplikasi sideload: Pengaturan > Aplikasi > " +
                 "Virtual Display > menu titik tiga (kanan atas) > Izinkan " +
@@ -274,56 +446,107 @@ class MainActivity : Activity() {
                 "Aksesibilitas dan aktifkan.",
         ))
 
-        content.addView(sectionTitle("3. Mulai sesi"))
-        overlayButton = pillButton("Mulai Overlay BlackBerry", primary = true) {
-            onOverlayButton()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(58),
-            )
-        }
-        content.addView(overlayButton)
-        val fallbackRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // Virtual Display
+        content.addView(sectionTitle("Virtual Display"))
+        content.addView(text("Home layar virtual", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(10) }
-        }
-        fallbackRow.addView(pillButton("Mode Activity (Fallback)") {
-            enterSessionUi(autoStart = true, openSettings = false)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
-                .apply { marginEnd = dp(6) }
+            ).apply { bottomMargin = dp(10) }
         })
-        fallbackRow.addView(pillButton("Atur") {
-            enterSessionUi(autoStart = false, openSettings = true)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
-                .apply { marginStart = dp(6) }
+        content.addView(chipRow(
+            listOf("Bawaan Android", "Cadangan aplikasi"), homeModeChips,
+        ) { index ->
+            prefs.edit()
+                .putString("home_mode", if (index == 0) "system" else "fallback")
+                .apply()
+            refresh()
         })
-        content.addView(fallbackRow)
         content.addView(guideText(
-            "Tanpa aksesibilitas, mode activity tetap bisa dipakai: sesi " +
-                "yang sama di dalam aplikasi ini. Menu Atur lengkap (mode " +
-                "home, strategi display, IME, guard) ada di tampilan sesi.",
+            "Default: secondary home bawaan Android-mu (HyperOS/MIUI Home) " +
+                "yang berjalan di layar virtual; aplikasi dibuka dari sana. " +
+                "Home cadangan aplikasi hanya dipakai bila kamu memilihnya " +
+                "atau home bawaan tidak ditemukan/gagal — tidak pernah " +
+                "diganti diam-diam.",
+        ))
+        content.addView(text("Preset resolusi", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(presetLabels, presetChips) { index ->
+            prefs.edit().putInt("selected_preset", index).apply()
+            refresh()
+        })
+        content.addView(text("Kepadatan (DPI)", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(dpiOptions.map { "$it dpi" }, dpiChips) { index ->
+            prefs.edit().putInt("selected_dpi", index).apply()
+            refresh()
+        })
+        safeModeButton = pillButton("") {
+            val next = !prefs.getBoolean("safe_mode_manual", false)
+            prefs.edit().putBoolean("safe_mode_manual", next).apply()
+            DrawerBridge.safeMode = next
+            refresh()
+        }.apply { layoutParams = fullWidth(52, topMarginDp = 20) }
+        content.addView(safeModeButton)
+        content.addView(guideText(
+            "Mode aman: hanya home + keyboard, aplikasi pihak ketiga " +
+                "tidak dibuka. Otomatis aktif bila display decorated+trusted " +
+                "gagal dan freeform guard juga gagal disiapkan. " +
+                "Pilihan di bagian ini berlaku mulai sesi berikutnya.",
         ))
 
-        infoText = text("", 13.5f, C.textDim).apply {
+        // Keyboard
+        content.addView(sectionTitle("Keyboard"))
+        imeStatusText = text("Mengecek…", 14f, C.textDim).apply {
             setLineSpacing(0f, 1.45f)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(22) }
         }
-        content.addView(infoText)
+        content.addView(imeStatusText)
+        content.addView(pillButton("Pengaturan Keyboard Sistem") {
+            openImeSettings()
+        }.apply { layoutParams = fullWidth(52, topMarginDp = 14) })
+        content.addView(guideText(
+            "Selama layar virtual aktif, Keyboard BlackBerry dijadikan " +
+                "keyboard aktif sementara agar keyboard Android-mu tidak " +
+                "muncul menimpa saat mengetik di aplikasi layar virtual. " +
+                "Saat sesi berhenti, keyboard aslimu dipulihkan persis. " +
+                "Bila penggantian otomatis ditolak HyperOS, aktifkan " +
+                "\"Keyboard BlackBerry\" manual sekali lewat tombol di atas.",
+        ))
+
+        // Diagnostik
+        content.addView(sectionTitle("Diagnostik"))
+        diagnosticsText = text("", 12.5f, C.textDim).apply {
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(0f, 1.4f)
+            background = rounded(C.panel, 16, C.outline)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        content.addView(diagnosticsText)
+        content.addView(guideText(
+            "Panel Redmi 12C maksimum 60Hz: targetnya 60fps stabil, " +
+                "bukan di atas 60Hz. Sebagian aplikasi menolak display " +
+                "sekunder atau tampil hitam (DRM). Aplikasi dibuka " +
+                "fullscreen dari home bawaan; mode freeform dihindari " +
+                "karena membuat SystemUI HyperOS crash.",
+        ))
+
+        // Tentang
+        content.addView(sectionTitle("Tentang"))
+        val version = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "-"
+        } catch (e: Throwable) {
+            "-"
+        }
         content.addView(text(
-            "Virtual Display v2.5 • overlay aksesibilitas + home bawaan + IME BlackBerry • tanpa root",
-            12f, C.textDim,
-        ).apply {
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(26) }
-        })
+            "Virtual Display v$version • overlay aksesibilitas + home " +
+                "bawaan + IME BlackBerry • tanpa root",
+            13f, C.textDim,
+        ).apply { setLineSpacing(0f, 1.4f) })
 
         return ScrollView(this).apply {
             setBackgroundColor(C.black)
@@ -331,66 +554,128 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refreshControl() {
-        if (!::shizukuStatusText.isInitialized || sessionController != null) return
-        val (shizukuLabel, shizukuColor) = when {
+    // ------------------------------------------------------------------ Status
+
+    private fun shizukuReady(): Boolean =
+        ShizukuShell.isInstalled(this) && ShizukuShell.isRunning() &&
+            ShizukuShell.hasPermission()
+
+    private fun refresh() {
+        val (shizukuLabel, shizukuColor, shizukuButtonLabel) = when {
             !ShizukuShell.isInstalled(this) ->
-                "●  Shizuku belum terinstall" to C.red
+                Triple("● Belum terinstall", C.red, "Shizuku Belum Ada")
             !ShizukuShell.isRunning() ->
-                "●  Shizuku terinstall, tapi belum jalan" to C.amber
+                Triple("● Belum jalan", C.amber, "Cek Lagi")
             !ShizukuShell.hasPermission() ->
-                "●  Shizuku jalan, izin belum diberikan" to C.amber
+                Triple("● Izin belum diberikan", C.amber, "Minta Izin Shizuku")
             ShizukuShell.isReady() -> {
                 val uid = try { Shizuku.getUid() } catch (e: Throwable) { -1 }
-                "●  Shizuku siap (uid $uid)" to C.green
+                Triple("● Siap (uid $uid)", C.green, "Shizuku Siap ✓")
             }
-            else -> "●  Izin OK, menghubungkan proses privileged…" to C.amber
+            else -> Triple("● Menghubungkan…", C.amber, "Hubungkan Ulang")
         }
-        shizukuStatusText.text = shizukuLabel
-        shizukuStatusText.setTextColor(shizukuColor)
-        if (!ShizukuShell.isReady() && ShizukuShell.hasPermission()) {
-            ShizukuShell.ensureBound(this) { runOnUiThread { refreshControl() } }
+        if (shizukuReady() && !ShizukuShell.isReady()) {
+            ShizukuShell.ensureBound(this) { runOnUiThread { refresh() } }
         }
-
         val a11yOn = OverlayBridge.isAccessibilityEnabled(this)
-        accessibilityStatusText.text = when {
-            OverlayBridge.overlayRunning -> "●  Overlay AKTIF menutupi layar"
-            a11yOn -> "●  Aksesibilitas aktif — overlay siap"
-            else -> "●  Aksesibilitas belum aktif"
-        }
-        accessibilityStatusText.setTextColor(
-            if (a11yOn || OverlayBridge.overlayRunning) C.green else C.amber,
-        )
-        overlayButton.text = if (OverlayBridge.overlayRunning) {
-            "Hentikan Overlay"
-        } else {
-            "Mulai Overlay BlackBerry"
-        }
+        val running = OverlayBridge.overlayRunning
 
-        val prefs = getSharedPreferences("virtual_display", Context.MODE_PRIVATE)
-        val imeNow = try {
-            Settings.Secure.getString(
-                contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD,
-            )
-        } catch (e: Throwable) {
-            null
+        if (!showingSettings && ::shizukuStatusText.isInitialized) {
+            shizukuStatusText.text = shizukuLabel
+            shizukuStatusText.setTextColor(shizukuColor)
+            accessibilityStatusText.text =
+                if (a11yOn) "● Aktif" else "● Belum aktif"
+            accessibilityStatusText.setTextColor(if (a11yOn) C.green else C.amber)
+            sessionStatusText.text =
+                if (running) "● Berjalan" else "● Berhenti"
+            sessionStatusText.setTextColor(if (running) C.green else C.textDim)
+            startButton.text =
+                if (running) "Hentikan Virtual Display" else "Mulai Virtual Display"
         }
-        infoText.text =
-            "Overlay: ${OverlayBridge.overlayStatus}\n" +
-                "Aksesibilitas: ${if (a11yOn) "aktif" else "belum aktif"}\n" +
-                "Mode home: " +
-                "${if (prefs.getString("home_mode", "system") == "system") "bawaan Android" else "cadangan aplikasi"}\n" +
-                "Keyboard aktif sekarang: ${imeNow ?: "-"}"
+        if (showingSettings && ::settingsShizukuStatus.isInitialized) {
+            settingsShizukuStatus.text = "Shizuku: $shizukuLabel"
+            settingsShizukuStatus.setTextColor(shizukuColor)
+            settingsShizukuButton.text = shizukuButtonLabel
+            settingsAccessibilityStatus.text =
+                "Aksesibilitas: ${if (a11yOn) "● aktif — overlay siap" else "● belum aktif"}"
+            settingsAccessibilityStatus.setTextColor(
+                if (a11yOn) C.green else C.amber,
+            )
+            val homeMode = prefs.getString("home_mode", "system") ?: "system"
+            homeModeChips.forEachIndexed { i, chip ->
+                styleChip(chip, (i == 0) == (homeMode == "system"))
+            }
+            val preset = prefs.getInt("selected_preset", 0)
+            presetChips.forEachIndexed { i, chip -> styleChip(chip, i == preset) }
+            val dpi = prefs.getInt("selected_dpi", 1)
+            dpiChips.forEachIndexed { i, chip -> styleChip(chip, i == dpi) }
+            safeModeButton.text = if (prefs.getBoolean("safe_mode_manual", false)) {
+                "Mode Aman Manual: AKTIF (ketuk untuk matikan)"
+            } else {
+                "Mode Aman Manual: mati (ketuk untuk aktifkan)"
+            }
+            val imeNow = try {
+                Settings.Secure.getString(
+                    contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD,
+                )
+            } catch (e: Throwable) {
+                null
+            }
+            val imeOriginal = prefs.getString("ime_original", null)
+            imeStatusText.text =
+                "Keyboard aktif sekarang: ${imeNow ?: "-"}\n" +
+                    "Keyboard asli tersimpan: ${imeOriginal ?: "-"}"
+            diagnosticsText.text =
+                SessionController.lastDiagnostics +
+                    if (SessionController.lastLog.isNotEmpty()) {
+                        "\n\nCatatan:\n" + SessionController.lastLog
+                    } else {
+                        ""
+                    }
+        }
     }
 
-    // ------------------------------------------------------------- Aksi kontrol
+    // -------------------------------------------------------------------- Aksi
+
+    private fun onStartButton() {
+        if (OverlayBridge.overlayRunning) {
+            OverlayBridge.handler?.stopOverlay()
+            handler.postDelayed({ refresh() }, 400)
+            return
+        }
+        if (!OverlayBridge.isAccessibilityEnabled(this)) {
+            toast("Aktifkan aksesibilitas Virtual Display dulu bro.")
+            showScreen(settings = true)
+            return
+        }
+        if (!shizukuReady()) {
+            toast("Shizuku belum siap bro — selesaikan dulu di Pengaturan.")
+            showScreen(settings = true)
+            return
+        }
+        val handlerService = OverlayBridge.handler
+        if (handlerService == null) {
+            toast(
+                "Aksesibilitas aktif tapi layanan belum terhubung — " +
+                    "tunggu sebentar atau matikan-nyalakan di Pengaturan.",
+            )
+            refresh()
+            return
+        }
+        if (handlerService.startOverlay()) {
+            toast("Virtual Display dimulai — tombol Keluar untuk berhenti.")
+        } else {
+            toast("Virtual Display sudah jalan bro.")
+        }
+        handler.postDelayed({ refresh() }, 400)
+    }
 
     private fun onShizukuButton() {
         when {
             !ShizukuShell.isInstalled(this) ->
                 toast("Install Shizuku dulu bro (Play Store / GitHub).")
             !ShizukuShell.isRunning() -> {
-                refreshControl()
+                refresh()
                 toast("Nyalakan Shizuku dulu lewat Wireless debugging, lalu kembali ke sini.")
             }
             !ShizukuShell.hasPermission() -> try {
@@ -400,7 +685,7 @@ class MainActivity : Activity() {
             }
             ShizukuShell.isReady() -> toast("Shizuku sudah siap bro.")
             else -> ShizukuShell.ensureBound(this) {
-                runOnUiThread { refreshControl() }
+                runOnUiThread { refresh() }
             }
         }
     }
@@ -422,97 +707,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun onOverlayButton() {
-        if (OverlayBridge.overlayRunning) {
-            OverlayBridge.handler?.stopOverlay()
-            handler.postDelayed({ refreshControl() }, 400)
-            return
+    private fun openImeSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+        } catch (e: Exception) {
+            toast("Pengaturan keyboard tidak bisa dibuka: ${e.message}")
         }
-        if (!OverlayBridge.isAccessibilityEnabled(this)) {
-            toast(
-                "Aktifkan aksesibilitas Virtual Display dulu bro, " +
-                    "lalu kembali ke sini.",
-            )
-            openAccessibilitySettings()
-            return
-        }
-        val handlerService = OverlayBridge.handler
-        if (handlerService == null) {
-            toast(
-                "Aksesibilitas aktif tapi layanan belum terhubung — " +
-                    "tunggu sebentar atau matikan-nyalakan di Pengaturan.",
-            )
-            refreshControl()
-            return
-        }
-        if (handlerService.startOverlay()) {
-            toast("Overlay BlackBerry dimulai — tombol Keluar untuk berhenti.")
-        } else {
-            toast("Overlay sudah jalan bro.")
-        }
-        handler.postDelayed({ refreshControl() }, 400)
-    }
-
-    // ---------------------------------------------------- Sesi activity fallback
-
-    private val noopHost = object : SessionController.Host {
-        override fun onExitSession() {}
-        override fun openExternal(intent: Intent) {}
-    }
-
-    private val sessionHost = object : SessionController.Host {
-        override fun onExitSession() {
-            exitSessionToControl()
-        }
-
-        override fun openExternal(intent: Intent) {
-            try {
-                startActivity(intent)
-            } catch (e: Exception) {
-                toast("Tidak bisa membuka: ${e.message}")
-            }
-        }
-
-        override fun onRequestOverlay() {
-            // Pindah dari mode activity ke overlay: hentikan sesi activity
-            // dulu (VD + IME dipulihkan), baru mulai overlay.
-            exitSessionToControl()
-            handler.postDelayed({ onOverlayButton() }, 500)
-        }
-
-        override fun keepScreenOn(on: Boolean) {
-            if (on) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            } else {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
-        }
-    }
-
-    private fun enterSessionUi(autoStart: Boolean, openSettings: Boolean) {
-        if (OverlayBridge.overlayRunning) {
-            toast("Overlay sedang aktif bro — hentikan dulu lewat tombol Keluar di overlay.")
-            return
-        }
-        if (sessionController != null) return
-        val controller = SessionController(
-            this, SessionController.Mode.ACTIVITY, sessionHost, autoStart,
-        )
-        sessionController = controller
-        setContentView(controller.buildUi())
-        controller.attach()
-        controller.onHostResume()
-        if (openSettings) controller.showSettings(true)
-        if (autoStart) controller.startSession()
-    }
-
-    private fun exitSessionToControl() {
-        sessionController?.detach()
-        sessionController = null
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        setContentView(buildControlUi())
-        applyImmersive()
-        refreshControl()
     }
 
     private fun toast(message: String) {
@@ -520,6 +720,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        const val EXTRA_OPEN_SETTINGS = "open_settings"
         private const val REQUEST_SHIZUKU_PERMISSION = 1001
     }
 }

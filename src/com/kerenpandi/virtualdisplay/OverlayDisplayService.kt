@@ -13,7 +13,7 @@ import android.view.accessibility.AccessibilityEvent
  * Metode overlay display (seperti Dextop; kode orisinal): layanan
  * aksesibilitas ini menambahkan jendela fullscreen
  * TYPE_ACCESSIBILITY_OVERLAY yang menutupi seluruh layar utama, berisi
- * susunan BlackBerry yang sama seperti mode activity — atas SurfaceView
+ * susunan BlackBerry — atas SurfaceView
  * host virtual display, bar navigasi, bawah keyboard BlackBerry.
  * Pengalaman tetap di depan walau aplikasi di layar utama berubah, tanpa
  * izin SYSTEM_ALERT_WINDOW.
@@ -42,9 +42,8 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
         // Pulihkan sisa sesi sebelumnya (IME asli/setting) bila tidak ada
         // sesi aktif, mis. aplikasi terbunuh saat overlay berjalan.
         if (SessionController.activeController == null) {
-            SessionController(
-                this, SessionController.Mode.OVERLAY, noopHost, autoStart = false,
-            ).restoreLeftoversIfAny()
+            SessionController(this, noopHost, autoStart = false)
+                .restoreLeftoversIfAny()
         }
     }
 
@@ -81,6 +80,24 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
             removeOverlayWindow()
         }
 
+        override fun onOpenSettings() {
+            // Satu sumber UI Pengaturan di MainActivity: sesi sudah
+            // dihentikan controller, hapus overlay lalu buka Pengaturan.
+            removeOverlayWindow()
+            try {
+                startActivity(
+                    Intent(this@OverlayDisplayService, MainActivity::class.java)
+                        .addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                        )
+                        .putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true),
+                )
+            } catch (e: Exception) {
+                // MainActivity tidak bisa dibuka di perangkat ini.
+            }
+        }
+
         override fun openExternal(intent: Intent) {
             // Layar eksternal (pengaturan dll.) tidak boleh tertutup
             // overlay: hentikan sesi + hapus overlay dulu, baru buka.
@@ -100,9 +117,7 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
         if (overlayView != null) return false
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         windowManager = wm
-        val session = SessionController(
-            this, SessionController.Mode.OVERLAY, host, autoStart = true,
-        )
+        val session = SessionController(this, host, autoStart = true)
         controller = session
         val view = session.buildUi()
         val params = WindowManager.LayoutParams(

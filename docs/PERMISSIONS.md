@@ -5,7 +5,7 @@ fitur ditulis. Prinsipnya: minta izin sesempit mungkin, hanya saat
 dibutuhkan, dan jelaskan ke pengguna dalam bahasa Indonesia di UI.
 Tidak ada izin runtime Android yang diminta aplikasi ini selain persetujuan
 Shizuku itu sendiri dan aktivasi manual layanan aksesibilitas overlay oleh
-pengguna di Pengaturan sistem (v2.5).
+pengguna di Pengaturan sistem.
 
 ## Izin yang dipakai
 
@@ -13,9 +13,11 @@ pengguna di Pengaturan sistem (v2.5).
 
 - **Untuk apa:** menerima binder dari server Shizuku dan meminta persetujuan
   pengguna memakai proses privileged (identitas shell uid 2000 / root).
-  Proses itu membuat display lewat IDisplayManager sistem
-  (trusted + SHOW_SYSTEM_DECORATIONS, Surface host SurfaceView diteruskan
-  lewat AIDL; fallback DisplayManager konteks shell), menjalankan
+  Proses itu membuat overlay display sistem lewat setting global
+  `overlay_display_devices` (own_content_only +
+  should_show_system_decorations; spek polos cadangan bila ROM
+  menolak) dan mirror isinya ke Surface host SurfaceView lewat AIDL,
+  memulihkan setting itu persis saat berhenti, menjalankan
   `am start --display <id> --windowingMode 1 ...` (home bawaan Android
   sebagai activity type HOME, selalu fullscreen), injeksi InputEvent
   langsung async untuk ketikan/sentuhan, penggantian IME sementara
@@ -24,14 +26,14 @@ pengguna di Pengaturan sistem (v2.5).
   `show_ime_with_hard_keyboard=0` sementara dengan simpan+pulihkan bila
   ditolak),
   (AIDL oneway, fallback `input -d <id> ...`), serta — **hanya di jalur
-  aman fallback** bila display decorated+trusted gagal — **freeform guard
+  aman** bila overlay display tidak decorated — **freeform guard
   sementara**: membaca nilai asli `enable_freeform_support` dan
   `force_desktop_mode_on_external_displays`, mematikannya selama display
   aktif, lalu memulihkannya persis (termasuk menghapus bila semula null)
-  saat display berhenti/aplikasi dibuka lagi. Di jalur utama
-  decorated+trusted setting global itu tidak diubah sama sekali. Nilai
+  saat display berhenti/aplikasi dibuka lagi. Di jalur decorated
+  setting global itu tidak diubah sama sekali. Nilai
   asli disimpan di SharedPreferences aplikasi dan di proses privileged.
-  `force_resizable_activities` hanya dibaca untuk diagnostik di menu Atur.
+  `force_resizable_activities` hanya dibaca untuk diagnostik di Pengaturan.
   Home bawaan dideteksi lewat `<queries>` `MAIN`+`SECONDARY_HOME`+
   `DEFAULT` dan `MAIN`+`HOME`+`DEFAULT` plus package `com.miui.home`;
   home cadangan aplikasi tidak lagi menyatakan kategori
@@ -42,10 +44,9 @@ pengguna di Pengaturan sistem (v2.5).
   meta-data `moe.shizuku.client.V3_SUPPORT`, dan permintaan persetujuan
   runtime lewat `Shizuku.requestPermission()` — hanya saat pengguna menekan
   tombol "Minta Izin Shizuku".
-- **Tanpa izin ini:** aplikasi tetap jalan — virtual display buatan
-  aplikasi + home cadangan berfungsi; display tidak trusted, home
-  bawaan/penggantian IME otomatis dan penerusan sentuhan/ketikan tidak
-  bisa diandalkan (batasan Android, bukan pilihan kami).
+- **Tanpa izin ini:** virtual display tidak bisa dimulai, karena
+  overlay display dan penerusan sentuhan/ketikan butuh proses
+  privileged; tombol Mulai mengarahkan pengguna ke Pengaturan.
 
 ### 2. `BIND_INPUT_METHOD` — IME Keyboard BlackBerry
 
@@ -62,13 +63,13 @@ pengguna di Pengaturan sistem (v2.5).
   dengan sisa sesi, IME asli dipulihkan persis. Aplikasi tidak pernah
   meninggalkan pengguna dengan IME ini sebagai default di luar sesi VD.
   Bila penggantian otomatis ditolak, pengguna bisa mengaktifkan manual
-  sekali di pengaturan keyboard sistem (tombol di menu Atur).
+  sekali di pengaturan keyboard sistem (tombol di Pengaturan).
 - **Bentuknya:** deklarasi `<service>` dengan
   `android:permission="android.permission.BIND_INPUT_METHOD"` — izin
   ini dipegang sistem, bukan diminta ke pengguna; yang menentukan IME
   aktif tetap pengguna/sistem.
 
-### 3. `BIND_ACCESSIBILITY_SERVICE` — overlay display (v2.5)
+### 3. `BIND_ACCESSIBILITY_SERVICE` — overlay display (satu-satunya metode)
 
 - **Untuk apa:** metode overlay display seperti Dextop.
   `OverlayDisplayService` menambahkan jendela fullscreen
@@ -101,12 +102,12 @@ pengguna di Pengaturan sistem (v2.5).
   > Aplikasi > Virtual Display > menu titik tiga > Izinkan pengaturan
   terbatas, lalu ulangi aktivasi. Status aktif/belum dideteksi dari
   `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES` +
-  `ACCESSIBILITY_ENABLED` dan ditampilkan di layar kontrol + menu
-  Atur. Pengguna bisa menonaktifkannya kapan saja di Pengaturan yang
+  `ACCESSIBILITY_ENABLED` dan ditampilkan di layar utama +
+  Pengaturan. Pengguna bisa menonaktifkannya kapan saja di Pengaturan yang
   sama.
-- **Tanpa izin ini:** aplikasi tetap jalan dengan mode activity
-  fallback (sesi yang sama di dalam `MainActivity`); hanya lapisan
-  overlay penutup layar yang tidak tersedia.
+- **Tanpa izin ini:** virtual display tidak bisa dimulai, karena
+  overlay aksesibilitas adalah satu-satunya metode (metode langsung
+  di dalam activity sudah dihapus).
 - **Bentuknya:** deklarasi `<service>` dengan
   `android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"`,
   intent-filter `android.accessibilityservice.AccessibilityService`,
@@ -131,7 +132,7 @@ pengguna di Pengaturan sistem (v2.5).
 | `POST_NOTIFICATIONS` | ❌ Tidak | Tidak ada notifikasi yang perlu ditampilkan. |
 | `FOREGROUND_SERVICE` (+ tipe FGS Android 14) | ❌ Tidak (untuk sekarang) | Virtual display terikat `Surface` host `SurfaceView`; kalau aplikasi ke latar, permukaan dihancurkan sistem dan display mati — foreground service tidak bisa menyelamatkan permukaan itu. Selama host terlihat, proses tidak akan dibunuh. Kalau nanti ada mode "display tetap hidup di latar" (permukaan offscreen), barulah FGS tipe `specialUse`/`mediaProjection` dievaluasi lagi beserta `POST_NOTIFICATIONS`. |
 | `WAKE_LOCK` | ❌ Tidak | Cukup `FLAG_KEEP_SCREEN_ON` pada jendela selama display hidup; tidak perlu menahan CPU saat layar mati. |
-| `SYSTEM_ALERT_WINDOW` (overlay) | ❌ Tidak | Overlay memakai jendela aksesibilitas `TYPE_ACCESSIBILITY_OVERLAY` (v2.5), bukan izin overlay khusus ini. |
+| `SYSTEM_ALERT_WINDOW` (overlay) | ❌ Tidak | Overlay memakai jendela aksesibilitas `TYPE_ACCESSIBILITY_OVERLAY`, bukan izin overlay khusus ini. |
 | `AccessibilityService` untuk membaca layar/input | ❌ Tidak | Aksesibilitas hanya untuk jendela overlay (lihat bagian 3): `canRetrieveWindowContent=false`, tanpa flag filter key/retrieve windows, event diabaikan. Input tetap diinjeksi lewat Shizuku. |
 | `QUERY_ALL_PACKAGES` untuk cari home | ❌ Tidak | `<queries>` SECONDARY_HOME/HOME + package com.miui.home cukup untuk deteksi kandidat home bawaan. |
 | `INTERNET` | ❌ Tidak | Aplikasi tidak mengakses jaringan sama sekali. (Build mengunduh Shizuku API dari Maven Central, tapi itu di mesin build, bukan di HP.) |

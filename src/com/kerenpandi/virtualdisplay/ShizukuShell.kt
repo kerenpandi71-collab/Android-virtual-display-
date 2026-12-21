@@ -105,32 +105,8 @@ object ShizukuShell {
     }
 
     /**
-     * Buat VirtualDisplay dari proses privileged (trusted, milik shell).
-     * [onResult] dipanggil di thread latar dengan hasil mentah AIDL:
-     * "ok:<displayId>:<displayFlags>:<strategi>" atau "error:<pesan>".
-     */
-    fun createVirtualDisplay(
-        surface: Surface, width: Int, height: Int, dpi: Int,
-        onResult: (String) -> Unit,
-    ) {
-        val current = service
-        if (current == null) {
-            onResult("error:Proses privileged Shizuku belum terhubung.")
-            return
-        }
-        executor.execute {
-            val result = try {
-                current.createVirtualDisplay(surface, width, height, dpi)
-            } catch (e: Exception) {
-                "error:${e.javaClass.simpleName}: ${e.message}"
-            }
-            onResult(result)
-        }
-    }
-
-    /**
      * Metode overlay display ala Dextop (overlay_display_devices + mirror
-     * ke Surface host). Hasil mentah sama seperti [createVirtualDisplay].
+     * ke Surface host). Hasil mentah "ok:<id>:<flags>:<strategi>" atau "error:<pesan>".
      */
     fun createOverlayDisplay(
         surface: Surface, width: Int, height: Int, dpi: Int,

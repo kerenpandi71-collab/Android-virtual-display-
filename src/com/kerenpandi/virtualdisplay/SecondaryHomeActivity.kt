@@ -781,7 +781,7 @@ class SecondaryHomeActivity : Activity() {
         if (DrawerBridge.safeMode) {
             toast(
                 "Mode aman aktif bro: aplikasi pihak ketiga tidak dibuka agar " +
-                    "SystemUI tidak crash. Matikan mode aman di menu Atur bila mau mencoba.",
+                    "SystemUI tidak crash. Matikan mode aman di Pengaturan bila mau mencoba.",
             )
             return
         }
