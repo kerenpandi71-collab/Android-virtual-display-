@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
@@ -25,6 +26,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -40,7 +42,7 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Virtual Display v2.1 — desain dua bagian gaya Minimal OS / BlackBerry:
+ * Virtual Display v2.2 — desain dua bagian gaya Minimal OS / BlackBerry:
  *
  * - Atas (±63% tinggi jendela): pratinjau virtual display hitam minimalis.
  *   Resolusi default mengikuti aspek area atas (lebar 720) supaya aplikasi
@@ -55,7 +57,7 @@ import kotlin.math.roundToInt
  *   indikator mode ketik, tombol Aplikasi (drawer di home) dan Atur.
  * - Bawah (±31% + bar navigasi tipis, total ±37%): keyboard QWERTY gaya BlackBerry buatan sendiri
  *   ([KeyboardView]). Ketikan dikirim ke aplikasi fokus di virtual display
- *   via Shizuku (`input -d <id> keyevent/keycombination`); bila Shizuku
+ *   via injeksi InputEvent langsung Shizuku (fallback `input -d`); bila Shizuku
  *   belum siap, ketikan masuk kolom uji lokal.
  *
  * Display dibuat lewat proses privileged Shizuku bila siap (trusted,
@@ -136,6 +138,22 @@ class MainActivity : Activity() {
 
     private var localBuffer = StringBuilder()
 
+    // Freeform guard + diagnostik + mode aman + FPS pratinjau
+    private val prefs by lazy { getSharedPreferences("virtual_display", Context.MODE_PRIVATE) }
+    private var guardOriginals: String? = null
+    private var guardActive = false
+    private var guardStatus = "belum disiapkan"
+    private var settingsDiagnostic = "belum dibaca"
+    private var safeModeManual = false
+    private var safeModeAuto = false
+    private lateinit var safeModeButton: Button
+    private var previewFps = 0
+    private var frameCount = 0
+    private var frameWindowStart = 0L
+    private var directInputOk: Boolean? = null
+
+    private fun effectiveSafeMode(): Boolean = safeModeManual || safeModeAuto
+
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {
             log("Display #$displayId ditambahkan sistem.")
@@ -170,7 +188,14 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        safeModeManual = prefs.getBoolean("safe_mode_manual", false)
+        guardOriginals = prefs.getString("guard_originals", null)
+        if (guardOriginals != null) {
+            guardStatus = "sisa sesi sebelumnya terdeteksi, akan dipulihkan saat Shizuku siap"
+        }
+        DrawerBridge.safeMode = effectiveSafeMode()
         setContentView(buildUi())
+        hideSystemIme()
         displayManager.registerDisplayListener(displayListener, handler)
         try {
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
@@ -188,7 +213,20 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         applyImmersive()
+        hideSystemIme()
         refreshShizuku()
+    }
+
+    private fun hideSystemIme() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.hide(WindowInsets.Type.ime())
+            }
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+        } catch (e: Throwable) {
+            // Keyboard BlackBerry adalah panel aplikasi; IME sistem tidak dipakai.
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -280,6 +318,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
             surfaceTextureListener = surfaceListener
+            isOpaque = true
             setOnTouchListener { view, event -> handlePreviewTouch(view, event) }
         }
         topFrame.addView(textureView)
@@ -520,6 +559,28 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginStart = dp(6) }
         })
         content.addView(actionRow)
+        safeModeButton = pillButton("") {
+            safeModeManual = !safeModeManual
+            prefs.edit().putBoolean("safe_mode_manual", safeModeManual).apply()
+            DrawerBridge.safeMode = effectiveSafeMode()
+            log("Mode aman manual ${if (safeModeManual) "AKTIF" else "mati"}.")
+            refreshInfo()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50),
+            ).apply { topMargin = dp(10) }
+        }
+        content.addView(safeModeButton)
+        content.addView(text(
+            "Mode aman: hanya secondary home + keyboard, aplikasi pihak ketiga " +
+                "tidak dibuka. Otomatis aktif bila freeform guard gagal disiapkan.",
+            12.5f, C.textDim,
+        ).apply {
+            setLineSpacing(0f, 1.4f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        })
 
         content.addView(sectionTitle("Preset resolusi"))
         content.addView(chipRow(presets.map { it.label }, presetChips) { index ->
@@ -551,8 +612,10 @@ class MainActivity : Activity() {
 
         content.addView(sectionTitle("Batasan — jujur aja bro"))
         content.addView(text(
-            "• Ketikan & sentuhan diteruskan per perintah shell Shizuku: ada jeda " +
-                "puluhan–ratusan milidetik per tombol, drag kontinu terasa patah-patah.\n" +
+            "• Panel Redmi 12C maksimum 60Hz: targetnya 60fps stabil tanpa jank, " +
+                "bukan di atas 60Hz. FPS pratinjau terlihat di info di atas.\n" +
+                "• Ketikan & sentuhan diinjeksi langsung via Shizuku; bila ditolak, " +
+                "fallback perintah shell yang lebih lambat.\n" +
                 "• Sebagian aplikasi menolak display sekunder atau tampil hitam (DRM).\n" +
                 "• Aplikasi dibuka fullscreen dari secondary home di layar virtual; " +
                 "mode freeform sengaja dihindari (membuat SystemUI HyperOS crash).\n" +
@@ -566,7 +629,7 @@ class MainActivity : Activity() {
         }
         content.addView(logText)
         content.addView(text(
-            "Virtual Display v2.1 • secondary home launcher • tanpa root",
+            "Virtual Display v2.2 • secondary home launcher • tanpa root",
             12f, C.textDim,
         ).apply {
             gravity = Gravity.CENTER
@@ -596,6 +659,14 @@ class MainActivity : Activity() {
         if (show) {
             refreshShizuku()
             refreshInfo()
+            if (ShizukuShell.isReady() && !guardActive) {
+                ShizukuShell.readFreeformSettings { result ->
+                    runOnUiThread {
+                        if (!result.contains("error")) settingsDiagnostic = result
+                        refreshInfo()
+                    }
+                }
+            }
         }
     }
 
@@ -656,7 +727,19 @@ class MainActivity : Activity() {
             }
             return true
         }
-        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+            val now = SystemClock.uptimeMillis()
+            if (frameWindowStart == 0L) frameWindowStart = now
+            frameCount++
+            if (now - frameWindowStart >= 1000L) {
+                previewFps = (frameCount * 1000L / (now - frameWindowStart)).toInt()
+                frameCount = 0
+                frameWindowStart = now
+                if (::settingsPanel.isInitialized && settingsPanel.visibility == View.VISIBLE) {
+                    refreshInfo()
+                }
+            }
+        }
     }
 
     /** Resolusi efektif preset terpilih; preset otomatis mengikuti aspek area atas. */
@@ -692,7 +775,7 @@ class MainActivity : Activity() {
                 if (gen != displayGeneration) return@postDelayed
                 releaseDisplayOnly()
                 createVirtualDisplay(st)
-            }, 450)
+            }, 900)
         } else {
             releaseDisplayOnly()
             createVirtualDisplay(st)
@@ -705,7 +788,7 @@ class MainActivity : Activity() {
         creatingDisplay = true
         refreshInfo()
         when {
-            ShizukuShell.isReady() -> createPrivilegedDisplay(st, gen)
+            ShizukuShell.isReady() -> prepareGuardThenCreate(st, gen)
             ShizukuShell.hasPermission() -> {
                 // Izin sudah ada: tunggu proses privileged sebentar agar
                 // display bisa dibuat trusted oleh shell, bukan aplikasi.
@@ -722,13 +805,89 @@ class MainActivity : Activity() {
                     runOnUiThread {
                         if (!decided && gen == displayGeneration) {
                             decided = true
-                            if (ok) createPrivilegedDisplay(st, gen)
+                            if (ok) prepareGuardThenCreate(st, gen)
                             else createAppDisplay(st, gen)
                         }
                     }
                 }
             }
             else -> createAppDisplay(st, gen)
+        }
+    }
+
+    /**
+     * Pulihkan sisa guard sesi sebelumnya (bila ada), lalu siapkan guard
+     * baru SEBELUM VD dibuat. Gagal guard -> mode aman otomatis, VD tetap
+     * dibuat untuk home+keyboard saja.
+     */
+    private fun prepareGuardThenCreate(st: SurfaceTexture, gen: Int) {
+        val leftover = guardOriginals
+        if (leftover != null && !guardActive) {
+            log("Memulihkan setting freeform sisa sesi sebelumnya…")
+            ShizukuShell.restoreFreeformGuard(leftover) { result ->
+                runOnUiThread {
+                    if (result.startsWith("ok:")) {
+                        settingsDiagnostic = result.removePrefix("ok:")
+                        guardOriginals = null
+                        prefs.edit().remove("guard_originals").apply()
+                        log("Setting freeform sisa sesi dipulihkan: $settingsDiagnostic")
+                    } else {
+                        log("Gagal memulihkan sisa guard: ${result.take(180)}")
+                    }
+                    if (gen == displayGeneration) prepareGuardThenCreate(st, gen)
+                }
+            }
+            return
+        }
+        ShizukuShell.prepareFreeformGuard { result ->
+            runOnUiThread {
+                if (gen != displayGeneration) return@runOnUiThread
+                if (result.startsWith("ok:")) {
+                    val originals = result.removePrefix("ok:")
+                    guardOriginals = originals
+                    guardActive = true
+                    guardStatus = "aktif (freeform+desktop dimatikan sementara)"
+                    settingsDiagnostic = originals
+                    safeModeAuto = false
+                    prefs.edit().putString("guard_originals", originals).apply()
+                    log("Freeform guard aktif. Nilai asli: $originals")
+                } else {
+                    guardActive = false
+                    guardStatus = "GAGAL disiapkan -> mode aman otomatis"
+                    safeModeAuto = true
+                    log("Freeform guard gagal: ${result.take(220)}")
+                    toast("Freeform guard gagal, mode aman aktif bro. Cek menu Atur.")
+                }
+                DrawerBridge.safeMode = effectiveSafeMode()
+                createPrivilegedDisplay(st, gen)
+            }
+        }
+    }
+
+    private fun restoreGuardAfterStop() {
+        val originals = guardOriginals ?: return
+        if (!guardActive) return
+        guardActive = false
+        if (!ShizukuShell.isReady()) {
+            guardStatus = "menunggu Shizuku untuk memulihkan setting"
+            log("Guard belum dipulihkan: Shizuku tidak siap, nilai asli tersimpan.")
+            refreshInfo()
+            return
+        }
+        ShizukuShell.restoreFreeformGuard(originals) { result ->
+            runOnUiThread {
+                if (result.startsWith("ok:")) {
+                    settingsDiagnostic = result.removePrefix("ok:")
+                    guardOriginals = null
+                    guardStatus = "dipulihkan ke nilai asli"
+                    prefs.edit().remove("guard_originals").apply()
+                    log("Setting freeform dipulihkan: $settingsDiagnostic")
+                } else {
+                    guardStatus = "GAGAL dipulihkan, akan dicoba lagi saat aplikasi dibuka"
+                    log("Gagal memulihkan guard: ${result.take(180)}")
+                }
+                refreshInfo()
+            }
         }
     }
 
@@ -785,11 +944,9 @@ class MainActivity : Activity() {
             // flag sentuh/rotasi tersembunyi dicoba dulu, lalu yang publik.
             val flagSets = listOf(
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
                     FLAG_SUPPORTS_TOUCH or FLAG_ROTATES_WITH_CONTENT or
                     FLAG_DESTROY_CONTENT_ON_REMOVAL,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC,
                 0,
             )
             var vd: VirtualDisplay? = null
@@ -837,6 +994,10 @@ class MainActivity : Activity() {
 
     private fun onDisplayCreated(gen: Int) {
         creatingDisplay = false
+        // Tanpa display privileged + guard aktif, membuka aplikasi pihak
+        // ketiga berisiko crash SystemUI: mode aman otomatis.
+        safeModeAuto = !(privilegedDisplay && guardActive)
+        DrawerBridge.safeMode = effectiveSafeMode()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         updatePreviewTransform()
         refreshInfo()
@@ -903,14 +1064,16 @@ class MainActivity : Activity() {
             handler.postDelayed({
                 stoppingDisplay = false
                 releaseDisplayOnly()
+                handler.postDelayed({ restoreGuardAfterStop() }, 350)
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 if (wasRunning) log("Layar virtual dihentikan.")
                 refreshInfo()
-            }, 450)
+            }, 900)
             refreshInfo()
             return
         }
         releaseDisplayOnly()
+        if (!silent) handler.postDelayed({ restoreGuardAfterStop() }, 350)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (wasRunning && !silent) log("Layar virtual dihentikan.")
         refreshInfo()
@@ -951,7 +1114,20 @@ class MainActivity : Activity() {
                     " ($displayStrategy, flags=$displayFlags)\n" +
                     "Resolusi: $width × $height\n" +
                     "Kepadatan: ${dpiOptions[selectedDpi]} dpi\n" +
+                    "FPS pratinjau: $previewFps (panel maks 60Hz)\n" +
+                    "Input langsung: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}\n" +
+                    "Mode aman: ${if (effectiveSafeMode()) "AKTIF" else "mati"}" +
+                    " (manual=$safeModeManual, otomatis=$safeModeAuto)\n" +
+                    "Freeform guard: $guardStatus\n" +
+                    "Setting asli freeform|desktop|resizable: $settingsDiagnostic\n" +
                     "Display terdeteksi sistem: $displays"
+        }
+        if (::safeModeButton.isInitialized) {
+            safeModeButton.text = if (safeModeManual) {
+                "Mode Aman Manual: AKTIF (ketuk untuk matikan)"
+            } else {
+                "Mode Aman Manual: mati (ketuk untuk aktifkan)"
+            }
         }
         refreshMode()
     }
@@ -1127,21 +1303,35 @@ class MainActivity : Activity() {
             return
         }
         val targetDisplay = displayId
+        DrawerBridge.safeMode = effectiveSafeMode()
         if (ShizukuShell.isReady()) {
-            runPrivileged(
-                arrayOf(
+            fun homeCommand(activityType: Boolean): Array<String> {
+                val cmd = mutableListOf(
                     "am", "start",
                     "--display", targetDisplay.toString(),
                     "--windowingMode", "1",
+                )
+                if (activityType) { cmd.add("--activityType"); cmd.add("2") }
+                cmd.addAll(listOf(
                     "-a", Intent.ACTION_MAIN,
                     "-c", "android.intent.category.SECONDARY_HOME",
-                    "-f", "0x10200000", // NEW_TASK | RESET_TASK_IF_NEEDED
+                    "-f", "0x10200000",
                     "--ez", SecondaryHomeActivity.EXTRA_OPEN_DRAWER, openDrawer.toString(),
+                    "--ez", SecondaryHomeActivity.EXTRA_SAFE_MODE, effectiveSafeMode().toString(),
                     "-n", "$packageName/${SecondaryHomeActivity::class.java.name}",
-                ),
-                "Secondary home fullscreen ke display #$targetDisplay",
-                quiet = true,
-            )
+                ))
+                return cmd.toTypedArray()
+            }
+            ShizukuShell.run(homeCommand(true)) { result ->
+                if (!result.startsWith("exit=0")) {
+                    // Shell lama/HyperOS menolak --activityType: fallback aman.
+                    runPrivileged(
+                        homeCommand(false),
+                        "Secondary home fullscreen ke display #$targetDisplay (fallback)",
+                        quiet = true,
+                    )
+                }
+            }
             return
         }
         // Tanpa Shizuku: coba langsung (home adalah activity sendiri).
@@ -1149,6 +1339,7 @@ class MainActivity : Activity() {
             .addCategory("android.intent.category.SECONDARY_HOME")
             .setClass(this, SecondaryHomeActivity::class.java)
             .putExtra(SecondaryHomeActivity.EXTRA_OPEN_DRAWER, openDrawer)
+            .putExtra(SecondaryHomeActivity.EXTRA_SAFE_MODE, effectiveSafeMode())
             .addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP,
@@ -1172,7 +1363,7 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------- Input & keyboard
 
-    private fun sendKeyEvent(keyCode: Int, label: String) {
+    private fun sendKeyEvent(keyCode: Int, label: String, metaState: Int = 0) {
         if (displayId < 0) {
             toast("Buat layar virtual dulu bro.")
             return
@@ -1182,16 +1373,32 @@ class MainActivity : Activity() {
             refreshShizuku()
             return
         }
-        runPrivileged(
-            arrayOf("input", "-d", displayId.toString(), "keyevent", keyCode.toString()),
-            "Keyevent $label ke display #$displayId",
-            quiet = true,
-        )
+        val target = displayId
+        ShizukuShell.injectKey(target, keyCode, metaState) { ok ->
+            directInputOk = ok
+            if (!ok) {
+                // Fallback shell lama, hanya bila injeksi langsung ditolak.
+                val cmd = if (metaState != 0) {
+                    arrayOf(
+                        "input", "-d", target.toString(), "keycombination",
+                        "59", keyCode.toString(),
+                    )
+                } else {
+                    arrayOf("input", "-d", target.toString(), "keyevent", keyCode.toString())
+                }
+                runPrivileged(cmd, "Keyevent $label (fallback shell)", quiet = true)
+            }
+        }
     }
 
     private val keyboardListener = object : KeyboardView.Listener {
-        override fun onChar(c: Char) = typeChar(c)
+        override fun onChar(c: Char) {
+            hideSystemIme()
+            if (DrawerBridge.consumeChar(c)) return
+            typeChar(c)
+        }
         override fun onBackspace() {
+            if (DrawerBridge.consumeBackspace()) return
             if (typingToDisplay()) {
                 sendKeyEvent(67, "Backspace") // KEYCODE_DEL
             } else if (localBuffer.isNotEmpty()) {
@@ -1200,6 +1407,7 @@ class MainActivity : Activity() {
             }
         }
         override fun onEnter() {
+            if (DrawerBridge.consumeEnter()) return
             if (typingToDisplay()) {
                 sendKeyEvent(66, "Enter") // KEYCODE_ENTER
             } else {
@@ -1208,6 +1416,7 @@ class MainActivity : Activity() {
             }
         }
         override fun onSpace() {
+            if (DrawerBridge.consumeSpace()) return
             if (typingToDisplay()) {
                 sendKeyEvent(62, "Spasi") // KEYCODE_SPACE
             } else {
@@ -1226,86 +1435,122 @@ class MainActivity : Activity() {
             refreshMode()
             return
         }
-        val displayId = this.displayId.toString()
-        val command = charCommand(displayId, c)
-        if (command == null) {
-            // Karakter di luar peta keyevent (mis. €): coba `input text`.
+        val mapped = charKeyCode(c)
+        if (mapped == null) {
             runPrivileged(
-                arrayOf("input", "-d", displayId, "text", c.toString()),
+                arrayOf("input", "-d", displayId.toString(), "text", c.toString()),
                 "Ketik '$c' via input text",
                 quiet = true,
             )
         } else {
-            runPrivileged(command, "Ketik '$c'", quiet = true)
+            val (code, needsShift) = mapped
+            sendKeyEvent(code, "Ketik '$c'", if (needsShift) META_SHIFT else 0)
         }
     }
 
-    /**
-     * Petakan karakter ke perintah `input` Android modern:
-     * `input -d <id> keyevent <kode>` untuk tombol biasa dan
-     * `input -d <id> keycombination 59 <kode>` (59 = SHIFT_LEFT) untuk
-     * huruf besar dan simbol shift. `input text` hanya cadangan karena
-     * dukungannya terbatas (spasi & unicode sering bermasalah).
-     */
-    private fun charCommand(displayId: String, c: Char): Array<String>? {
-        val shift = 59
-        fun keyEvent(code: Int) = arrayOf("input", "-d", displayId, "keyevent", code.toString())
-        fun shifted(code: Int) =
-            arrayOf("input", "-d", displayId, "keycombination", shift.toString(), code.toString())
-
-        return when {
-            c in 'a'..'z' -> keyEvent(29 + (c - 'a'))          // KEYCODE_A..Z
-            c in 'A'..'Z' -> shifted(29 + (c - 'A'))
-            c in '1'..'9' -> keyEvent(8 + (c - '1'))           // KEYCODE_1..9
-            c == '0' -> keyEvent(7)                            // KEYCODE_0
-            else -> {
-                val (code, needsShift) = when (c) {
-                    '!' -> 8 to true; '@' -> 9 to true; '#' -> 10 to true
-                    '$' -> 11 to true; '%' -> 12 to true; '^' -> 13 to true
-                    '&' -> 14 to true; '*' -> 15 to true; '(' -> 16 to true
-                    ')' -> 7 to true
-                    '-' -> 69 to false; '_' -> 69 to true
-                    '=' -> 70 to false; '+' -> 70 to true
-                    '[' -> 71 to false; '{' -> 71 to true
-                    ']' -> 72 to false; '}' -> 72 to true
-                    '\\' -> 73 to false; '|' -> 73 to true
-                    ';' -> 74 to false; ':' -> 74 to true
-                    '\'' -> 75 to false; '"' -> 75 to true
-                    ',' -> 55 to false; '<' -> 55 to true
-                    '.' -> 56 to false; '>' -> 56 to true
-                    '/' -> 76 to false; '?' -> 76 to true
-                    '`' -> 68 to false; '~' -> 68 to true
-                    else -> return null
-                }
-                if (needsShift) shifted(code) else keyEvent(code)
-            }
+    private fun charKeyCode(c: Char): Pair<Int, Boolean>? = when {
+        c in 'a'..'z' -> (29 + (c - 'a')) to false
+        c in 'A'..'Z' -> (29 + (c - 'A')) to true
+        c in '1'..'9' -> (8 + (c - '1')) to false
+        c == '0' -> 7 to false
+        else -> when (c) {
+            '!' -> 8 to true; '@' -> 9 to true; '#' -> 10 to true
+            '$' -> 11 to true; '%' -> 12 to true; '^' -> 13 to true
+            '&' -> 14 to true; '*' -> 15 to true; '(' -> 16 to true
+            ')' -> 7 to true
+            '-' -> 69 to false; '_' -> 69 to true
+            '=' -> 70 to false; '+' -> 70 to true
+            '[' -> 71 to false; '{' -> 71 to true
+            ']' -> 72 to false; '}' -> 72 to true
+            '\\' -> 73 to false; '|' -> 73 to true
+            ';' -> 74 to false; ':' -> 74 to true
+            '\'' -> 75 to false; '"' -> 75 to true
+            ',' -> 55 to false; '<' -> 55 to true
+            '.' -> 56 to false; '>' -> 56 to true
+            '/' -> 76 to false; '?' -> 76 to true
+            '`' -> 68 to false; '~' -> 68 to true
+            else -> null
         }
     }
 
-    // Sentuhan pratinjau -> koordinat layar virtual -> `input -d`
+    // Sentuhan pratinjau: aliran down/move/up ter-throttle ~60Hz,
+    // diinjeksi langsung; fallback tap/swipe shell bila injeksi gagal.
+    private var touchPointerId = MotionEvent.INVALID_POINTER_ID
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var touchDownAt = 0L
+    private var touchDownUptime = 0L
+    private var lastMoveSentAt = 0L
+    private var touchStreamOk = true
 
     private fun handlePreviewTouch(view: View, event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (touchPointerId != MotionEvent.INVALID_POINTER_ID) return true
+                touchPointerId = event.getPointerId(0)
                 touchDownX = event.x
                 touchDownY = event.y
                 touchDownAt = System.currentTimeMillis()
+                touchDownUptime = event.eventTime
+                lastMoveSentAt = 0L
+                touchStreamOk = true
                 view.parent?.requestDisallowInterceptTouchEvent(true)
+                forwardMotion(view, MotionEvent.ACTION_DOWN, event.x, event.y, event.eventTime)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> return true
+            MotionEvent.ACTION_MOVE -> {
+                val index = event.findPointerIndex(touchPointerId)
+                if (index < 0) return true
+                val now = SystemClock.uptimeMillis()
+                if (now - lastMoveSentAt >= 16L) {
+                    lastMoveSentAt = now
+                    forwardMotion(
+                        view, MotionEvent.ACTION_MOVE,
+                        event.getX(index), event.getY(index), event.eventTime,
+                    )
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.getPointerId(event.actionIndex) == touchPointerId) {
+                    val index = event.actionIndex
+                    finishPreviewTouch(view, event.getX(index), event.getY(index), event.eventTime, cancelled = false)
+                }
             }
             MotionEvent.ACTION_UP -> {
-                view.parent?.requestDisallowInterceptTouchEvent(false)
-                forwardTouch(view, event)
+                if (event.getPointerId(0) == touchPointerId) {
+                    finishPreviewTouch(view, event.x, event.y, event.eventTime, cancelled = false)
+                }
             }
-            MotionEvent.ACTION_CANCEL -> view.parent?.requestDisallowInterceptTouchEvent(false)
+            MotionEvent.ACTION_CANCEL -> {
+                finishPreviewTouch(view, event.x, event.y, event.eventTime, cancelled = true)
+            }
         }
         return true
     }
 
-    private fun forwardTouch(view: View, event: MotionEvent) {
-        if (displayId < 0) return
+    private fun mapTouch(view: View, x: Float, y: Float): Pair<Float, Float> {
+        val rect = contentRect(view)
+        val mx = ((x - rect[0]) / rect[2] * currentWidth).coerceIn(0f, (currentWidth - 1).toFloat())
+        val my = ((y - rect[1]) / rect[3] * currentHeight).coerceIn(0f, (currentHeight - 1).toFloat())
+        return mx to my
+    }
+
+    private fun forwardMotion(view: View, action: Int, x: Float, y: Float, eventTime: Long) {
+        if (displayId < 0 || !ShizukuShell.isReady()) return
+        val (mx, my) = mapTouch(view, x, y)
+        ShizukuShell.injectMotion(displayId, action, mx, my, touchDownUptime, eventTime) { ok ->
+            directInputOk = ok
+            if (!ok) touchStreamOk = false
+        }
+    }
+
+    private fun finishPreviewTouch(
+        view: View, x: Float, y: Float, eventTime: Long, cancelled: Boolean,
+    ) {
+        view.parent?.requestDisallowInterceptTouchEvent(false)
+        val wasActive = touchPointerId != MotionEvent.INVALID_POINTER_ID
+        touchPointerId = MotionEvent.INVALID_POINTER_ID
+        if (!wasActive || displayId < 0) return
         if (!ShizukuShell.isReady()) {
             val now = System.currentTimeMillis()
             if (now - lastTouchToastAt > 2500) {
@@ -1314,44 +1559,40 @@ class MainActivity : Activity() {
             }
             return
         }
-        val rect = contentRect(view)
-        fun mapX(x: Float): Int =
-            ((x - rect[0]) / rect[2] * currentWidth).roundToInt().coerceIn(0, currentWidth - 1)
-        fun mapY(y: Float): Int =
-            ((y - rect[1]) / rect[3] * currentHeight).roundToInt().coerceIn(0, currentHeight - 1)
-
-        val displayId = this.displayId.toString()
-        val distance = hypot(event.x - touchDownX, event.y - touchDownY)
+        if (touchStreamOk && directInputOk != false) {
+            forwardMotion(
+                view,
+                if (cancelled) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP,
+                x, y, eventTime,
+            )
+            return
+        }
+        if (cancelled) return
+        // Fallback shell: satu tap/swipe seperti v2.1.
+        val (sx, sy) = mapTouch(view, touchDownX, touchDownY)
+        val (ex, ey) = mapTouch(view, x, y)
+        val distance = hypot(x - touchDownX, y - touchDownY)
         val duration = System.currentTimeMillis() - touchDownAt
         val slop = dp(12).toFloat()
-
+        val target = displayId.toString()
         when {
             distance < slop && duration >= 450 -> runPrivileged(
-                arrayOf(
-                    "input", "-d", displayId, "swipe",
-                    mapX(event.x).toString(), mapY(event.y).toString(),
-                    mapX(event.x).toString(), mapY(event.y).toString(), "600",
-                ),
-                "Tekan-lama (${mapX(event.x)}, ${mapY(event.y)}) ke display #$displayId",
-                quiet = true,
+                arrayOf("input", "-d", target, "swipe",
+                    ex.roundToInt().toString(), ey.roundToInt().toString(),
+                    ex.roundToInt().toString(), ey.roundToInt().toString(), "600"),
+                "Tekan-lama fallback shell", quiet = true,
             )
             distance < slop -> runPrivileged(
-                arrayOf(
-                    "input", "-d", displayId, "tap",
-                    mapX(event.x).toString(), mapY(event.y).toString(),
-                ),
-                "Tap (${mapX(event.x)}, ${mapY(event.y)}) ke display #$displayId",
-                quiet = true,
+                arrayOf("input", "-d", target, "tap",
+                    ex.roundToInt().toString(), ey.roundToInt().toString()),
+                "Tap fallback shell", quiet = true,
             )
             else -> runPrivileged(
-                arrayOf(
-                    "input", "-d", displayId, "swipe",
-                    mapX(touchDownX).toString(), mapY(touchDownY).toString(),
-                    mapX(event.x).toString(), mapY(event.y).toString(),
-                    duration.coerceIn(80, 1200).toString(),
-                ),
-                "Swipe ke display #$displayId",
-                quiet = true,
+                arrayOf("input", "-d", target, "swipe",
+                    sx.roundToInt().toString(), sy.roundToInt().toString(),
+                    ex.roundToInt().toString(), ey.roundToInt().toString(),
+                    duration.coerceIn(80, 1200).toString()),
+                "Swipe fallback shell", quiet = true,
             )
         }
     }
@@ -1373,6 +1614,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_SHIZUKU_PERMISSION = 1001
+        private const val META_SHIFT = 1 // KeyEvent.META_SHIFT_ON
 
         // DisplayManager.VIRTUAL_DISPLAY_FLAG_* tersembunyi dari SDK publik.
         private const val FLAG_SUPPORTS_TOUCH = 1 shl 6

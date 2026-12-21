@@ -108,7 +108,8 @@ for descriptor in \
   'Lcom/kerenpandi/virtualdisplay/IPrivilegedService$Stub$Proxy;' \
   'Lcom/kerenpandi/virtualdisplay/ShizukuShell;' \
   'Lcom/kerenpandi/virtualdisplay/MainActivity;' \
-  'Lcom/kerenpandi/virtualdisplay/SecondaryHomeActivity;'; do
+  'Lcom/kerenpandi/virtualdisplay/SecondaryHomeActivity;' \
+  'Lcom/kerenpandi/virtualdisplay/DrawerBridge;'; do
   if ! grep -qF "Class descriptor  : '$descriptor'" <<<"$DEXDUMP_OUT"; then
     echo "GAGAL: kelas $descriptor tidak ada di classes.dex" >&2
     exit 1

@@ -3,10 +3,8 @@ package com.kerenpandi.virtualdisplay
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
@@ -105,6 +103,16 @@ class KeyboardView(context: Context) : View(context) {
     private var pressedRect: RectF? = null
     private var pressedAt = 0L
     private var longPressFired = false
+    /** Hanya pointer pertama yang diakui; jempol kedua diabaikan total. */
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var emittedForPress = false
+    // Cache layout: dihitung ulang hanya saat ukuran/mode berubah.
+    private var cachedLetterLayout: List<Pair<Key, RectF>>? = null
+    private var cachedSymbolLayout: List<Pair<Key, RectF>>? = null
+    private val dirtyRect = RectF()
+    private val bubbleRect = RectF()
+    private val bodyRect = RectF()
+    private val accentRect = RectF()
     private val handler = Handler(Looper.getMainLooper())
     private val longPressRunnable = Runnable { fireLongPress() }
 
@@ -132,8 +140,16 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun rows(): List<List<Key>> = if (symMode) symbolRows else letterRows
 
-    /** Hitung rect tiap tombol untuk ukuran view saat ini. */
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        cachedLetterLayout = null
+        cachedSymbolLayout = null
+    }
+
+    /** Rect tiap tombol dari cache; layout hanya dihitung saat perlu. */
     private fun layoutKeys(): List<Pair<Key, RectF>> {
+        val cached = if (symMode) cachedSymbolLayout else cachedLetterLayout
+        if (cached != null) return cached
         val result = mutableListOf<Pair<Key, RectF>>()
         val rows = rows()
         val rowH = height.toFloat() / rows.size
@@ -151,7 +167,18 @@ class KeyboardView(context: Context) : View(context) {
                 x += w
             }
         }
+        if (symMode) cachedSymbolLayout = result else cachedLetterLayout = result
         return result
+    }
+
+    private fun invalidateKey(rect: RectF?) {
+        if (rect == null) { invalidate(); return }
+        // Sertakan area gelembung pratinjau di atas tombol.
+        dirtyRect.set(rect.left, rect.top - dp(70f), rect.right, rect.bottom)
+        invalidate(
+            dirtyRect.left.toInt().coerceAtLeast(0), dirtyRect.top.toInt().coerceAtLeast(0),
+            dirtyRect.right.toInt().coerceAtMost(width), dirtyRect.bottom.toInt().coerceAtMost(height),
+        )
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -182,15 +209,14 @@ class KeyboardView(context: Context) : View(context) {
             val bubbleW = dp(52f)
             val bubbleH = dp(56f)
             val cx = pr.centerX().coerceIn(bubbleW / 2, width - bubbleW / 2)
-            val bubble = RectF(cx - bubbleW / 2, pr.top - bubbleH - dp(6f), cx + bubbleW / 2, pr.top - dp(6f))
-            keyPaint.shader = null
+            val bubble = bubbleRect.apply {
+                set(cx - bubbleW / 2, pr.top - bubbleH - dp(6f), cx + bubbleW / 2, pr.top - dp(6f))
+            }
             keyPaint.color = Color.parseColor("#1E2126")
             canvas.drawRoundRect(bubble, dp(14f), dp(14f), keyPaint)
             accentPaint.alpha = 255
-            canvas.drawRoundRect(
-                RectF(bubble.left, bubble.bottom - dp(3f), bubble.right, bubble.bottom),
-                dp(2f), dp(2f), accentPaint,
-            )
+            accentRect.set(bubble.left, bubble.bottom - dp(3f), bubble.right, bubble.bottom)
+            canvas.drawRoundRect(accentRect, dp(2f), dp(2f), accentPaint)
             letterPaint.textSize = dp(26f)
             letterPaint.color = Color.WHITE
             canvas.drawText(
@@ -212,32 +238,29 @@ class KeyboardView(context: Context) : View(context) {
         val insetX = dp(2.2f) + pressProgress * dp(1.6f)
         val insetTop = dp(4f) + pressProgress * dp(2.4f)
         val insetBottom = dp(4f) - pressProgress * dp(0.8f)
-        val body = RectF(rect.left + insetX, rect.top + insetTop, rect.right - insetX, rect.bottom - insetBottom)
+        val body = bodyRect.apply {
+            set(rect.left + insetX, rect.top + insetTop, rect.right - insetX, rect.bottom - insetBottom)
+        }
         val radius = dp(9f)
-
-        val topColor = if (isPressed) Color.parseColor("#3D434C") else Color.parseColor("#26292E")
-        val bottomColor = if (isPressed) Color.parseColor("#22262C") else Color.parseColor("#121316")
-        keyPaint.shader = LinearGradient(
-            body.left, body.top, body.left, body.bottom,
-            topColor, bottomColor, Shader.TileMode.CLAMP,
-        )
+        // Warna solid (tanpa alokasi shader per frame): badan + strip atas
+        // lebih terang memberi kesan sculpted yang sama, jauh lebih murah.
+        keyPaint.color = if (isPressed) COLOR_KEY_PRESSED else COLOR_KEY
         canvas.drawRoundRect(body, radius, radius, keyPaint)
-        keyPaint.shader = null
-
-        // Highlight tipis di tepi atas (efek sculpted).
-        keyPaint.color = Color.parseColor(if (isPressed) "#5A626E" else "#3E434B")
-        canvas.drawRoundRect(
-            RectF(body.left + dp(3f), body.top, body.right - dp(3f), body.top + dp(1.4f)),
-            dp(1f), dp(1f), keyPaint,
-        )
+        keyPaint.color = if (isPressed) COLOR_KEY_TOP_PRESSED else COLOR_KEY_TOP
+        accentRect.set(body.left, body.top, body.right, body.top + dp(10f))
+        canvas.drawRoundRect(accentRect, radius, radius, keyPaint)
+        keyPaint.color = if (isPressed) COLOR_KEY_PRESSED else COLOR_KEY
+        accentRect.set(body.left, body.top + dp(8f), body.right, body.bottom)
+        canvas.drawRoundRect(accentRect, radius, radius, keyPaint)
+        keyPaint.color = if (isPressed) COLOR_HIGHLIGHT_PRESSED else COLOR_HIGHLIGHT
+        accentRect.set(body.left + dp(3f), body.top, body.right - dp(3f), body.top + dp(1.4f))
+        canvas.drawRoundRect(accentRect, dp(1f), dp(1f), keyPaint)
 
         // Aksen merah saat ditekan.
         if (isPressed) {
             accentPaint.alpha = (200 * pressProgress).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(
-                RectF(body.left + dp(6f), body.bottom - dp(3f), body.right - dp(6f), body.bottom - dp(1f)),
-                dp(1f), dp(1f), accentPaint,
-            )
+            accentRect.set(body.left + dp(6f), body.bottom - dp(3f), body.right - dp(6f), body.bottom - dp(1f))
+            canvas.drawRoundRect(accentRect, dp(1f), dp(1f), accentPaint)
         }
 
         val active = when (key.type) {
@@ -290,13 +313,11 @@ class KeyboardView(context: Context) : View(context) {
         if (key.type == KeyType.SPACE) {
             keyPaint.color = Color.parseColor("#3E434B")
             val pillW = body.width() * 0.34f
-            canvas.drawRoundRect(
-                RectF(
-                    body.centerX() - pillW / 2, body.centerY() - dp(1.6f),
-                    body.centerX() + pillW / 2, body.centerY() + dp(1.6f),
-                ),
-                dp(2f), dp(2f), keyPaint,
+            accentRect.set(
+                body.centerX() - pillW / 2, body.centerY() - dp(1.6f),
+                body.centerX() + pillW / 2, body.centerY() + dp(1.6f),
             )
+            canvas.drawRoundRect(accentRect, dp(2f), dp(2f), keyPaint)
         }
     }
 
@@ -316,59 +337,89 @@ class KeyboardView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+            MotionEvent.ACTION_DOWN -> {
+                if (activePointerId != MotionEvent.INVALID_POINTER_ID) return true
+                activePointerId = event.getPointerId(0)
                 val hit = layoutKeys().firstOrNull { it.second.contains(event.x, event.y) }
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    pressedKey = hit?.first
-                    pressedRect = hit?.second
-                    pressedAt = System.currentTimeMillis()
-                    longPressFired = false
-                    if (pressedKey != null) {
-                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        handler.postDelayed(longPressRunnable, 380)
-                    }
-                    invalidate()
-                } else if (hit?.first !== pressedKey && !longPressFired) {
-                    // Geser ke tombol lain sebelum dilepas: pindah target.
-                    pressedKey = hit?.first
-                    pressedRect = hit?.second
-                    pressedAt = System.currentTimeMillis()
-                    handler.removeCallbacks(longPressRunnable)
-                    if (pressedKey != null) handler.postDelayed(longPressRunnable, 380)
-                    invalidate()
+                pressedKey = hit?.first
+                pressedRect = hit?.second
+                pressedAt = System.currentTimeMillis()
+                longPressFired = false
+                emittedForPress = false
+                if (pressedKey != null) {
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    handler.postDelayed(longPressRunnable, 380)
+                }
+                invalidateKey(pressedRect)
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // Jempol kedua tidak pernah mengubah target/emisi.
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                // Target dikunci sejak ACTION_DOWN (seperti tombol fisik):
+                // geseran tidak memindahkan tombol, jadi tidak ada emisi
+                // "mencet sendiri" saat jempol bergeser/pointer lain masuk.
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // Pointer tambahan lepas: abaikan. Pointer aktif lepas
+                // selagi pointer lain masih menempel: selesaikan emisi.
+                if (event.getPointerId(event.actionIndex) == activePointerId) {
+                    finishPress(event.getX(event.actionIndex), event.getY(event.actionIndex))
                 }
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                handler.removeCallbacks(longPressRunnable)
-                val key = pressedKey
-                pressedKey = null
-                pressedRect = null
-                invalidate()
-                if (key != null && !longPressFired) onKeyReleased(key)
+                if (event.getPointerId(0) == activePointerId) {
+                    finishPress(event.x, event.y)
+                }
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
                 handler.removeCallbacks(longPressRunnable)
+                val rect = pressedRect
                 pressedKey = null
                 pressedRect = null
-                invalidate()
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                invalidateKey(rect)
                 return true
             }
         }
         return super.onTouchEvent(event)
     }
 
+    private fun finishPress(x: Float, y: Float) {
+        handler.removeCallbacks(longPressRunnable)
+        val key = pressedKey
+        val rect = pressedRect
+        pressedKey = null
+        pressedRect = null
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        invalidateKey(rect)
+        if (key == null || rect == null || longPressFired || emittedForPress) return
+        // Lepas jauh di luar tombol = batal, bukan emisi ke tombol lain.
+        val slop = dp(14f)
+        val inside = x >= rect.left - slop && x <= rect.right + slop &&
+            y >= rect.top - slop && y <= rect.bottom + slop
+        if (!inside) return
+        emittedForPress = true
+        onKeyReleased(key)
+    }
+
     private fun fireLongPress() {
         val key = pressedKey ?: return
         if (key.type != KeyType.CHAR) return
+        if (emittedForPress) return
         longPressFired = true
+        emittedForPress = true
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         // Tekan lama = karakter alt; kalau tidak ada, huruf besar.
         val c = key.altChar ?: key.char?.uppercaseChar() ?: return
         listener?.onChar(c)
         consumeOnceStates()
-        invalidate()
+        invalidateKey(pressedRect)
     }
 
     private fun onKeyReleased(key: Key) {
@@ -408,6 +459,15 @@ class KeyboardView(context: Context) : View(context) {
         invalidate()
     }
 
+    private companion object {
+        val COLOR_KEY = Color.parseColor("#1B1E23")
+        val COLOR_KEY_PRESSED = Color.parseColor("#333943")
+        val COLOR_KEY_TOP = Color.parseColor("#2A2E35")
+        val COLOR_KEY_TOP_PRESSED = Color.parseColor("#454D59")
+        val COLOR_HIGHLIGHT = Color.parseColor("#3E434B")
+        val COLOR_HIGHLIGHT_PRESSED = Color.parseColor("#5A626E")
+    }
+
     private fun consumeOnceStates() {
         if (shiftOnce) shiftOnce = false
         if (altOnce) altOnce = false
@@ -415,6 +475,9 @@ class KeyboardView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         handler.removeCallbacks(longPressRunnable)
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        pressedKey = null
+        pressedRect = null
         super.onDetachedFromWindow()
     }
 }

@@ -35,4 +35,25 @@ interface IPrivilegedService {
 
     /** Ubah ukuran VirtualDisplay privileged. true bila berhasil. */
     boolean resizeVirtualDisplay(int width, int height, int dpi) = 4;
+
+    /**
+     * Baca nilai asli setting global freeform/desktop, simpan di proses
+     * privileged, lalu matikan keduanya selama VD aktif. Hasil:
+     * "ok:<enable_freeform_support>|<force_desktop>|<force_resizable>"
+     * dengan "null" untuk nilai yang semula tidak ada.
+     */
+    String prepareFreeformGuard() = 5;
+
+    /** Pulihkan nilai asli dari prepareFreeformGuard (termasuk menghapus null). */
+    String restoreFreeformGuard(String encodedOriginals) = 6;
+
+    /** Baca tiga setting global diagnostik tanpa mengubahnya. */
+    String readFreeformSettings() = 7;
+
+    /** Injeksi KeyEvent langsung ke display. true bila diterima sistem. */
+    boolean injectKey(int displayId, int keyCode, int metaState) = 8;
+
+    /** Injeksi MotionEvent langsung (down/move/up/cancel) ke display. */
+    boolean injectMotion(int displayId, int action, float x, float y,
+                         long downTime, long eventTime) = 9;
 }

@@ -14,9 +14,17 @@ Shizuku itu sendiri.
   pengguna memakai proses privileged (identitas shell uid 2000 / root).
   Proses itu membuat VirtualDisplay *trusted* milik shell (Surface
   pratinjau diteruskan lewat AIDL), menjalankan
-  `am start --display <id> --windowingMode 1 ...` (secondary home dan
-  aplikasi yang dibuka dari home itu, selalu fullscreen), dan
-  `input -d <id> ...` (tap, swipe, keyevent keyboard & navigasi).
+  `am start --display <id> --windowingMode 1 ...` (secondary home sebagai
+  activity type HOME dan aplikasi yang dibuka dari home itu, selalu
+  fullscreen), injeksi InputEvent langsung untuk ketikan/sentuhan
+  (fallback `input -d <id> ...`), serta **freeform guard sementara**:
+  membaca nilai asli `enable_freeform_support` dan
+  `force_desktop_mode_on_external_displays`, mematikannya selama display
+  aktif agar SystemUI HyperOS tidak membuat dekorasi freeform yang crash,
+  lalu memulihkannya persis (termasuk menghapus bila semula null) saat
+  display berhenti/aplikasi dibuka lagi. Nilai asli disimpan di
+  SharedPreferences aplikasi dan di proses privileged.
+  `force_resizable_activities` hanya dibaca untuk diagnostik di menu Atur.
   Tidak ada izin Android baru untuk arsitektur secondary home ini:
   `SecondaryHomeActivity` hanya deklarasi intent-filter
   `MAIN` + `SECONDARY_HOME` + `DEFAULT` di manifest.
@@ -49,8 +57,8 @@ Shizuku itu sendiri.
 | `FOREGROUND_SERVICE` (+ tipe FGS Android 14) | ❌ Tidak (untuk sekarang) | Virtual display terikat `Surface` dari `TextureView` pratinjau; kalau aplikasi ke latar, permukaan dihancurkan sistem dan display mati — foreground service tidak bisa menyelamatkan permukaan itu. Selama pratinjau terlihat, proses tidak akan dibunuh. Kalau nanti ada mode "display tetap hidup di latar" (permukaan offscreen), barulah FGS tipe `specialUse`/`mediaProjection` dievaluasi lagi beserta `POST_NOTIFICATIONS`. |
 | `WAKE_LOCK` | ❌ Tidak | Cukup `FLAG_KEEP_SCREEN_ON` pada jendela selama display hidup; tidak perlu menahan CPU saat layar mati. |
 | `SYSTEM_ALERT_WINDOW` (overlay) | ❌ Tidak | Semua UI (pratinjau, keyboard, panel pengaturan) berada di dalam jendela aplikasi sendiri. |
-| `AccessibilityService` | ❌ Tidak | Input diteruskan lewat Shizuku (`input -d`), bukan aksesibilitas. Layanan aksesibilitas izinnya sangat sensitif dan tidak diperlukan. |
-| `BIND_INPUT_METHOD` (jadi IME sistem) | ❌ Tidak | Keyboard adalah panel di dalam aplikasi yang mengirim keyevent ke virtual display via Shizuku. Menjadi IME sistem akan meminta pengguna mengganti keyboard default — tidak perlu dan mengganggu. |
+| `AccessibilityService` | ❌ Tidak | Input diinjeksi lewat Shizuku, bukan aksesibilitas. Layanan aksesibilitas izinnya sangat sensitif dan tidak diperlukan. |
+| `BIND_INPUT_METHOD` (jadi IME sistem) | ❌ Tidak | Keyboard adalah panel di dalam aplikasi; pencarian drawer diperbarui lewat jembatan internal tanpa EditText/IME, dan ketikan diinjeksi via Shizuku. Menjadi IME sistem akan meminta pengguna mengganti keyboard default — tidak perlu dan mengganggu. Kedua activity memakai `stateAlwaysHidden` dan menyembunyikan IME sistem. |
 | `INTERNET` | ❌ Tidak | Aplikasi tidak mengakses jaringan sama sekali. (Build mengunduh Shizuku API dari Maven Central, tapi itu di mesin build, bukan di HP.) |
 | `VIBRATE` | ❌ Tidak | Haptic keyboard memakai `View.performHapticFeedback()`, yang tidak butuh izin. |
 | `RECORD_AUDIO` / kamera / lokasi / kontak / storage | ❌ Tidak | Tidak ada fitur yang membutuhkannya. Ikon grid secondary home hanya membuka aplikasi terkait (telepon/kamera/dll) ke display yang sama; izin aplikasi itu urusan aplikasi tersebut. |

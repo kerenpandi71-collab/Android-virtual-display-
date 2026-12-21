@@ -22,6 +22,8 @@ object ShizukuShell {
     const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
 
     private val executor = Executors.newSingleThreadExecutor()
+    /** Antrean khusus input agar ketikan/sentuhan tidak tertahan perintah am/settings. */
+    private val inputExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var service: IPrivilegedService? = null
     @Volatile private var binding = false
     private var args: Shizuku.UserServiceArgs? = null
@@ -90,7 +92,7 @@ object ShizukuShell {
             .daemon(false)
             .processNameSuffix("privileged")
             .debuggable(false)
-            .version(2)
+            .version(3)
             .also { args = it }
         try {
             Shizuku.bindUserService(userServiceArgs, connection)
@@ -145,6 +147,56 @@ object ShizukuShell {
         }
         service = null
         binding = false
+    }
+
+    fun prepareFreeformGuard(onResult: (String) -> Unit) {
+        val current = service
+        if (current == null) { onResult("error:proses privileged belum terhubung"); return }
+        executor.execute {
+            onResult(try { current.prepareFreeformGuard() } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
+    fun restoreFreeformGuard(encodedOriginals: String, onResult: (String) -> Unit = {}) {
+        val current = service
+        if (current == null) { onResult("error:proses privileged belum terhubung"); return }
+        executor.execute {
+            onResult(try { current.restoreFreeformGuard(encodedOriginals) } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
+    fun readFreeformSettings(onResult: (String) -> Unit) {
+        val current = service
+        if (current == null) { onResult("error"); return }
+        executor.execute {
+            onResult(try { current.readFreeformSettings() } catch (e: Exception) { "error" })
+        }
+    }
+
+    /** Injeksi key langsung; callback false -> pemanggil fallback shell. */
+    fun injectKey(displayId: Int, keyCode: Int, metaState: Int, onResult: (Boolean) -> Unit) {
+        val current = service
+        if (current == null) { onResult(false); return }
+        inputExecutor.execute {
+            onResult(try { current.injectKey(displayId, keyCode, metaState) } catch (e: Exception) { false })
+        }
+    }
+
+    fun injectMotion(
+        displayId: Int, action: Int, x: Float, y: Float,
+        downTime: Long, eventTime: Long, onResult: (Boolean) -> Unit = {},
+    ) {
+        val current = service
+        if (current == null) { onResult(false); return }
+        inputExecutor.execute {
+            onResult(try {
+                current.injectMotion(displayId, action, x, y, downTime, eventTime)
+            } catch (e: Exception) { false })
+        }
     }
 
     /**

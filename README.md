@@ -7,8 +7,9 @@ bagian terinspirasi Minimal OS + keyboard fisik BlackBerry:
 - **Atas (±63% layar):** layar virtual hitam minimalis aksen merah. Di
   dalamnya berjalan **secondary home launcher** (`SecondaryHomeActivity`,
   kategori `SECONDARY_HOME`): hari/tanggal asli bahasa Indonesia, agenda
-  ringkas, grid ikon garis (Catatan, Kalender, Jam, Tugas, Telepon, Pesan,
-  Kamera, Memo), dan **drawer semua aplikasi** dengan pencarian. Aplikasi
+  ringkas, grid aplikasi cepat berikon asli (Catatan, Kalender, Jam, Tugas, Telepon,
+  Pesan, Kamera, Memo), dan **drawer semua aplikasi** grid 4 kolom dengan
+  pencarian tanpa IME sistem. Aplikasi
   dibuka **dari home itu** secara fullscreen — bukan diluncurkan satu-satu
   dari aplikasi utama.
 - **Bawah (±37% termasuk bar navigasi tipis):** keyboard QWERTY gaya
@@ -23,9 +24,10 @@ di dalamnya tidak gepeng/terpotong. Seluruh kode di repo ini orisinal.
 
 Dengan bantuan **Shizuku**, layar virtual dibuat oleh proses privileged
 (shell) sebagai display *trusted* yang dikenal SystemUI, aplikasi dibuka
-fullscreen dari secondary home, ketikan keyboard dikirim ke aplikasi fokus
-di dalamnya (`input -d <id> keyevent/keycombination`), dan sentuhan
-pratinjau diteruskan.
+fullscreen dari secondary home, ketikan/sentuhan diinjeksi langsung
+(`InputManager.injectInputEvent`, fallback `input -d`), dan mode
+freeform/desktop dimatikan sementara selama display aktif (freeform guard,
+dipulihkan persis sesudahnya).
 
 ## Fitur
 
@@ -55,11 +57,19 @@ pratinjau diteruskan.
     untuk secondary home dan aplikasi yang dibuka dari home itu — selalu
     fullscreen, tidak pernah freeform. Output/error perintah ditampilkan
     apa adanya di catatan aplikasi.
-  - Ketikan keyboard dikirim sebagai `input -d <displayId> keyevent` dan
-    `keycombination` (shift) per tombol, antre berurutan agar tidak tertukar.
-  - Sentuhan pratinjau diteruskan sebagai `input -d <displayId> tap/swipe`:
-    tap, swipe, dan tekan-lama (swipe diam 600 ms), dengan pemetaan koordinat
-    pratinjau → koordinat display.
+  - Ketikan dan sentuhan diinjeksi langsung sebagai KeyEvent/MotionEvent
+    ke display tujuan (aliran down/move/up ter-throttle ±60Hz untuk
+    sentuhan), antre berurutan; perintah shell `input -d` hanya fallback
+    bila injeksi langsung ditolak.
+  - **Freeform guard**: sebelum display dibuat, nilai asli
+    `enable_freeform_support` dan `force_desktop_mode_on_external_displays`
+    dibaca dan disimpan (SharedPreferences + proses privileged), keduanya
+    dimatikan selama display aktif, lalu dipulihkan persis — termasuk
+    menghapus kembali bila semula tidak ada (null) — saat display berhenti
+    atau aplikasi dibuka lagi setelah terbunuh.
+    `force_resizable_activities` hanya dibaca untuk diagnostik.
+  - **Mode aman** (manual di menu Atur, otomatis bila guard gagal): hanya
+    secondary home + keyboard, aplikasi pihak ketiga tidak dibuka.
   - Tombol navigasi **Back / Recents** lewat `input -d <displayId> keyevent`;
     **Home** memfokuskan kembali secondary home di layar virtual (bukan
     keyevent Home sistem).
@@ -87,8 +97,10 @@ pratinjau diteruskan.
 3. Aplikasi lain dibuka dari grid/drawer secondary home, juga selalu
    fullscreen di display yang sama. Mode freeform sengaja tidak dipakai.
    Flag `MULTIPLE_TASK`/`NEW_DOCUMENT` lama dibuang.
-4. Sentuhan pada pratinjau dipetakan ke koordinat display lalu dikirim
-   sebagai perintah `input -d ...` dari proses privileged Shizuku.
+4. Sentuhan pada pratinjau dipetakan ke koordinat display lalu diinjeksi
+   langsung dari proses privileged Shizuku. Pencarian drawer diperbarui
+   lewat jembatan internal dari keyboard BlackBerry — tanpa EditText/IME,
+   jadi keyboard Android pengguna tidak muncul/berbentrok.
 5. Menghentikan/membuat ulang display: secondary home difokuskan dulu dan
    diberi jeda agar transisi task selesai, baru display dilepas.
 
@@ -126,17 +138,23 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
 
 ## Batasan (jujur)
 
-- **Crash SystemUI v2.0.1** (`CaptionWindowDecoration` NPE saat transisi
-  freeform di display non-trusted) ditangani di v2.1.0 dengan display
-  trusted via Shizuku + peluncuran selalu fullscreen + secondary home.
-  Perbaikan ini **belum teruji ulang di HP fisik** pemilik repo
-  (Redmi 12C, HyperOS); perilaku bisa berbeda antar merek/versi Android.
+- **Crash SystemUI** (`CaptionWindowDecoration` NPE) masih terjadi di
+  v2.1.0 di Redmi 12C/HyperOS pemilik repo. v2.2.0 menambah lapisan:
+  display trusted tanpa flag presentation, secondary home diluncurkan
+  sebagai activity type HOME, semua aplikasi fullscreen, freeform guard
+  sementara, stop tertib dengan jeda lebih panjang, dan mode aman sebagai
+  fallback. **Belum teruji di HP fisik**; menu Atur menampilkan strategi
+  display, status guard, nilai setting asli, FPS pratinjau, dan mode aman
+  untuk diagnosis.
+- **Panel Redmi 12C maksimum 60Hz.** Target performa adalah 60fps stabil
+  tanpa jank (layout keyboard ter-cache, invalidate per tombol, ikon
+  ter-cache, ticker per menit), bukan refresh rate di atas 60Hz.
 - Secondary home **tidak** diluncurkan sistem secara otomatis di display
   ini (itu hanya untuk virtual display milik sistem); aplikasi utama yang
   meluncurkannya satu kali.
-- Input diteruskan **per perintah shell**: ada jeda puluhan–ratusan
-  milidetik per tap/swipe, dan drag kontinu terasa patah-patah. Ini bukan
-  input injection per-frame.
+- Injeksi input langsung bergantung API tersembunyi Android; bila HyperOS
+  menolaknya, fallback perintah shell lebih lambat dan drag terasa
+  patah-patah. Statusnya terlihat di menu Atur.
 - Sebagian aplikasi menolak berjalan di display sekunder, memaksa portrait,
   atau tampil hitam (mis. aplikasi streaming ber-DRM).
 - Tombol Recents yang dikirim ke display sekunder bisa berperilaku berbeda
@@ -179,6 +197,7 @@ src/com/kerenpandi/virtualdisplay/
   MainActivity.kt           layout dua bagian, VirtualDisplay, navigasi
   KeyboardView.kt           keyboard QWERTY gaya BlackBerry (Canvas)
   SecondaryHomeActivity.kt  secondary home launcher + drawer aplikasi
+  DrawerBridge.kt           jembatan pencarian drawer tanpa IME
   ShizukuShell.kt           pembantu bersama proses privileged Shizuku
   IPrivilegedService.aidl   antarmuka proses privileged Shizuku
   PrivilegedService.kt      UserService Shizuku (jalan sebagai shell)
@@ -189,8 +208,6 @@ Package: `com.kerenpandi.virtualdisplay` • minSdk 26 • targetSdk 34
 
 ## Roadmap
 
-- Input injection yang lebih halus (bukan per perintah shell), misalnya
-  lewat `IInputManager.injectInputEvent` dari proses privileged.
 - Workspace (simpan susunan aplikasi). Mode freeform multi-jendela hanya
   bila terbukti aman dari crash SystemUI di HyperOS.
 - Dukungan keyboard/mouse fisik dan pemetaan tombol.
