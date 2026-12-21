@@ -4,23 +4,39 @@ Aplikasi Android native (Kotlin, tanpa Flutter, tanpa root) yang membuat
 **layar virtual** (`VirtualDisplay`) langsung di dalam HP, dengan desain dua
 bagian terinspirasi Minimal OS + keyboard fisik BlackBerry:
 
-- **Atas (±63% layar):** layar virtual. Di dalamnya berjalan **secondary
+Dua mode tampilan (Pengaturan > Mode tampilan, atau tombol Full / BB
+di bar navigasi overlay):
+
+- **BlackBerry (default)** — susunan dua bagian di bawah ini, lengkap
+  dengan trackpad virtual mouse; keyboard Android tidak muncul.
+- **Fullscreen** — layar virtual memenuhi seluruh layar tanpa keyboard
+  BlackBerry/trackpad, bar navigasi tipis melayang di bawah, dan
+  keyboard Android bawaan HP berjalan normal (IME tidak diganti).
+
+Mode BlackBerry:
+
+- **Atas (±60% layar):** layar virtual. Di dalamnya berjalan **secondary
   home bawaan Android pengguna** (HyperOS/MIUI Home) — bukan home buatan
   aplikasi ini. Aplikasi dibuka **dari home bawaan itu** secara
   fullscreen, bukan diluncurkan satu-satu dari aplikasi utama. Home
   Minimal OS buatan aplikasi (`SecondaryHomeActivity`) hanya **fallback
   eksplisit** bila home bawaan tidak ditemukan/gagal atau pengguna
   memilih mode cadangan di Pengaturan; tidak pernah diganti diam-diam.
-- **Bawah (±37% termasuk bar navigasi tipis):** keyboard QWERTY gaya
-  BlackBerry buatan sendiri — 4 baris tombol sculpted ber-fret, label alt,
-  shift/caps lock, panel sym, tekan lama, haptic, animasi tekan halus —
-  yang juga **IME sistem sungguhan** (`BlackBerryInputMethodService`).
+- **Bawah:** bar navigasi tipis, keyboard QWERTY gaya BlackBerry buatan
+  sendiri — 4 baris tombol sculpted ber-fret, label alt, shift/caps lock,
+  panel sym, tekan lama, haptic — yang juga **IME sistem sungguhan**
+  (`BlackBerryInputMethodService`), lalu **area trackpad ala laptop**
+  dengan tombol arah ◀ ▲ ▼ ▶ di bawahnya. Kursor **virtual mouse**
+  digambar overlay di atas area layar virtual dan bergerak mengikuti
+  geseran jari di trackpad (ketuk = klik kiri, ketuk dua jari = klik
+  kanan, geser dua jari = scroll, tekan lama + geser = drag).
 
 Proporsi dihitung dari ukuran jendela aktual (bobot layout), disesuaikan
-untuk Redmi 12C pemilik repo (720×1650, rasio 20,6:9): area atas ±63%,
-bagian bawah ±37%. Resolusi layar virtual default mengikuti aspek area atas
-(lebar 720, tinggi mengikuti rasio, ±720×1042 di Redmi 12C) supaya aplikasi
-di dalamnya tidak gepeng/terpotong. Seluruh kode di repo ini orisinal.
+untuk Redmi 12C pemilik repo (720×1650, rasio 20,6:9). Resolusi layar
+virtual default mengikuti aspek area atas (lebar 720, tinggi mengikuti
+rasio) supaya aplikasi di dalamnya tidak gepeng/terpotong; di mode
+Fullscreen area atas adalah seluruh layar. Seluruh kode di repo ini
+orisinal.
 
 Mesin display mengikuti **metode overlay display** seperti yang dipakai
 [NarYuki/Dextop](https://github.com/NarYuki/Dextop) (kode di repo ini
@@ -80,11 +96,23 @@ keyboard, diagnostik, tentang). Logika sesi ada di
   Pengaturan) dan pengguna ditawari tombol **Pakai home cadangan
   aplikasi** — tidak otomatis diganti. Mode home bisa dipilih di Pengaturan:
   *Bawaan Android* (default) atau *Cadangan aplikasi*.
-- **Keyboard BlackBerry**: shift sekali / caps lock (tekan dua kali),
-  lapisan alt (angka/simbol tercetak di tombol, tekan dua kali untuk kunci),
-  tombol 123, panel sym, tekan lama untuk karakter alt, gelembung pratinjau
-  karakter, haptic feedback. Tanpa Shizuku, ketikan masuk **kolom uji lokal**
-  (kartu putih) dengan indikator mode yang jelas.
+- **Keyboard BlackBerry** (mode BlackBerry): shift sekali / caps lock
+  (tekan dua kali), lapisan alt (angka/simbol tercetak di tombol, tekan
+  dua kali untuk kunci), tombol 123, panel sym, tekan lama untuk
+  karakter alt, gelembung pratinjau karakter, haptic feedback, plus
+  **tombol arah ◀ ▲ ▼ ▶** (DPAD, tekan lama = repeat untuk scroll) dan
+  **trackpad virtual mouse** di bawahnya: kursor panah digambar overlay
+  di atas layar virtual, geser satu jari menggerakkannya (hover mouse
+  diinjeksikan async), ketuk = klik kiri, ketuk dua jari = klik kanan,
+  geser dua jari = scroll di posisi kursor, tekan lama + geser = drag.
+  Sentuhan langsung di area layar virtual tetap bekerja.
+- **Mode Fullscreen**: layar virtual sepenuh layar overlay tanpa
+  keyboard BlackBerry/trackpad; bar navigasi tipis melayang di bawah
+  (Back/Home/Recents/Aplikasi/BB/Pengaturan/Keluar). Keyboard Android
+  bawaan HP berjalan **normal**: IME tidak diganti dan tidak ditekan,
+  kolom teks di layar virtual memanggil keyboard bawaan seperti biasa.
+  Bila jendela IME menempel ke layar utama, inset IME mengecilkan area
+  layar virtual agar keyboard tidak tertutup overlay.
 - **Drawer semua aplikasi** adalah drawer home bawaan (tombol Aplikasi
   mengarahkan ke home bawaan; geser ke atas untuk drawer-nya). Di mode
   cadangan, drawer grid 4 kolom + pencarian keyboard BlackBerry tetap
@@ -104,7 +132,7 @@ keyboard, diagnostik, tentang). Logika sesi ada di
     semua pointer) lewat AIDL **oneway** + injeksi async — tanpa throttle
     buatan, tanpa antrean proses shell. Perintah shell `input -d` hanya
     fallback bila injeksi langsung terbukti ditolak (diagnostik di Pengaturan).
-  - **Freeform guard hanya jalur aman fallback**: bila strategi
+  - **Freeform guard hanya jalur fallback**: bila strategi
     decorated+trusted gagal, nilai asli `enable_freeform_support` dan
     `force_desktop_mode_on_external_displays` dibaca/disimpan
     (SharedPreferences + proses privileged), dimatikan selama display
@@ -112,23 +140,24 @@ keyboard, diagnostik, tentang). Logika sesi ada di
     null — saat display berhenti/aplikasi dibuka lagi. Di jalur utama
     decorated+trusted setting itu **tidak** diubah, agar secondary home
     sistem tidak terhalang. `force_resizable_activities` hanya dibaca.
-  - **Mode aman** (manual di Pengaturan, otomatis bila display tidak decorated dan
-    guard gagal): hanya secondary home + keyboard, aplikasi pihak ketiga
-    tidak dibuka.
+  - Kegagalan guard/display **tidak memblokir** aplikasi/home; hanya
+    dicatat di log diagnosis (tidak ada lagi mode pemblokiran).
   - Tombol navigasi **Back / Recents** lewat injeksi keyevent;
     **Home** memfokuskan kembali home bawaan di layar virtual.
-- **IME Keyboard BlackBerry sementara:** panel keyboard saja tidak
-  dikenal Android sebagai keyboard, jadi kolom teks di aplikasi VD dulu
-  memanggil keyboard Android pengguna yang mengganggu. Sekarang, selama
-  VD aktif, IME asli pengguna dibaca+disimpan persis (persist), lalu
-  `ime enable` + `ime set` Keyboard BlackBerry lewat Shizuku; saat VD
-  berhenti/aplikasi ditutup/dibuka lagi dengan sisa sesi, IME asli
-  dipulihkan persis. Ketikan panel diteruskan lewat InputConnection IME
-  bila terhubung (anti dobel), selain itu injeksi keyevent. Bila
-  `ime enable/set` ditolak HyperOS: fallback
-  `show_ime_with_hard_keyboard=0` sementara (simpan+pulihkan) dan
-  tombol **Pengaturan Keyboard Sistem** di Pengaturan untuk mengaktifkan
-  manual sekali. Status IME asli/aktif selalu tampil di Pengaturan.
+- **IME Keyboard BlackBerry sementara (mode BlackBerry):** panel
+  keyboard saja tidak dikenal Android sebagai keyboard, jadi kolom teks
+  di aplikasi VD dulu memanggil keyboard Android pengguna yang
+  mengganggu. Sekarang, selama VD aktif di mode BlackBerry, IME asli
+  pengguna dibaca+disimpan persis (persist), lalu `ime enable` +
+  `ime set` Keyboard BlackBerry lewat Shizuku agar keyboard Android
+  tidak muncul; saat VD berhenti/ganti mode Fullscreen/aplikasi
+  ditutup/dibuka lagi dengan sisa sesi, IME asli dipulihkan persis.
+  Ketikan panel diteruskan lewat InputConnection IME bila terhubung
+  (anti dobel), selain itu injeksi keyevent. Bila `ime enable/set`
+  ditolak HyperOS: fallback `show_ime_with_hard_keyboard=0` sementara
+  (simpan+pulihkan). Status IME asli/aktif tampil ringkas di
+  Pengaturan > Diagnostik. Di mode Fullscreen IME tidak diganti sama
+  sekali.
 - **Tanpa Shizuku**: virtual display tidak bisa dimulai (overlay
   display butuh proses privileged); tombol Mulai mengarahkan pengguna
   ke Pengaturan, kegagalan dilaporkan jujur di UI/diagnostik.
@@ -161,9 +190,10 @@ keyboard, diagnostik, tentang). Logika sesi ada di
    Minimal OS dengan dock + drawer, diluncurkan sebagai komponen
    eksplisit bila pengguna memilihnya.
 5. Aplikasi dibuka dari home bawaan, selalu fullscreen di display yang
-   sama. Saat kolom teks fokus, IME Keyboard BlackBerry (aktif
-   sementara) yang tampil di area bawah — bukan keyboard Android
-   pengguna.
+   sama. Di mode BlackBerry, saat kolom teks fokus IME Keyboard
+   BlackBerry (aktif sementara) yang melayani ketikan — bukan keyboard
+   Android pengguna. Di mode Fullscreen, keyboard Android bawaan yang
+   tampil normal.
 6. Sentuhan diteruskan apa adanya (semua pointer + historical points)
    lewat AIDL oneway dan diinjeksi async; ketikan KeyEvent down/up async.
    Tidak ada throttle buatan dan tidak ada proses shell per event.
@@ -171,9 +201,15 @@ keyboard, diagnostik, tentang). Logika sesi ada di
    **Hentikan Virtual Display** di layar utama): home difokuskan dulu
    dan diberi jeda agar transisi task selesai, baru overlay display
    dilepas dan setting `overlay_display_devices` dipulihkan persis,
-   IME asli pengguna dipulihkan, setting guard (bila jalur aman)
+   IME asli pengguna dipulihkan, setting guard (bila jalur fallback)
    dipulihkan, dan jendela overlay dihapus. `onUnbind`/`onDestroy`
    service juga membersihkan overlay dan memulihkan IME/setting.
+8. **Log diagnosis** persisten (file internal, maks ±200 baris/64KB,
+   rotasi baris tertua) mencatat peristiwa teknis bertimestamp: sesi,
+   mode tampilan, strategi display, kandidat/komponen/task home,
+   penggantian/pemulihan IME, guard/setting, error. Di Pengaturan >
+   Diagnostik ada tombol **Salin Log Diagnosis** dan **Hapus Log
+   Diagnosis**. Log tidak mencatat ketikan/isi layar/data pribadi.
 
 ## Menyiapkan Shizuku
 
@@ -203,19 +239,23 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
    di bagian atas (bila terdeteksi; bila tidak, banner menawarkan home
    cadangan aplikasi). Indikator di bar navigasi menunjukkan mode:
    **● VD aktif** atau **● Uji lokal**.
-3. Ketik dengan keyboard BlackBerry di bawah; tap/swipe langsung di area
-   layar virtual; navigasi Back/Home/Recents ada di bar tipis (Home
-   kembali ke home bawaan). Saat mengetik di kolom teks aplikasi,
-   keyboard yang tampil adalah Keyboard BlackBerry, bukan keyboard
-   Android-mu; setelah layar virtual dihentikan, keyboard aslimu
-   kembali seperti semula.
+3. Mode BlackBerry: ketik dengan keyboard BlackBerry di bawah, pakai
+   tombol arah ◀ ▲ ▼ ▶ untuk scroll/navigasi, dan trackpad di paling
+   bawah untuk menggerakkan kursor virtual mouse (ketuk = klik, dua
+   jari = klik kanan/scroll, tekan lama + geser = drag); tap/swipe
+   langsung di area layar virtual juga tetap bisa. Keyboard Android-mu
+   tidak muncul; setelah layar virtual dihentikan, keyboard aslimu
+   kembali seperti semula. Mode Fullscreen (Pengaturan > Mode tampilan
+   atau tombol ⛶ Full): layar virtual sepenuh layar dan keyboard
+   Android bawaanmu tampil normal saat mengetik.
 4. Tombol **Aplikasi** mengarahkan ke home bawaan; buka drawer bawaan
    dengan geser ke atas di sana.
 5. Tombol **Pengaturan** (di layar utama maupun di bar navigasi
    overlay — yang terakhir menghentikan sesi dulu) membuka satu layar
-   Pengaturan yang sama: koneksi, mode home, preset resolusi/DPI, mode
-   aman, keyboard, diagnostik, dan tentang. Tombol **Keluar** di
-   overlay mengakhiri sesi dan memulihkan keyboard aslimu.
+   Pengaturan yang sama: koneksi, mode tampilan, mode home, preset
+   resolusi/DPI, keyboard, diagnostik + log diagnosis (salin/hapus),
+   dan tentang. Tombol **Keluar** di overlay mengakhiri sesi dan
+   memulihkan keyboard aslimu.
 
 ## Batasan (jujur)
 
@@ -224,11 +264,14 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
   ke cara Dextop (overlay display sistem decorated + mirror SurfaceView
   1:1); display yang dikenal sistem adalah obat arsitekturalnya, tapi
   **belum teruji di HP fisik dan crash tidak diklaim pasti hilang**.
-  Bila spek decorated ditolak, spek polos + jalur aman (guard + mode
-  aman) tetap melindungi. Pengaturan > Diagnostik menampilkan strategi display, status
-  decorated+trusted, kandidat/komponen/task home bawaan, IME asli/aktif,
-  guard, nilai setting asli, FPS UI utama (Choreographer, bukan FPS
-  buffer display), diagnostik input, mode aman.
+  Bila spek decorated ditolak, spek polos + freeform guard tetap
+  dicoba; kegagalannya hanya dicatat di log diagnosis dan tidak
+  memblokir aplikasi/home. Pengaturan > Diagnostik menampilkan mode
+  tampilan, strategi display, status decorated+trusted,
+  kandidat/komponen/task home bawaan, IME asli/aktif, guard, nilai
+  setting asli, FPS UI utama (Choreographer, bukan FPS buffer
+  display), diagnostik input, dan log diagnosis yang bisa disalin/
+  dihapus.
 - **Panel Redmi 12C maksimum 60Hz.** Target performa adalah 60fps stabil
   tanpa jank dan latensi sentuh serendah layar native, bukan refresh rate
   di atas 60Hz.
@@ -246,9 +289,14 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
   service di latar. Bila itu terjadi, virtual display tidak bisa
   dimulai sampai aksesibilitas aktif lagi; statusnya tampil di layar
   utama dan Pengaturan.
-- Penggantian IME sementara bergantung `ime enable/set` sebagai shell;
-  bila HyperOS menolak, fallback penekanan IME + aktivasi manual sekali
-  di pengaturan keyboard sistem (status di Pengaturan).
+- Penggantian IME sementara (mode BlackBerry) bergantung
+  `ime enable/set` sebagai shell; bila HyperOS menolak, fallback
+  penekanan IME dipakai dan statusnya tampil di Pengaturan. Di mode
+  Fullscreen, jendela IME bawaan idealnya tampil di dalam layar
+  virtual; bila HyperOS menempelkannya ke layar utama, inset IME
+  mengecilkan area layar virtual — perilaku persisnya bergantung ROM
+  dan belum teruji di HP fisik. Sebagian aplikasi juga bisa menggambar
+  kursor mouse-nya sendiri sehingga kursor terlihat dobel.
 - Injeksi input langsung bergantung API tersembunyi Android; bila HyperOS
   menolaknya, fallback perintah shell lebih lambat. Statusnya di Pengaturan > Diagnostik.
 - Preset resolusi selain *Sesuai layar* diskala SurfaceView ke area atas
@@ -297,6 +345,8 @@ src/com/kerenpandi/virtualdisplay/
   OverlayDisplayService.kt  jendela overlay aksesibilitas fullscreen
   OverlayBridge.kt          jembatan UI utama <-> service + deteksi aksesibilitas
   KeyboardView.kt           keyboard QWERTY gaya BlackBerry (Canvas)
+  TrackpadView.kt           trackpad virtual mouse + kursor overlay
+  DiagLog.kt                log diagnosis persisten (salin/hapus)
   SecondaryHomeActivity.kt  home cadangan aplikasi + drawer (fallback)
   BlackBerryInputMethodService.kt  IME Keyboard BlackBerry sistem
   ImeBridge.kt              kepemilikan jalur ketik panel <-> IME

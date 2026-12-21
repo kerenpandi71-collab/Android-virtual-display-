@@ -41,7 +41,7 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Virtual Display v2.7 — desain dua bagian gaya Minimal OS / BlackBerry,
+ * Virtual Display v2.8 — desain dua bagian gaya Minimal OS / BlackBerry,
  * dijalankan HANYA sebagai jendela overlay aksesibilitas fullscreen
  * (TYPE_ACCESSIBILITY_OVERLAY) berisi overlay display sistem
  * (overlay_display_devices + mirror, metode overlay display seperti
@@ -55,11 +55,16 @@ import kotlin.math.roundToInt
  * - Di dalam layar virtual berjalan secondary home BAWAAN Android
  *   pengguna (default); home buatan aplikasi hanya fallback eksplisit
  *   bila home bawaan tidak ditemukan/gagal atau dipilih di Pengaturan.
- * - Bar navigasi: Back/Home/Recents, indikator, Aplikasi, Pengaturan,
- *   Keluar. Bawah keyboard BlackBerry yang juga IME sistem sementara
- *   (IME asli dipulihkan persis saat sesi berhenti).
+ * - Bar navigasi: Back/Home/Recents, indikator, Aplikasi, ganti mode,
+ *   Pengaturan, Keluar.
+ * - Dua mode tampilan: BlackBerry (VD + keyboard BlackBerry + trackpad
+ *   virtual mouse; IME BlackBerry aktif sementara agar keyboard Android
+ *   tidak muncul, IME asli dipulihkan saat berhenti) dan Fullscreen
+ *   (VD sepenuh layar tanpa keyboard BlackBerry; keyboard Android
+ *   bawaan berjalan normal, IME tidak diganti).
  * - Input diteruskan apa adanya async lewat Shizuku; freeform guard
- *   hanya jalur aman bila overlay display tidak decorated.
+ *   disiapkan bila overlay display tidak decorated (kegagalannya hanya
+ *   dicatat di log diagnosis, tidak memblokir aplikasi/home).
  */
 class SessionController(
     private val context: Context,
@@ -73,6 +78,8 @@ class SessionController(
         fun openExternal(intent: Intent)
         /** Buka Pengaturan aplikasi: host menghentikan sesi lalu membuka layar Pengaturan yang sama dengan di MainActivity. */
         fun onOpenSettings() {}
+        /** Ganti mode tampilan: host memulai ulang sesi overlay. */
+        fun onRestartSession() {}
     }
 
 
@@ -133,14 +140,15 @@ class SessionController(
 
     private var localBuffer = StringBuilder()
 
-    // Freeform guard + diagnostik + mode aman + FPS pratinjau
+    // Freeform guard + diagnostik + mode tampilan + FPS pratinjau
     private val prefs by lazy { context.getSharedPreferences("virtual_display", Context.MODE_PRIVATE) }
     private var guardOriginals: String? = null
     private var guardActive = false
     private var guardStatus = "belum disiapkan"
     private var settingsDiagnostic = "belum dibaca"
-    private var safeModeManual = false
-    private var safeModeAuto = false
+    /** Mode tampilan: "blackberry" (default) atau "fullscreen". */
+    private var displayMode = "blackberry"
+    private fun isFullscreen(): Boolean = displayMode == "fullscreen"
     /** FPS UI utama dari Choreographer (jujur: bukan FPS buffer display). */
     private var uiFps = 0
     private var frameCount = 0
@@ -163,6 +171,11 @@ class SessionController(
     private var fallbackOffered = false
     private lateinit var homeBanner: LinearLayout
     private lateinit var homeBannerText: TextView
+    private var cursorView: CursorOverlayView? = null
+    private var cursorX = -1f
+    private var cursorY = -1f
+    private var dragDownTime = 0L
+    private var lastImeInsetBottom = 0
 
     // Penggantian IME sementara selama VD aktif
     private var imeOriginal: String? = null
@@ -170,8 +183,6 @@ class SessionController(
     private var imeStatus = "belum diganti"
     private var imeSwapActive = false
     private var imeSwapInProgress = false
-
-    private fun effectiveSafeMode(): Boolean = safeModeManual || safeModeAuto
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {
@@ -206,7 +217,9 @@ class SessionController(
 
     init {
         displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        safeModeManual = prefs.getBoolean("safe_mode_manual", false)
+        DiagLog.init(context)
+        prefs.edit().remove("safe_mode_manual").apply()
+        displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
         homeMode = prefs.getString("home_mode", "system") ?: "system"
         selectedPreset = prefs.getInt("selected_preset", 0).coerceIn(presets.indices)
         selectedDpi = prefs.getInt("selected_dpi", 1).coerceIn(dpiOptions.indices)
@@ -219,7 +232,6 @@ class SessionController(
         if (guardOriginals != null) {
             guardStatus = "sisa sesi sebelumnya terdeteksi, akan dipulihkan saat Shizuku siap"
         }
-        DrawerBridge.safeMode = effectiveSafeMode()
     }
 
     /** Pasang listener + status awal. Panggil setelah [buildUi]. */
@@ -245,11 +257,12 @@ class SessionController(
     val isSessionActive: Boolean get() = displayId >= 0 || creatingDisplay
 
     fun startSession() {
-        safeModeManual = prefs.getBoolean("safe_mode_manual", false)
+        displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
         homeMode = prefs.getString("home_mode", "system") ?: "system"
         selectedPreset = prefs.getInt("selected_preset", 0).coerceIn(presets.indices)
         selectedDpi = prefs.getInt("selected_dpi", 1).coerceIn(dpiOptions.indices)
-        DrawerBridge.safeMode = effectiveSafeMode()
+        log("Sesi dimulai — mode tampilan: " +
+            if (isFullscreen()) "Fullscreen" else "BlackBerry")
         autoLaunchHome = true
         startVirtualDisplay()
     }
@@ -351,6 +364,8 @@ class SessionController(
     }
 
     private fun hideSystemIme() {
+        // Mode Fullscreen: keyboard Android bawaan berjalan normal.
+        if (isFullscreen()) return
         // Jangan sembunyikan IME kita sendiri bila sedang aktif melayani VD.
         if (currentDefaultIme() == ourImeComponent()) return
         try {
@@ -416,17 +431,14 @@ class SessionController(
         }
 
     fun buildUi(): View {
-        val root = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(C.black)
-        }
+        displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
+        return if (isFullscreen()) buildFullscreenUi() else buildBlackBerryUi()
+    }
 
-        // ===== Atas: virtual display (±63% di Redmi 12C) =====
+    /** Area virtual display bersama: SurfaceView + overlay status/banner. */
+    private fun buildTopFrame(withCursor: Boolean): FrameLayout {
         topFrame = FrameLayout(context).apply {
             setBackgroundColor(C.black)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 67f,
-            )
         }
         surfaceView = SurfaceView(context).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -438,30 +450,200 @@ class SessionController(
         }
         surfaceView.holder.addCallback(surfaceCallback)
         topFrame.addView(surfaceView)
+        if (withCursor) {
+            // Kursor virtual mouse digambar overlay di atas area VD;
+            // tidak menerima sentuhan (sentuhan langsung tetap jalan).
+            val cursor = CursorOverlayView(context).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            }
+            cursorView = cursor
+            topFrame.addView(cursor)
+        } else {
+            cursorView = null
+        }
         setupOverlay = buildSetupOverlay()
         topFrame.addView(setupOverlay)
         localCard = buildLocalCard()
         topFrame.addView(localCard)
         homeBanner = buildHomeBanner()
         topFrame.addView(homeBanner)
-        root.addView(topFrame)
+        return topFrame
+    }
 
-        // ===== Bar navigasi tipis =====
-        root.addView(buildNavBar())
+    /**
+     * Mode BlackBerry: atas virtual display, bar navigasi, keyboard
+     * BlackBerry, lalu area trackpad + tombol arah di paling bawah
+     * (ala laptop). Keyboard Android tidak muncul: IME BlackBerry
+     * aktif sementara selama sesi.
+     */
+    private fun buildBlackBerryUi(): View {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(C.black)
+        }
+        val top = buildTopFrame(withCursor = true)
+        top.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 60f,
+        )
+        root.addView(top)
+        root.addView(buildNavBar(fullscreen = false))
 
-        // ===== Bawah: keyboard BlackBerry (±31%, +bar navigasi = ±37%) =====
         val keyboard = KeyboardView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 33f,
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 27f,
             )
             listener = keyboardListener
-            addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
-                if (bottom - top > 0) ImeBridge.panelHeightPx = bottom - top
+            addOnLayoutChangeListener { _, _, topPx, _, bottom, _, _, _, _ ->
+                if (bottom - topPx > 0) ImeBridge.panelHeightPx = bottom - topPx
             }
         }
         root.addView(keyboard)
+        root.addView(buildTrackpadArea())
         rootView = root
         return root
+    }
+
+    /**
+     * Mode Fullscreen: virtual display memenuhi seluruh layar overlay
+     * tanpa keyboard BlackBerry/trackpad. Bar navigasi tipis melayang
+     * di bawah; keyboard Android bawaan HP berjalan normal (IME tidak
+     * diganti, tidak ditekan).
+     */
+    private fun buildFullscreenUi(): View {
+        val root = FrameLayout(context).apply {
+            setBackgroundColor(C.black)
+        }
+        val top = buildTopFrame(withCursor = false)
+        top.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        root.addView(top)
+        val nav = buildNavBar(fullscreen = true)
+        nav.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(48), Gravity.BOTTOM,
+        )
+        root.addView(nav)
+        // Bila jendela IME bawaan menempel ke layar utama (bukan ke dalam
+        // VD), inset IME mengecilkan area VD agar keyboard tetap terlihat
+        // di bawahnya, bukan tertutup overlay.
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            root.setOnApplyWindowInsetsListener { view, insets ->
+                val imeBottom = insets.getInsets(
+                    android.view.WindowInsets.Type.ime(),
+                ).bottom
+                if (imeBottom != lastImeInsetBottom) {
+                    lastImeInsetBottom = imeBottom
+                    view.setPadding(0, 0, 0, imeBottom)
+                    log("Inset keyboard bawaan di mode Fullscreen: ${imeBottom}px")
+                }
+                insets
+            }
+        }
+        rootView = root
+        return root
+    }
+
+    /** Ganti mode tampilan dari bar navigasi overlay (sesi dimulai ulang). */
+    private fun switchDisplayMode() {
+        val next = if (isFullscreen()) "blackberry" else "fullscreen"
+        prefs.edit().putString("display_mode", next).apply()
+        log("Mode tampilan diganti ke: " +
+            if (next == "fullscreen") "Fullscreen" else "BlackBerry")
+        toast(
+            if (next == "fullscreen") {
+                "Mode Fullscreen — keyboard Android bawaan normal."
+            } else {
+                "Mode BlackBerry — keyboard Android tidak akan muncul."
+            },
+        )
+        val wasActive = displayId >= 0
+        stopVirtualDisplay()
+        handler.postDelayed({ host.onRestartSession() }, if (wasActive) 1200 else 0)
+    }
+
+    /** Area trackpad + baris tombol arah ◀ ▲ ▼ ▶ di bawah keyboard. */
+    private fun buildTrackpadArea(): View {
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(C.panel)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 13f,
+            )
+        }
+        val trackpad = TrackpadView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            )
+            listener = trackpadListener
+        }
+        container.addView(trackpad)
+
+        val arrowRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(2), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36),
+            )
+        }
+        // KEYCODE_DPAD_LEFT/UP/DOWN/RIGHT; tekan lama = repeat scroll.
+        val arrows = listOf(
+            "◀" to 21, "▲" to 19, "▼" to 20, "▶" to 22,
+        )
+        arrows.forEachIndexed { index, (label, keyCode) ->
+            arrowRow.addView(arrowButton(label, keyCode).apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(30), 1f).apply {
+                    if (index > 0) marginStart = dp(8)
+                }
+            })
+        }
+        container.addView(arrowRow)
+        return container
+    }
+
+    /** Tombol arah dengan repeat saat ditekan lama. */
+    private fun arrowButton(label: String, keyCode: Int): TextView {
+        val button = text(label, 15f, C.text, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(C.surfaceHigh, 10, C.outline)
+            isClickable = true
+            isFocusable = false
+            contentDescription = "Tombol arah $label"
+        }
+        var repeatRunnable: Runnable? = null
+        button.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    view.performHapticFeedback(
+                        android.view.HapticFeedbackConstants.VIRTUAL_KEY,
+                    )
+                    if (displayId < 0) {
+                        toast("Buat layar virtual dulu bro.")
+                        return@setOnTouchListener true
+                    }
+                    sendKeyEvent(keyCode, "Arah $label")
+                    val repeat = object : Runnable {
+                        override fun run() {
+                            sendKeyEvent(keyCode, "Arah $label")
+                            handler.postDelayed(this, 90)
+                        }
+                    }
+                    repeatRunnable = repeat
+                    handler.postDelayed(repeat, 420)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    repeatRunnable?.let { handler.removeCallbacks(it) }
+                    repeatRunnable = null
+                    true
+                }
+                else -> true
+            }
+        }
+        return button
     }
 
     private fun buildSetupOverlay(): LinearLayout {
@@ -515,7 +697,13 @@ class SessionController(
         overlay.addView(text(
             "1. Nyalakan Shizuku via Wireless debugging\n" +
                 "2. Beri izin Shizuku ke aplikasi ini\n" +
-                "3. Layar virtual hidup, ketik dari keyboard di bawah",
+                if (isFullscreen()) {
+                "3. Layar virtual hidup sepenuh layar; keyboard Android " +
+                    "bawaanmu berjalan normal"
+            } else {
+                "3. Layar virtual hidup, ketik dari keyboard BlackBerry " +
+                    "di bawah, gerakkan kursor dari trackpad"
+            },
             14.5f, C.text,
         ).apply {
             setLineSpacing(0f, 1.5f)
@@ -545,7 +733,13 @@ class SessionController(
             )
         })
         overlay.addView(text(
-            "Keyboard di bawah sudah bisa dicoba — tanpa Shizuku ketikan masuk kolom uji lokal.",
+            if (isFullscreen()) {
+                "Mode Fullscreen: tanpa keyboard BlackBerry; ganti mode " +
+                    "di Pengaturan atau tombol BB di bar bawah."
+            } else {
+                "Keyboard di bawah sudah bisa dicoba — tanpa Shizuku " +
+                    "ketikan masuk kolom uji lokal."
+            },
             12.5f, C.textDim,
         ).apply { setLineSpacing(0f, 1.35f) })
         return overlay
@@ -610,11 +804,13 @@ class SessionController(
         return banner
     }
 
-    private fun buildNavBar(): View {
+    private fun buildNavBar(fullscreen: Boolean): View {
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(C.panel)
+            setBackgroundColor(
+                if (fullscreen) Color.argb(215, 11, 12, 14) else C.panel,
+            )
             setPadding(dp(8), 0, dp(8), 0)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
@@ -642,6 +838,19 @@ class SessionController(
             isClickable = true
             setPadding(dp(8), dp(10), dp(8), dp(10))
             setOnClickListener { goHome(openDrawer = true) }
+        })
+        bar.addView(text(
+            if (fullscreen) "BB" else "Full", 13f, C.text, bold = true,
+        ).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            contentDescription = if (fullscreen) {
+                "Ganti ke mode BlackBerry"
+            } else {
+                "Ganti ke mode Fullscreen"
+            }
+            setOnClickListener { switchDisplayMode() }
         })
         bar.addView(text("Pengaturan", 13f, C.text, bold = true).apply {
             gravity = Gravity.CENTER
@@ -846,13 +1055,12 @@ class SessionController(
     }
 
     /**
-     * Jalur aman fallback: siapkan freeform guard setelah display fallback
-     * hidup, sebelum secondary home/aplikasi dibuka. Gagal -> mode aman.
+     * Siapkan freeform guard setelah display fallback hidup, sebelum
+     * secondary home/aplikasi dibuka. Gagal hanya dicatat di log
+     * diagnosis; aplikasi/home tetap dibuka.
      */
     private fun prepareGuardForFallback(gen: Int, then: () -> Unit) {
         if (guardActive) {
-            safeModeAuto = false
-            DrawerBridge.safeMode = effectiveSafeMode()
             then()
             return
         }
@@ -865,17 +1073,13 @@ class SessionController(
                     guardActive = true
                     guardStatus = "aktif jalur aman (freeform+desktop dimatikan sementara)"
                     settingsDiagnostic = originals
-                    safeModeAuto = false
                     prefs.edit().putString("guard_originals", originals).apply()
                     log("Freeform guard jalur aman aktif. Nilai asli: $originals")
                 } else {
                     guardActive = false
-                    guardStatus = "GAGAL disiapkan -> mode aman otomatis"
-                    safeModeAuto = true
+                    guardStatus = "GAGAL disiapkan (aplikasi/home tetap dibuka)"
                     log("Freeform guard gagal: ${result.take(220)}")
-                    toast("Freeform guard gagal, mode aman aktif bro. Cek Pengaturan.")
                 }
-                DrawerBridge.safeMode = effectiveSafeMode()
                 refreshInfo()
                 then()
             }
@@ -965,15 +1169,21 @@ class SessionController(
         pendingOpenDrawer = false
         val shouldLaunch = autoLaunchHome
         autoLaunchHome = false
-        // Selama VD aktif IME BlackBerry jadi aktif sementara.
-        activateBlackBerryIme()
+        if (isFullscreen()) {
+            // Mode Fullscreen: keyboard Android bawaan normal — IME tidak
+            // diganti dan tidak ditekan sama sekali.
+            imeStatus = "mode Fullscreen: keyboard bawaan normal, IME tidak diganti"
+            log("Mode Fullscreen: IME bawaan dibiarkan normal.")
+        } else {
+            // Mode BlackBerry: selama VD aktif IME BlackBerry jadi aktif
+            // sementara agar keyboard Android tidak muncul.
+            activateBlackBerryIme()
+        }
         if (decoratedTrustedDisplay) {
-            // Jalur sistem: freeform/desktop tidak dimatikan, mode aman mati.
+            // Jalur sistem: freeform/desktop tidak dimatikan.
             // WindowManager seharusnya memulai SECONDARY_HOME sendiri di
             // display decorated ini; tunggu sebentar, jangan duplikat.
-            safeModeAuto = false
             guardStatus = "tidak dipakai (display decorated+trusted ala sistem)"
-            DrawerBridge.safeMode = effectiveSafeMode()
             refreshInfo()
             if (shouldLaunch) {
                 handler.postDelayed({
@@ -1007,8 +1217,8 @@ class SessionController(
             }
             return
         }
-        // Jalur fallback: guard dulu, baru home dibuka; tanpa Shizuku guard
-        // tidak bisa disiapkan sehingga mode aman otomatis melindungi.
+        // Jalur fallback: guard dulu, baru home dibuka; kegagalan guard
+        // hanya dicatat, home/aplikasi tetap dibuka.
         if (ShizukuShell.isReady()) {
             prepareGuardForFallback(gen) {
                 refreshInfo()
@@ -1019,8 +1229,6 @@ class SessionController(
                 }
             }
         } else {
-            safeModeAuto = true
-            DrawerBridge.safeMode = effectiveSafeMode()
             refreshInfo()
             if (shouldLaunch) {
                 handler.postDelayed({
@@ -1073,6 +1281,10 @@ class SessionController(
         if (::setupOverlay.isInitialized) {
             setupOverlay.visibility = if (alive) View.GONE else View.VISIBLE
         }
+        cursorView?.let { cursor ->
+            cursor.cursorVisible = alive && !isFullscreen()
+            if (alive) ensureCursor()
+        }
         val (width, height) = if (alive) currentWidth to currentHeight else effectiveResolution()
         if (::setupStatus.isInitialized) {
             setupStatus.text = when {
@@ -1096,14 +1308,14 @@ class SessionController(
                 (overlayError?.let { " \u2014 error terakhir: $it" } ?: "") + "\n" +
                 "Strategi display: $displayStrategy (flags=$displayFlags)\n" +
                 "Decorated+trusted ala sistem: " +
-                "${if (decoratedTrustedDisplay) "YA" else "tidak (jalur aman)"}\n" +
+                "${if (decoratedTrustedDisplay) "YA" else "tidak (jalur guard)"}\n" +
+                "Mode tampilan: " +
+                "${if (isFullscreen()) "Fullscreen (keyboard bawaan normal)" else "BlackBerry (keyboard Android ditekan)"}\n" +
                 "Resolusi: $width \u00d7 $height (host SurfaceView 1:1)\n" +
                 "Kepadatan: ${dpiOptions[selectedDpi]} dpi\n" +
                 "FPS UI utama (Choreographer): $uiFps (panel maks 60Hz)\n" +
                 "Input langsung async: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}" +
                 " ($inputDiagnostic)\n" +
-                "Mode aman: ${if (effectiveSafeMode()) "AKTIF" else "mati"}" +
-                " (manual=$safeModeManual, otomatis=$safeModeAuto)\n" +
                 "Aksesibilitas: ${if (OverlayBridge.isAccessibilityEnabled(context)) "aktif" else "belum aktif"}" +
                 " (${OverlayBridge.overlayStatus})\n" +
                 "Mode home: ${if (homeMode == "system") "bawaan Android" else "cadangan aplikasi"}\n" +
@@ -1406,13 +1618,6 @@ class SessionController(
             return
         }
         val targetDisplay = displayId
-        if (effectiveSafeMode()) {
-            offerFallbackHome(
-                "mode aman aktif (display fallback + guard gagal); " +
-                    "home bawaan tidak dipaksa agar SystemUI tidak crash",
-            )
-            return
-        }
         detectSystemHomeCandidatesShell { list ->
             if (displayId != targetDisplay) return@detectSystemHomeCandidatesShell
             systemHomeCandidates = list
@@ -1544,7 +1749,6 @@ class SessionController(
             return
         }
         val targetDisplay = displayId
-        DrawerBridge.safeMode = effectiveSafeMode()
         launchedHomeComponent = "${context.packageName}/.SecondaryHomeActivity (cadangan)"
         if (ShizukuShell.isReady()) {
             fun homeCommand(activityType: Boolean): Array<String> {
@@ -1558,7 +1762,6 @@ class SessionController(
                     "-a", Intent.ACTION_MAIN,
                     "-f", "0x10200000",
                     "--ez", SecondaryHomeActivity.EXTRA_OPEN_DRAWER, openDrawer.toString(),
-                    "--ez", SecondaryHomeActivity.EXTRA_SAFE_MODE, effectiveSafeMode().toString(),
                     "-n", "${context.packageName}/${SecondaryHomeActivity::class.java.name}",
                 ))
                 return cmd.toTypedArray()
@@ -1577,7 +1780,6 @@ class SessionController(
         val intent = Intent(Intent.ACTION_MAIN)
             .setClass(context, SecondaryHomeActivity::class.java)
             .putExtra(SecondaryHomeActivity.EXTRA_OPEN_DRAWER, openDrawer)
-            .putExtra(SecondaryHomeActivity.EXTRA_SAFE_MODE, effectiveSafeMode())
             .addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP,
@@ -1667,7 +1869,8 @@ class SessionController(
                                 imeStatus = "penggantian otomatis ditolak " +
                                     "(enable: ${enableResult.lineSequence().firstOrNull()}, " +
                                     "set: ${setResult.lineSequence().firstOrNull()}); " +
-                                    "aktifkan manual di Pengaturan Keyboard Sistem"
+                                    "aktifkan Keyboard BlackBerry manual " +
+                                    "lewat pengaturan keyboard di Pengaturan HP"
                                 log("ime enable/set ditolak HyperOS, fallback penekanan IME.")
                                 suppressSystemImeFallback()
                             }
@@ -1927,13 +2130,13 @@ class SessionController(
             } else {
                 runPrivileged(
                     arrayOf("input", "-d", displayId.toString(), "text", c.toString()),
-                    "Ketik '$c' via input text (fallback shell)",
+                    "Ketik karakter via input text (fallback shell)",
                     quiet = true,
                 )
             }
         } else {
             val (code, needsShift) = mapped
-            sendKeyEvent(code, "Ketik '$c'", if (needsShift) META_SHIFT else 0)
+            sendKeyEvent(code, "Ketik karakter", if (needsShift) META_SHIFT else 0)
         }
     }
 
@@ -1959,6 +2162,192 @@ class SessionController(
             '/' -> 76 to false; '?' -> 76 to true
             '`' -> 68 to false; '~' -> 68 to true
             else -> null
+        }
+    }
+
+
+    // ------------------------------------------- Trackpad + virtual mouse
+
+    /** Pastikan kursor punya posisi awal (tengah area VD). */
+    private fun ensureCursor() {
+        if (!::topFrame.isInitialized) return
+        if (cursorX < 0f && topFrame.width > 0 && topFrame.height > 0) {
+            cursorX = topFrame.width / 2f
+            cursorY = topFrame.height / 2f
+            cursorView?.moveTo(cursorX, cursorY)
+        }
+    }
+
+    private fun moveCursor(dx: Float, dy: Float) {
+        if (!::topFrame.isInitialized || topFrame.width <= 0) return
+        ensureCursor()
+        // Sensitivitas + akselerasi ringan ala trackpad laptop.
+        val speed = hypot(dx, dy)
+        val factor = 1.55f + (speed / 60f).coerceAtMost(1.2f)
+        cursorX = (cursorX + dx * factor)
+            .coerceIn(0f, (topFrame.width - 1).toFloat())
+        cursorY = (cursorY + dy * factor)
+            .coerceIn(0f, (topFrame.height - 1).toFloat())
+        cursorView?.moveTo(cursorX, cursorY)
+    }
+
+    /** Posisi kursor dalam koordinat virtual display. */
+    private fun cursorDisplayPos(): Pair<Float, Float> {
+        val w = if (::topFrame.isInitialized) topFrame.width else 0
+        val h = if (::topFrame.isInitialized) topFrame.height else 0
+        val x = if (w > 0) cursorX / w * currentWidth else cursorX
+        val y = if (h > 0) cursorY / h * currentHeight else cursorY
+        return x.coerceIn(0f, (currentWidth - 1).toFloat()) to
+            y.coerceIn(0f, (currentHeight - 1).toFloat())
+    }
+
+    /**
+     * Injeksi event mouse (SOURCE_MOUSE) ke VD di posisi kursor:
+     * hover, klik kiri/kanan, drag, scroll. Async oneway seperti input
+     * lain; fallback shell tap/swipe bila injeksi langsung ditolak.
+     */
+    private fun injectMouse(
+        action: Int,
+        buttonState: Int = 0,
+        scrollX: Float = 0f,
+        scrollY: Float = 0f,
+        downTime: Long = SystemClock.uptimeMillis(),
+    ) {
+        if (displayId < 0 || !ShizukuShell.isReady()) return
+        if (directInputOk == false) {
+            mouseShellFallback(action, buttonState, scrollX, scrollY)
+            return
+        }
+        val (x, y) = cursorDisplayPos()
+        val now = SystemClock.uptimeMillis()
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_MOUSE
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            pressure = if (buttonState != 0) 1f else 0f
+            size = 1f
+            setAxisValue(MotionEvent.AXIS_HSCROLL, scrollX)
+            setAxisValue(MotionEvent.AXIS_VSCROLL, scrollY)
+        })
+        val event = MotionEvent.obtain(
+            downTime, now, action, 1, props, coords,
+            0, buttonState, 1f, 1f, 0, 0,
+            android.view.InputDevice.SOURCE_MOUSE, 0,
+        )
+        try {
+            if (!ShizukuShell.injectMotionEvent(event, displayId)) {
+                directInputOk = false
+                mouseShellFallback(action, buttonState, scrollX, scrollY)
+            } else if (action == MotionEvent.ACTION_DOWN) {
+                scheduleInputDiagnostic()
+            }
+        } finally {
+            event.recycle()
+        }
+    }
+
+    private fun mouseShellFallback(
+        action: Int, buttonState: Int, scrollX: Float, scrollY: Float,
+    ) {
+        val (x, y) = cursorDisplayPos()
+        val target = displayId.toString()
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                if (buttonState == MotionEvent.BUTTON_SECONDARY) {
+                    runPrivileged(
+                        arrayOf("input", "-d", target, "swipe",
+                            x.toInt().toString(), y.toInt().toString(),
+                            x.toInt().toString(), y.toInt().toString(), "600"),
+                        "Klik kanan trackpad (fallback shell)", quiet = true,
+                    )
+                } else {
+                    runPrivileged(
+                        arrayOf("input", "-d", target, "tap",
+                            x.toInt().toString(), y.toInt().toString()),
+                        "Klik trackpad (fallback shell)", quiet = true,
+                    )
+                }
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                val dyPx = (scrollY * 220).toInt()
+                val dxPx = (scrollX * 220).toInt()
+                runPrivileged(
+                    arrayOf("input", "-d", target, "swipe",
+                        x.toInt().toString(), y.toInt().toString(),
+                        (x - dxPx).toInt().toString(),
+                        (y - dyPx).toInt().toString(), "180"),
+                    "Scroll trackpad (fallback shell)", quiet = true,
+                )
+            }
+            else -> Unit // hover/drag tidak punya padanan shell sederhana
+        }
+    }
+
+    private fun mouseClick(button: Int) {
+        if (displayId < 0) {
+            toast("Buat layar virtual dulu bro.")
+            return
+        }
+        if (!ShizukuShell.isReady()) {
+            toast("Trackpad butuh Shizuku siap — cek Pengaturan.")
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        injectMouse(MotionEvent.ACTION_HOVER_MOVE, downTime = now)
+        injectMouse(MotionEvent.ACTION_DOWN, buttonState = button, downTime = now)
+        handler.postDelayed({
+            injectMouse(MotionEvent.ACTION_UP, buttonState = 0, downTime = now)
+            injectMouse(MotionEvent.ACTION_HOVER_MOVE, downTime = now)
+        }, 70)
+    }
+
+    private val trackpadListener = object : TrackpadView.Listener {
+        override fun onMove(dx: Float, dy: Float) {
+            moveCursor(dx, dy)
+            injectMouse(MotionEvent.ACTION_HOVER_MOVE)
+        }
+
+        override fun onTap() = mouseClick(MotionEvent.BUTTON_PRIMARY)
+
+        override fun onRightTap() = mouseClick(MotionEvent.BUTTON_SECONDARY)
+
+        override fun onScroll(dx: Float, dy: Float) {
+            // Geser dua jari: scroll di posisi kursor.
+            injectMouse(
+                MotionEvent.ACTION_SCROLL,
+                scrollX = dx / 48f,
+                scrollY = dy / 48f,
+            )
+        }
+
+        override fun onDragStart() {
+            if (displayId < 0 || !ShizukuShell.isReady()) return
+            dragDownTime = SystemClock.uptimeMillis()
+            injectMouse(
+                MotionEvent.ACTION_DOWN,
+                buttonState = MotionEvent.BUTTON_PRIMARY,
+                downTime = dragDownTime,
+            )
+        }
+
+        override fun onDragMove(dx: Float, dy: Float) {
+            moveCursor(dx, dy)
+            injectMouse(
+                MotionEvent.ACTION_MOVE,
+                buttonState = MotionEvent.BUTTON_PRIMARY,
+                downTime = dragDownTime,
+            )
+        }
+
+        override fun onDragEnd() {
+            injectMouse(
+                MotionEvent.ACTION_UP,
+                buttonState = 0,
+                downTime = dragDownTime,
+            )
         }
     }
 
@@ -2068,6 +2457,8 @@ class SessionController(
         logLines.addFirst("\u2022 $message")
         while (logLines.size > 8) logLines.removeLast()
         lastLog = logLines.joinToString("\n")
+        // Log diagnosis persisten (bisa disalin/dihapus di Pengaturan).
+        DiagLog.append(message)
     }
 
     private fun toast(message: String) {

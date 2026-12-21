@@ -18,7 +18,6 @@ object DrawerBridge {
      * sendiri sudah memulai secondary home di display decorated.
      */
     @Volatile var homeDisplayId: Int = -1
-    @Volatile var safeMode: Boolean = false
     @Volatile var query: String = ""
 
     /** Dipasang SecondaryHomeActivity; dipanggil di thread UI pemanggil. */

@@ -1,6 +1,8 @@
 package com.kerenpandi.virtualdisplay
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -26,7 +28,7 @@ import android.widget.Toast
 import rikka.shizuku.Shizuku
 
 /**
- * Virtual Display v2.7 — UI utama hanya dua fitur: **Mulai Virtual
+ * Virtual Display v2.8 — UI utama hanya dua fitur: **Mulai Virtual
  * Display** dan **Pengaturan**.
  *
  * Satu-satunya metode virtual display adalah overlay display
@@ -67,9 +69,11 @@ class MainActivity : Activity() {
     private lateinit var settingsShizukuStatus: TextView
     private lateinit var settingsShizukuButton: Button
     private lateinit var settingsAccessibilityStatus: TextView
-    private lateinit var safeModeButton: Button
     private lateinit var imeStatusText: TextView
     private lateinit var diagnosticsText: TextView
+    private lateinit var diagLogText: TextView
+    private var lastDiagLogShown: String? = null
+    private val displayModeChips = mutableListOf<TextView>()
     private val homeModeChips = mutableListOf<TextView>()
     private val presetChips = mutableListOf<TextView>()
     private val dpiChips = mutableListOf<TextView>()
@@ -105,6 +109,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagLog.init(this)
         try {
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
             Shizuku.addBinderDeadListener(binderDeadListener)
@@ -448,10 +453,37 @@ class MainActivity : Activity() {
 
         // Virtual Display
         content.addView(sectionTitle("Virtual Display"))
-        content.addView(text("Home layar virtual", 14f, C.text, bold = true).apply {
+        content.addView(text("Mode tampilan", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(
+            listOf("BlackBerry", "Fullscreen"), displayModeChips,
+        ) { index ->
+            val mode = if (index == 0) "blackberry" else "fullscreen"
+            prefs.edit().putString("display_mode", mode).apply()
+            DiagLog.append(
+                "Mode tampilan dipilih di Pengaturan: " +
+                    if (mode == "fullscreen") "Fullscreen" else "BlackBerry",
+            )
+            refresh()
+        })
+        content.addView(guideText(
+            "BlackBerry (default): layar virtual di atas, keyboard " +
+                "BlackBerry + trackpad virtual mouse di bawah, dan " +
+                "keyboard Android-mu tidak akan muncul (Keyboard " +
+                "BlackBerry aktif sementara, keyboard aslimu dipulihkan " +
+                "saat sesi berhenti).\n\n" +
+                "Fullscreen: layar virtual memenuhi seluruh layar tanpa " +
+                "keyboard BlackBerry; keyboard Android bawaan HP berjalan " +
+                "normal seperti biasa. Mode juga bisa diganti cepat dari " +
+                "bar navigasi overlay (tombol \u2922 Full / \u2328 BB).",
+        ))
+        content.addView(text("Home layar virtual", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
         })
         content.addView(chipRow(
             listOf("Bawaan Android", "Cadangan aplikasi"), homeModeChips,
@@ -486,18 +518,9 @@ class MainActivity : Activity() {
             prefs.edit().putInt("selected_dpi", index).apply()
             refresh()
         })
-        safeModeButton = pillButton("") {
-            val next = !prefs.getBoolean("safe_mode_manual", false)
-            prefs.edit().putBoolean("safe_mode_manual", next).apply()
-            DrawerBridge.safeMode = next
-            refresh()
-        }.apply { layoutParams = fullWidth(52, topMarginDp = 20) }
-        content.addView(safeModeButton)
         content.addView(guideText(
-            "Mode aman: hanya home + keyboard, aplikasi pihak ketiga " +
-                "tidak dibuka. Otomatis aktif bila display decorated+trusted " +
-                "gagal dan freeform guard juga gagal disiapkan. " +
-                "Pilihan di bagian ini berlaku mulai sesi berikutnya.",
+            "Pilihan di bagian ini berlaku mulai sesi berikutnya " +
+                "(mode tampilan juga bisa diganti dari bar navigasi overlay).",
         ))
 
         // Keyboard
@@ -506,16 +529,15 @@ class MainActivity : Activity() {
             setLineSpacing(0f, 1.45f)
         }
         content.addView(imeStatusText)
-        content.addView(pillButton("Pengaturan Keyboard Sistem") {
-            openImeSettings()
-        }.apply { layoutParams = fullWidth(52, topMarginDp = 14) })
         content.addView(guideText(
-            "Selama layar virtual aktif, Keyboard BlackBerry dijadikan " +
-                "keyboard aktif sementara agar keyboard Android-mu tidak " +
-                "muncul menimpa saat mengetik di aplikasi layar virtual. " +
-                "Saat sesi berhenti, keyboard aslimu dipulihkan persis. " +
-                "Bila penggantian otomatis ditolak HyperOS, aktifkan " +
-                "\"Keyboard BlackBerry\" manual sekali lewat tombol di atas.",
+            "Di mode BlackBerry, selama layar virtual aktif Keyboard " +
+                "BlackBerry dijadikan keyboard aktif sementara agar " +
+                "keyboard Android-mu tidak muncul menimpa saat mengetik " +
+                "di aplikasi layar virtual; tombol arah dan trackpad " +
+                "virtual mouse ada di bawah keyboard. Saat sesi " +
+                "berhenti, keyboard aslimu dipulihkan persis. Di mode " +
+                "Fullscreen keyboard Android bawaanmu berjalan normal " +
+                "dan tidak diganti sama sekali.",
         ))
 
         // Diagnostik
@@ -527,6 +549,53 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         content.addView(diagnosticsText)
+        content.addView(text("Log diagnosis", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
+        })
+        diagLogText = text("", 11.5f, C.textDim).apply {
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(0f, 1.35f)
+            setTextIsSelectable(true)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val logScroll = ScrollView(this).apply {
+            background = rounded(C.panel, 16, C.outline)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(240),
+            )
+            addView(diagLogText)
+        }
+        content.addView(logScroll)
+        val logButtonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(14) }
+        }
+        logButtonRow.addView(pillButton("Salin Log Diagnosis", primary = true) {
+            copyDiagLog()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
+                .apply { marginEnd = dp(6) }
+        })
+        logButtonRow.addView(pillButton("Hapus Log Diagnosis") {
+            DiagLog.clear()
+            lastDiagLogShown = null
+            toast("Log diagnosis dihapus bro.")
+            refresh()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
+                .apply { marginStart = dp(6) }
+        })
+        content.addView(logButtonRow)
+        content.addView(guideText(
+            "Log diagnosis mencatat peristiwa teknis sesi (display, " +
+                "home, keyboard, error) bertimestamp, maksimal \u00b1200 " +
+                "baris. Tidak mencatat ketikan atau isi layar. Salin " +
+                "lalu kirim ke pengembang bila ada masalah.",
+        ))
         content.addView(guideText(
             "Panel Redmi 12C maksimum 60Hz: targetnya 60fps stabil, " +
                 "bukan di atas 60Hz. Sebagian aplikasi menolak display " +
@@ -601,6 +670,11 @@ class MainActivity : Activity() {
             settingsAccessibilityStatus.setTextColor(
                 if (a11yOn) C.green else C.amber,
             )
+            val displayMode = prefs.getString("display_mode", "blackberry")
+                ?: "blackberry"
+            displayModeChips.forEachIndexed { i, chip ->
+                styleChip(chip, (i == 0) == (displayMode != "fullscreen"))
+            }
             val homeMode = prefs.getString("home_mode", "system") ?: "system"
             homeModeChips.forEachIndexed { i, chip ->
                 styleChip(chip, (i == 0) == (homeMode == "system"))
@@ -609,11 +683,6 @@ class MainActivity : Activity() {
             presetChips.forEachIndexed { i, chip -> styleChip(chip, i == preset) }
             val dpi = prefs.getInt("selected_dpi", 1)
             dpiChips.forEachIndexed { i, chip -> styleChip(chip, i == dpi) }
-            safeModeButton.text = if (prefs.getBoolean("safe_mode_manual", false)) {
-                "Mode Aman Manual: AKTIF (ketuk untuk matikan)"
-            } else {
-                "Mode Aman Manual: mati (ketuk untuk aktifkan)"
-            }
             val imeNow = try {
                 Settings.Secure.getString(
                     contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD,
@@ -625,13 +694,13 @@ class MainActivity : Activity() {
             imeStatusText.text =
                 "Keyboard aktif sekarang: ${imeNow ?: "-"}\n" +
                     "Keyboard asli tersimpan: ${imeOriginal ?: "-"}"
-            diagnosticsText.text =
-                SessionController.lastDiagnostics +
-                    if (SessionController.lastLog.isNotEmpty()) {
-                        "\n\nCatatan:\n" + SessionController.lastLog
-                    } else {
-                        ""
-                    }
+            diagnosticsText.text = SessionController.lastDiagnostics
+            val logText = DiagLog.read()
+                .ifEmpty { "(log diagnosis kosong)" }
+            if (logText != lastDiagLogShown) {
+                lastDiagLogShown = logText
+                diagLogText.text = logText
+            }
         }
     }
 
@@ -707,11 +776,20 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openImeSettings() {
+    private fun copyDiagLog() {
+        val log = DiagLog.read()
+        val text = SessionController.lastDiagnostics +
+            "\n\nLog diagnosis:\n" +
+            log.ifEmpty { "(kosong)" }
         try {
-            startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE)
+                as ClipboardManager
+            clipboard.setPrimaryClip(
+                ClipData.newPlainText("Log diagnosis Virtual Display", text),
+            )
+            toast("Log diagnosis disalin bro \u2014 tinggal tempel/kirim.")
         } catch (e: Exception) {
-            toast("Pengaturan keyboard tidak bisa dibuka: ${e.message}")
+            toast("Gagal menyalin log: ${e.message}")
         }
     }
 

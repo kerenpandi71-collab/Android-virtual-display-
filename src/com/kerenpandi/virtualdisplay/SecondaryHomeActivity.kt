@@ -73,7 +73,6 @@ class SecondaryHomeActivity : Activity() {
 
     companion object {
         const val EXTRA_OPEN_DRAWER = "open_drawer"
-        const val EXTRA_SAFE_MODE = "safe_mode"
         private val iconCache = HashMap<String, Bitmap>()
     }
 
@@ -93,7 +92,6 @@ class SecondaryHomeActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
         ownDisplayId = currentDisplayId()
         DrawerBridge.homeDisplayId = ownDisplayId
-        DrawerBridge.safeMode = intent?.getBooleanExtra(EXTRA_SAFE_MODE, false) == true
         setContentView(buildUi())
         DrawerBridge.onQueryChanged = { q -> runOnUiThread { applyQuery(q) } }
         DrawerBridge.onEnter = { runOnUiThread { launchFirstResult() } }
@@ -108,9 +106,6 @@ class SecondaryHomeActivity : Activity() {
         setIntent(intent)
         ownDisplayId = currentDisplayId()
         DrawerBridge.homeDisplayId = ownDisplayId
-        if (intent?.hasExtra(EXTRA_SAFE_MODE) == true) {
-            DrawerBridge.safeMode = intent.getBooleanExtra(EXTRA_SAFE_MODE, false)
-        }
         hideSystemIme()
         if (intent?.getBooleanExtra(EXTRA_OPEN_DRAWER, false) == true) {
             openDrawer()
@@ -778,13 +773,6 @@ class SecondaryHomeActivity : Activity() {
     }
 
     private fun launchComponentFullscreen(component: ComponentName, label: String) {
-        if (DrawerBridge.safeMode) {
-            toast(
-                "Mode aman aktif bro: aplikasi pihak ketiga tidak dibuka agar " +
-                    "SystemUI tidak crash. Matikan mode aman di Pengaturan bila mau mencoba.",
-            )
-            return
-        }
         val displayId = ownDisplayId
         if (!ShizukuShell.isReady()) {
             ShizukuShell.ensureBound(this) { ok ->

@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -12,9 +14,11 @@ import android.view.accessibility.AccessibilityEvent
 /**
  * Metode overlay display (seperti Dextop; kode orisinal): layanan
  * aksesibilitas ini menambahkan jendela fullscreen
- * TYPE_ACCESSIBILITY_OVERLAY yang menutupi seluruh layar utama, berisi
- * susunan BlackBerry — atas SurfaceView
- * host virtual display, bar navigasi, bawah keyboard BlackBerry.
+ * TYPE_ACCESSIBILITY_OVERLAY yang menutupi seluruh layar utama. Mode
+ * BlackBerry: atas SurfaceView host virtual display, bar navigasi,
+ * keyboard BlackBerry, trackpad virtual mouse. Mode Fullscreen:
+ * virtual display sepenuh layar, bar navigasi tipis melayang, keyboard
+ * Android bawaan berjalan normal.
  * Pengalaman tetap di depan walau aplikasi di layar utama berubah, tanpa
  * izin SYSTEM_ALERT_WINDOW.
  *
@@ -37,6 +41,7 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        DiagLog.init(this)
         OverlayBridge.handler = this
         OverlayBridge.overlayStatus = "aksesibilitas terhubung, overlay siap"
         // Pulihkan sisa sesi sebelumnya (IME asli/setting) bila tidak ada
@@ -98,6 +103,16 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
             }
         }
 
+        override fun onRestartSession() {
+            // Ganti mode tampilan BlackBerry <-> Fullscreen: sesi lama
+            // sudah dihentikan controller (IME dipulihkan), hapus overlay
+            // lalu mulai sesi baru dengan mode terpilih.
+            removeOverlayWindow()
+            Handler(Looper.getMainLooper()).postDelayed({
+                startOverlay()
+            }, 400)
+        }
+
         override fun openExternal(intent: Intent) {
             // Layar eksternal (pengaturan dll.) tidak boleh tertutup
             // overlay: hentikan sesi + hapus overlay dulu, baru buka.
@@ -120,6 +135,8 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
         val session = SessionController(this, host, autoStart = true)
         controller = session
         val view = session.buildUi()
+        val fullscreen = getSharedPreferences("virtual_display", MODE_PRIVATE)
+            .getString("display_mode", "blackberry") == "fullscreen"
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -134,14 +151,27 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
-                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            softInputMode = if (fullscreen) {
+                // Mode Fullscreen: keyboard Android bawaan normal. IME
+                // yang menempel ke layar utama mengecilkan area VD lewat
+                // inset (lihat SessionController), bukan tertutup overlay.
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED or
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            } else {
+                // Mode BlackBerry: keyboard Android tidak boleh muncul.
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                fitInsetsTypes = 0
+                fitInsetsTypes = if (fullscreen) {
+                    android.view.WindowInsets.Type.ime()
+                } else {
+                    0
+                }
             }
         }
         return try {
@@ -149,6 +179,10 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
             overlayView = view
             OverlayBridge.overlayRunning = true
             OverlayBridge.overlayStatus = "overlay aktif menutupi layar"
+            DiagLog.append(
+                "Overlay dimulai — mode " +
+                    if (fullscreen) "Fullscreen" else "BlackBerry",
+            )
             session.attach()
             session.onHostResume()
             session.startSession()
@@ -163,6 +197,7 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
 
     /** Hentikan sesi + hapus jendela overlay + pulihkan IME/setting. */
     override fun stopOverlay() {
+        if (overlayView != null) DiagLog.append("Overlay dihentikan.")
         val session = controller
         controller = null
         // detach menghentikan VD dan memulihkan IME asli + setting guard.

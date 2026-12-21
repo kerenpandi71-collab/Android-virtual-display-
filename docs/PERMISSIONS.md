@@ -26,7 +26,7 @@ pengguna di Pengaturan sistem.
   `show_ime_with_hard_keyboard=0` sementara dengan simpan+pulihkan bila
   ditolak),
   (AIDL oneway, fallback `input -d <id> ...`), serta — **hanya di jalur
-  aman** bila overlay display tidak decorated — **freeform guard
+  fallback** bila overlay display tidak decorated — **freeform guard
   sementara**: membaca nilai asli `enable_freeform_support` dan
   `force_desktop_mode_on_external_displays`, mematikannya selama display
   aktif, lalu memulihkannya persis (termasuk menghapus bila semula null)
@@ -63,11 +63,14 @@ pengguna di Pengaturan sistem.
   dengan sisa sesi, IME asli dipulihkan persis. Aplikasi tidak pernah
   meninggalkan pengguna dengan IME ini sebagai default di luar sesi VD.
   Bila penggantian otomatis ditolak, pengguna bisa mengaktifkan manual
-  sekali di pengaturan keyboard sistem (tombol di Pengaturan).
+  sekali lewat pengaturan keyboard di Pengaturan HP.
 - **Bentuknya:** deklarasi `<service>` dengan
   `android:permission="android.permission.BIND_INPUT_METHOD"` — izin
   ini dipegang sistem, bukan diminta ke pengguna; yang menentukan IME
-  aktif tetap pengguna/sistem.
+  aktif tetap pengguna/sistem. Di mode Fullscreen IME tidak diganti
+  sama sekali dan keyboard Android bawaan berjalan normal;
+  penggantian sementara hanya di mode BlackBerry agar keyboard
+  Android tidak muncul.
 
 ### 3. `BIND_ACCESSIBILITY_SERVICE` — overlay display (satu-satunya metode)
 
@@ -145,6 +148,11 @@ Persetujuan yang akan kamu lihat: dialog **Shizuku** ("izinkan Virtual
 Display memakai Shizuku?") saat kamu menekan tombolnya, dan aktivasi
 manual **aksesibilitas** sekali di Pengaturan bila kamu mau mode overlay
 (service-nya hanya menampilkan jendela overlay, tidak membaca isi
-layar). Keyboard BlackBerry hanya menjadi keyboard aktif **sementara**
-selama layar virtual hidup dan keyboard aslimu dipulihkan otomatis
-setelahnya. Tidak ada izin Android lain yang diminta aplikasi ini.
+layar). Di mode BlackBerry, Keyboard BlackBerry hanya menjadi keyboard
+aktif **sementara** selama layar virtual hidup dan keyboard aslimu
+dipulihkan otomatis setelahnya; di mode Fullscreen keyboard bawaanmu
+tidak diganti sama sekali. Log diagnosis (Pengaturan > Diagnostik,
+bisa disalin/dihapus) hanya mencatat peristiwa teknis sesi di file
+internal aplikasi — tidak mencatat ketikan, isi layar, atau data
+pribadi, dan tidak dikirim ke mana pun kecuali kamu menyalinnya
+sendiri. Tidak ada izin Android lain yang diminta aplikasi ini.
