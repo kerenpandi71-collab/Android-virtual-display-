@@ -71,6 +71,20 @@ cat build/kotlin-sources.txt
 test -f build/classes/com/kerenpandi/virtualdisplay/MainActivity.class
 test -f build/classes/com/kerenpandi/virtualdisplay/PrivilegedService.class
 
+echo "== javac (kelas Java hasil generate: AIDL + R) =="
+# PENTING: kotlinc memakai file .java di atas hanya untuk resolusi simbol dan
+# TIDAK meng-emit .class untuknya. Tanpa langkah javac ini, kelas AIDL
+# IPrivilegedService (superclass PrivilegedService) hilang dari APK dan
+# aplikasi crash NoClassDefFoundError saat izin Shizuku diberikan (v2.0).
+javac -source 8 -target 8 \
+  -classpath "$ANDROID_JAR:build/classes:$SHIZUKU_JARS" \
+  -d build/classes \
+  build/gen-aidl/com/kerenpandi/virtualdisplay/IPrivilegedService.java \
+  build/gen/com/kerenpandi/virtualdisplay/R.java
+test -f build/classes/com/kerenpandi/virtualdisplay/IPrivilegedService.class
+test -f 'build/classes/com/kerenpandi/virtualdisplay/IPrivilegedService$Stub.class'
+test -f 'build/classes/com/kerenpandi/virtualdisplay/IPrivilegedService$Stub$Proxy.class'
+
 echo "== d8 =="
 jar cf build/classes.jar -C build/classes .
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output build/dex \
@@ -81,6 +95,22 @@ jar cf build/classes.jar -C build/classes .
   build/deps/aidl/classes.jar \
   build/deps/shared/classes.jar
 test -f build/dex/classes.dex
+
+echo "== verifikasi isi dex (cegah regresi kelas hilang) =="
+DEXDUMP_OUT="$("$BT/dexdump" build/dex/classes.dex)"
+for descriptor in \
+  'Lcom/kerenpandi/virtualdisplay/PrivilegedService;' \
+  'Lcom/kerenpandi/virtualdisplay/IPrivilegedService;' \
+  'Lcom/kerenpandi/virtualdisplay/IPrivilegedService$Stub;' \
+  'Lcom/kerenpandi/virtualdisplay/IPrivilegedService$Stub$Proxy;' \
+  'Lcom/kerenpandi/virtualdisplay/ShizukuShell;' \
+  'Lcom/kerenpandi/virtualdisplay/MainActivity;'; do
+  if ! grep -qF "Class descriptor  : '$descriptor'" <<<"$DEXDUMP_OUT"; then
+    echo "GAGAL: kelas $descriptor tidak ada di classes.dex" >&2
+    exit 1
+  fi
+  echo "ok: $descriptor"
+done
 
 echo "== package dex =="
 (cd build/dex && zip -q -j ../unsigned.apk classes.dex)
