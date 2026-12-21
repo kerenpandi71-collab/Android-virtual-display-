@@ -93,6 +93,19 @@ keyboard, diagnostik, tentang). Logika sesi ada di
   di-layout sebesar rect konten); sentuhan langsung, kursor trackpad
   (klik/klik kanan/scroll/drag), dan scroll tombol arah (% ukuran VD)
   dipetakan lewat rect konten yang sama sehingga tetap akurat.
+- **Optimasi performa** (v2.9.0): target frame pacing stabil 60fps di
+  panel 60Hz Redmi 12C dan latensi input serendah mungkin. Sentuhan
+  1:1 diteruskan tanpa salinan event, hover/drag/scroll trackpad
+  digabung ke irama vsync (latest-wins), setelan scroll ter-cache di
+  memori, log diagnosis ditulis di thread latar, sampling frame UI
+  berkala (bukan callback vsync + refresh diagnostik tiap detik),
+  penjaga IME melonggar saat IME BlackBerry terverifikasi aktif,
+  kursor digambar hardware layer, keyboard/trackpad tanpa alokasi dan
+  parsing warna per frame. Diagnostik Pengaturan menampilkan statistik
+  performa jujur: jumlah/laju event input, rata-rata+maks durasi
+  submit AIDL, FPS frame UI hasil sampling, frame jank dan terburuk.
+  Panel tetap maks 60Hz dan aplikasi di dalam VD menentukan FPS-nya
+  sendiri.
   Resolusi sangat tinggi diberi peringatan bisa berat di Redmi 12C.
 - **Home bawaan Android (default v2.4):** kandidat secondary home
   dideteksi di perangkat (query `MAIN`+`SECONDARY_HOME`+`DEFAULT`,

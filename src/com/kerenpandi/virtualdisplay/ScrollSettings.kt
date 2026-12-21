@@ -68,6 +68,32 @@ object ScrollSettings {
                 "($durationMs ms/guliran)"
     }
 
+    // Cache di memori: setelan dibaca di jalur panas (scroll dua jari
+    // trackpad, pengulangan tombol arah), jadi jangan menyentuh
+    // SharedPreferences per event. Listener membatalkan cache tepat
+    // saat slider Pengaturan mengubah nilai.
+    @Volatile private var cached: Values? = null
+    @Volatile private var listenerRegistered = false
+    private val changeListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_VERTICAL || key == KEY_HORIZONTAL ||
+                key == KEY_SPEED || key == null
+            ) {
+                cached = null
+            }
+        }
+
+    fun cached(prefs: SharedPreferences): Values {
+        cached?.let { return it }
+        if (!listenerRegistered) {
+            listenerRegistered = true
+            prefs.registerOnSharedPreferenceChangeListener(changeListener)
+        }
+        val values = read(prefs)
+        cached = values
+        return values
+    }
+
     fun read(prefs: SharedPreferences): Values = Values(
         verticalPercent = prefs.getInt(KEY_VERTICAL, DEFAULT_VERTICAL)
             .coerceIn(MIN_PERCENT, MAX_PERCENT),

@@ -366,8 +366,9 @@ class PrivilegedService : IPrivilegedService.Stub {
     @Volatile private var inputManager: Any? = null
     @Volatile private var injectMethod: Method? = null
     @Volatile private var setDisplayIdMethod: Method? = null
-    @Volatile private var injectOkCount = 0
-    @Volatile private var injectFailCount = 0
+    // Binder thread bisa bersamaan: counter atomik, tanpa lock di jalur panas.
+    private val injectOkCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val injectFailCount = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var lastInjectOk: Boolean? = null
 
     private fun resolveInputManager(): Boolean {
@@ -447,7 +448,7 @@ class PrivilegedService : IPrivilegedService.Stub {
                 false
             }
         }
-        if (ok) injectOkCount++ else injectFailCount++
+        if (ok) injectOkCount.incrementAndGet() else injectFailCount.incrementAndGet()
         lastInjectOk = ok
         return ok
     }
@@ -461,7 +462,7 @@ class PrivilegedService : IPrivilegedService.Stub {
     }
 
     override fun inputDiagnostics(): String =
-        "ok=$injectOkCount gagal=$injectFailCount terakhir=${lastInjectOk ?: "belum"}"
+        "ok=${injectOkCount.get()} gagal=${injectFailCount.get()} terakhir=${lastInjectOk ?: "belum"}"
 
     override fun injectKey(displayId: Int, keyCode: Int, metaState: Int): Boolean {
         val now = SystemClock.uptimeMillis()

@@ -78,6 +78,12 @@ class MainActivity : Activity() {
     private lateinit var diagnosticsText: TextView
     private lateinit var diagLogText: TextView
     private var lastDiagLogShown: String? = null
+    private var lastDiagLogVersion = -1L
+
+    /** setText hanya bila berubah: refresh berkala tidak memicu layout. */
+    private fun setTextIfChanged(view: android.widget.TextView, text: String) {
+        if (view.text?.toString() != text) view.text = text
+    }
     private lateinit var scrollVerticalSlider: SeekBar
     private lateinit var scrollVerticalValue: TextView
     private lateinit var scrollHorizontalSlider: SeekBar
@@ -913,6 +919,7 @@ class MainActivity : Activity() {
         logButtonRow.addView(pillButton("Hapus Log Diagnosis") {
             DiagLog.clear()
             lastDiagLogShown = null
+            lastDiagLogVersion = -1L
             toast("Log diagnosis dihapus bro.")
             refresh()
         }.apply {
@@ -980,23 +987,31 @@ class MainActivity : Activity() {
         val running = OverlayBridge.overlayRunning
 
         if (!showingSettings && ::shizukuStatusText.isInitialized) {
-            shizukuStatusText.text = shizukuLabel
+            setTextIfChanged(shizukuStatusText, shizukuLabel)
             shizukuStatusText.setTextColor(shizukuColor)
-            accessibilityStatusText.text =
-                if (a11yOn) "● Aktif" else "● Belum aktif"
+            setTextIfChanged(
+                accessibilityStatusText,
+                if (a11yOn) "● Aktif" else "● Belum aktif",
+            )
             accessibilityStatusText.setTextColor(if (a11yOn) C.green else C.amber)
-            sessionStatusText.text =
-                if (running) "● Berjalan" else "● Berhenti"
+            setTextIfChanged(
+                sessionStatusText,
+                if (running) "● Berjalan" else "● Berhenti",
+            )
             sessionStatusText.setTextColor(if (running) C.green else C.textDim)
-            startButton.text =
-                if (running) "Hentikan Virtual Display" else "Mulai Virtual Display"
+            setTextIfChanged(
+                startButton,
+                if (running) "Hentikan Virtual Display" else "Mulai Virtual Display",
+            )
         }
         if (showingSettings && ::settingsShizukuStatus.isInitialized) {
-            settingsShizukuStatus.text = "Shizuku: $shizukuLabel"
+            setTextIfChanged(settingsShizukuStatus, "Shizuku: $shizukuLabel")
             settingsShizukuStatus.setTextColor(shizukuColor)
-            settingsShizukuButton.text = shizukuButtonLabel
-            settingsAccessibilityStatus.text =
-                "Aksesibilitas: ${if (a11yOn) "● aktif — overlay siap" else "● belum aktif"}"
+            setTextIfChanged(settingsShizukuButton, shizukuButtonLabel)
+            setTextIfChanged(
+                settingsAccessibilityStatus,
+                "Aksesibilitas: ${if (a11yOn) "● aktif — overlay siap" else "● belum aktif"}",
+            )
             settingsAccessibilityStatus.setTextColor(
                 if (a11yOn) C.green else C.amber,
             )
@@ -1020,7 +1035,7 @@ class MainActivity : Activity() {
                     }
                 // Ringkasan mengikuti nilai tersimpan; kolom isian tidak
                 // ditimpa refresh agar ketikan pengguna tidak hilang.
-                customSummary.text = ResolutionSettings.read(prefs).summary()
+                setTextIfChanged(customSummary, ResolutionSettings.read(prefs).summary())
             }
             val dpi = prefs.getInt("selected_dpi", 1)
             dpiChips.forEachIndexed { i, chip -> styleChip(chip, i == dpi) }
@@ -1032,15 +1047,22 @@ class MainActivity : Activity() {
                 null
             }
             val imeOriginal = prefs.getString("ime_original", null)
-            imeStatusText.text =
+            setTextIfChanged(
+                imeStatusText,
                 "Keyboard aktif sekarang: ${imeNow ?: "-"}\n" +
-                    "Keyboard asli tersimpan: ${imeOriginal ?: "-"}"
-            diagnosticsText.text = SessionController.lastDiagnostics
-            val logText = DiagLog.read()
-                .ifEmpty { "(log diagnosis kosong)" }
-            if (logText != lastDiagLogShown) {
-                lastDiagLogShown = logText
-                diagLogText.text = logText
+                    "Keyboard asli tersimpan: ${imeOriginal ?: "-"}",
+            )
+            setTextIfChanged(diagnosticsText, SessionController.lastDiagnostics)
+            // File log hanya dibaca bila versinya berubah, bukan tiap
+            // refresh berkala.
+            if (DiagLog.version != lastDiagLogVersion) {
+                lastDiagLogVersion = DiagLog.version
+                val logText = DiagLog.read()
+                    .ifEmpty { "(log diagnosis kosong)" }
+                if (logText != lastDiagLogShown) {
+                    lastDiagLogShown = logText
+                    diagLogText.text = logText
+                }
             }
         }
     }

@@ -62,8 +62,60 @@ class TrackpadView(context: Context) : View(context) {
     }
     private val padRect = RectF()
 
-    // Keadaan gestur
-    private val pointers = HashMap<Int, FloatArray>() // id -> [x, y]
+    // Keadaan gestur: array primitif tetap (tanpa HashMap/FloatArray/
+    // Pair baru per MotionEvent di jalur gerakan trackpad).
+    private val pointerIds = IntArray(10) { -1 }
+    private val pointerXs = FloatArray(10)
+    private val pointerYs = FloatArray(10)
+    private var pointerCount = 0
+
+    private fun pointerIndex(id: Int): Int {
+        for (i in 0 until pointerCount) if (pointerIds[i] == id) return i
+        return -1
+    }
+
+    private fun putPointer(id: Int, x: Float, y: Float) {
+        val existing = pointerIndex(id)
+        if (existing >= 0) {
+            pointerXs[existing] = x
+            pointerYs[existing] = y
+        } else if (pointerCount < pointerIds.size) {
+            pointerIds[pointerCount] = id
+            pointerXs[pointerCount] = x
+            pointerYs[pointerCount] = y
+            pointerCount++
+        }
+    }
+
+    private fun removePointer(id: Int) {
+        val index = pointerIndex(id)
+        if (index < 0) return
+        pointerCount--
+        if (index != pointerCount) {
+            pointerIds[index] = pointerIds[pointerCount]
+            pointerXs[index] = pointerXs[pointerCount]
+            pointerYs[index] = pointerYs[pointerCount]
+        }
+    }
+
+    private fun updateCentroid() {
+        if (pointerCount == 0) {
+            centroidX = 0f
+            centroidY = 0f
+            return
+        }
+        var sx = 0f
+        var sy = 0f
+        for (i in 0 until pointerCount) {
+            sx += pointerXs[i]
+            sy += pointerYs[i]
+        }
+        centroidX = sx / pointerCount
+        centroidY = sy / pointerCount
+    }
+
+    private var centroidX = 0f
+    private var centroidY = 0f
     private var downAt = 0L
     private var totalMove = 0f
     private var pendingDx = 0f
@@ -78,7 +130,7 @@ class TrackpadView(context: Context) : View(context) {
 
     private val handler = Handler(Looper.getMainLooper())
     private val longPressRunnable = Runnable {
-        if (pointers.size == 1 && !cursorMoving && !dragging) {
+        if (pointerCount == 1 && !cursorMoving && !dragging) {
             dragging = true
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             listener?.onDragStart()
@@ -100,9 +152,9 @@ class TrackpadView(context: Context) : View(context) {
         canvas.drawRoundRect(padRect, radius, radius, bgPaint)
         canvas.drawRoundRect(padRect, radius, radius, borderPaint)
         if (dragging) {
-            borderPaint.color = Color.parseColor("#E5484D")
+            borderPaint.color = COLOR_ACCENT
             canvas.drawRoundRect(padRect, radius, radius, borderPaint)
-            borderPaint.color = Color.parseColor("#2E333B")
+            borderPaint.color = COLOR_BORDER
         }
         canvas.drawText(
             if (dragging) "DRAG" else "TRACKPAD",
@@ -113,21 +165,12 @@ class TrackpadView(context: Context) : View(context) {
         canvas.drawCircle(width / 2f, dp(16f), dp(2.5f), dotPaint)
     }
 
-    private fun centroid(): Pair<Float, Float> {
-        if (pointers.isEmpty()) return 0f to 0f
-        var sx = 0f
-        var sy = 0f
-        for (p in pointers.values) { sx += p[0]; sy += p[1] }
-        return (sx / pointers.size) to (sy / pointers.size)
-    }
-
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
-                pointers.clear()
-                pointers[event.getPointerId(0)] =
-                    floatArrayOf(event.x, event.y)
+                pointerCount = 0
+                putPointer(event.getPointerId(0), event.x, event.y)
                 downAt = event.eventTime
                 totalMove = 0f
                 pendingDx = 0f
@@ -137,40 +180,42 @@ class TrackpadView(context: Context) : View(context) {
                 twoFinger = false
                 twoFingerMoved = 0f
                 rightTapFired = false
-                val (cx, cy) = centroid()
-                lastCentroidX = cx
-                lastCentroidY = cy
+                updateCentroid()
+                lastCentroidX = centroidX
+                lastCentroidY = centroidY
                 handler.postDelayed(longPressRunnable, 380)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 val index = event.actionIndex
-                pointers[event.getPointerId(index)] = floatArrayOf(
+                putPointer(
+                    event.getPointerId(index),
                     event.getX(index), event.getY(index),
                 )
-                if (pointers.size == 2) {
+                if (pointerCount == 2) {
                     twoFinger = true
                     handler.removeCallbacks(longPressRunnable)
-                    val (cx, cy) = centroid()
-                    lastCentroidX = cx
-                    lastCentroidY = cy
+                    updateCentroid()
+                    lastCentroidX = centroidX
+                    lastCentroidY = centroidY
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 for (i in 0 until event.pointerCount) {
-                    pointers[event.getPointerId(i)] =
-                        floatArrayOf(event.getX(i), event.getY(i))
+                    putPointer(
+                        event.getPointerId(i), event.getX(i), event.getY(i),
+                    )
                 }
-                val (cx, cy) = centroid()
-                val dx = cx - lastCentroidX
-                val dy = cy - lastCentroidY
-                lastCentroidX = cx
-                lastCentroidY = cy
-                if (pointers.size >= 2) {
+                updateCentroid()
+                val dx = centroidX - lastCentroidX
+                val dy = centroidY - lastCentroidY
+                lastCentroidX = centroidX
+                lastCentroidY = centroidY
+                if (pointerCount >= 2) {
                     twoFingerMoved += hypot(dx, dy)
                     if (twoFingerMoved > dp(6f)) {
                         listener?.onScroll(dx, dy)
                     }
-                } else if (pointers.size == 1) {
+                } else if (pointerCount == 1) {
                     totalMove += hypot(dx, dy)
                     if (dragging) {
                         listener?.onDragMove(dx, dy)
@@ -200,10 +245,10 @@ class TrackpadView(context: Context) : View(context) {
                     performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     listener?.onRightTap()
                 }
-                pointers.remove(event.getPointerId(index))
-                val (cx, cy) = centroid()
-                lastCentroidX = cx
-                lastCentroidY = cy
+                removePointer(event.getPointerId(index))
+                updateCentroid()
+                lastCentroidX = centroidX
+                lastCentroidY = centroidY
             }
             MotionEvent.ACTION_UP -> {
                 handler.removeCallbacks(longPressRunnable)
@@ -220,7 +265,7 @@ class TrackpadView(context: Context) : View(context) {
                         listener?.onTap()
                     }
                 }
-                pointers.clear()
+                pointerCount = 0
             }
             MotionEvent.ACTION_CANCEL -> {
                 handler.removeCallbacks(longPressRunnable)
@@ -230,7 +275,7 @@ class TrackpadView(context: Context) : View(context) {
                     listener?.onDragEnd()
                     invalidate()
                 }
-                pointers.clear()
+                pointerCount = 0
             }
         }
         return true
@@ -259,6 +304,7 @@ class CursorOverlayView(context: Context) : View(context) {
         private set
     var cursorVisible: Boolean = false
         set(value) {
+            if (field == value) return
             field = value
             visibility = if (value) VISIBLE else GONE
             invalidate()
@@ -267,7 +313,10 @@ class CursorOverlayView(context: Context) : View(context) {
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.FILL
-        setShadowLayer(dp(3f), dp(1f), dp(2f), Color.argb(160, 0, 0, 0))
+    }
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(160, 0, 0, 0)
+        style = Paint.Style.FILL
     }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#E5484D")
@@ -282,8 +331,9 @@ class CursorOverlayView(context: Context) : View(context) {
         isFocusable = false
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         visibility = GONE
-        // Shadow layer butuh software layer di sebagian perangkat.
-        setLayerType(LAYER_TYPE_SOFTWARE, null)
+        // Hardware layer (default): bayangan kursor digambar manual
+        // sebagai path gelap bergeser. Software layer + shadowLayer
+        // sebelumnya memaksa render CPU untuk view sepenuh area VD.
     }
 
     fun moveTo(x: Float, y: Float) {
@@ -320,7 +370,15 @@ class CursorOverlayView(context: Context) : View(context) {
         path.lineTo(cursorX + 9.5f * s, cursorY + 15f * s)
         path.lineTo(cursorX + 16f * s, cursorY + 15f * s)
         path.close()
+        canvas.save()
+        canvas.translate(dp(1f), dp(2f))
+        canvas.drawPath(path, shadowPaint)
+        canvas.restore()
         canvas.drawPath(path, fillPaint)
         canvas.drawPath(path, strokePaint)
     }
 }
+
+
+private val COLOR_ACCENT = Color.parseColor("#E5484D")
+private val COLOR_BORDER = Color.parseColor("#2E333B")

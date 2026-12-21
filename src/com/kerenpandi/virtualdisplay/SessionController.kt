@@ -267,6 +267,7 @@ class SessionController(
     val isSessionActive: Boolean get() = displayId >= 0 || creatingDisplay
 
     fun startSession() {
+        PerfStats.reset()
         displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
         homeMode = prefs.getString("home_mode", "system") ?: "system"
         selectedPreset = prefs.getInt("selected_preset", 0).coerceIn(presets.indices)
@@ -350,16 +351,37 @@ class SessionController(
         }
     }
 
+    // Sampling frame UI berkala (1 detik ukur, 4 detik tidur): callback
+    // vsync terus-menerus + refreshInfo() tiap detik (bangun string
+    // diagnostik besar + query Settings) adalah beban UI sendiri yang
+    // bisa terasa sebagai jank berkala. Sekarang callback hanya
+    // menghitung, diagnostik dibangun saat status berubah/sesi berhenti.
+    private var lastFrameTimeNanos = 0L
+    private val frameSampleRestart: Runnable = Runnable {
+        lastFrameTimeNanos = 0L
+        frameWindowStart = 0L
+        frameCount = 0
+        Choreographer.getInstance().postFrameCallback(frameCallback)
+    }
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
+            if (lastFrameTimeNanos != 0L) {
+                PerfStats.recordFrame(
+                    (frameTimeNanos - lastFrameTimeNanos) / 1_000_000L,
+                )
+            }
+            lastFrameTimeNanos = frameTimeNanos
             val now = SystemClock.uptimeMillis()
             if (frameWindowStart == 0L) frameWindowStart = now
             frameCount++
             if (now - frameWindowStart >= 1000L) {
                 uiFps = (frameCount * 1000L / (now - frameWindowStart)).toInt()
+                PerfStats.uiFps = uiFps
                 frameCount = 0
-                frameWindowStart = now
-                refreshInfo()
+                frameWindowStart = 0L
+                lastFrameTimeNanos = 0L
+                handler.postDelayed(frameSampleRestart, 4000L)
+                return
             }
             Choreographer.getInstance().postFrameCallback(this)
         }
@@ -369,18 +391,32 @@ class SessionController(
         hideSystemIme()
         refreshShizuku()
         Choreographer.getInstance().removeFrameCallback(frameCallback)
+        handler.removeCallbacks(frameSampleRestart)
+        lastFrameTimeNanos = 0L
+        frameWindowStart = 0L
+        frameCount = 0
         Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
     fun onHostPause() {
         Choreographer.getInstance().removeFrameCallback(frameCallback)
+        handler.removeCallbacks(frameSampleRestart)
     }
+
+    /** true bila IME BlackBerry terverifikasi jadi default (cache). */
+    private var imeVerifiedOurs = false
 
     private fun hideSystemIme() {
         // Mode Fullscreen: keyboard Android bawaan berjalan normal.
         if (isFullscreen()) return
-        // Jangan sembunyikan IME kita sendiri bila sedang aktif melayani VD.
-        if (currentDefaultIme() == ourImeComponent()) return
+        // Dipanggil per ketikan: jangan query Settings.Secure tiap
+        // tombol. Bila IME kita terverifikasi aktif, tidak ada yang
+        // perlu disembunyikan; penjaga IME memperbarui cache ini.
+        if (imeVerifiedOurs) return
+        if (currentDefaultIme() == ourImeComponent()) {
+            imeVerifiedOurs = true
+            return
+        }
         try {
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE)
                 as InputMethodManager
@@ -454,6 +490,9 @@ class SessionController(
             setBackgroundColor(C.black)
         }
         surfaceView = SurfaceView(context).apply {
+            // Buffer opaque: SurfaceFlinger tidak perlu blending alpha
+            // untuk area virtual display yang selalu penuh.
+            holder.setFormat(android.graphics.PixelFormat.OPAQUE)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
@@ -665,7 +704,7 @@ class SessionController(
                             // slider langsung terasa.
                             handler.postDelayed(
                                 this,
-                                ScrollSettings.read(prefs).repeatIntervalMs,
+                                ScrollSettings.cached(prefs).repeatIntervalMs,
                             )
                         }
                     }
@@ -674,7 +713,7 @@ class SessionController(
                     // lebih panjang sebelum pengulangan dimulai.
                     handler.postDelayed(
                         repeat,
-                        ScrollSettings.read(prefs).repeatInitialDelayMs,
+                        ScrollSettings.cached(prefs).repeatInitialDelayMs,
                     )
                     true
                 }
@@ -711,7 +750,7 @@ class SessionController(
             refreshShizuku()
             return
         }
-        val settings = ScrollSettings.read(prefs)
+        val settings = ScrollSettings.cached(prefs)
         val durationMs = settings.durationMs
         val target = displayId
         val w = currentWidth.toFloat()
@@ -742,19 +781,17 @@ class SessionController(
         // ±60 langkah/detik agar gerakan halus di panel 60Hz.
         val steps = (durationMs / 16L).toInt().coerceIn(10, 45)
         val stepMs = durationMs / steps
+        // props/coords dipakai ulang: MotionEvent.obtain menyalin
+        // nilainya, jadi tidak perlu alokasi array per langkah.
         fun sendTouch(action: Int, x: Float, y: Float, eventTime: Long) {
-            val props = arrayOf(MotionEvent.PointerProperties().apply {
-                id = 0
-                toolType = MotionEvent.TOOL_TYPE_FINGER
-            })
-            val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            scrollCoords[0].apply {
                 this.x = x
                 this.y = y
                 pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
                 size = 1f
-            })
+            }
             val event = MotionEvent.obtain(
-                downTime, eventTime, action, 1, props, coords,
+                downTime, eventTime, action, 1, scrollProps, scrollCoords,
                 0, 0, 1f, 1f, 0, 0,
                 android.view.InputDevice.SOURCE_TOUCHSCREEN, 0,
             )
@@ -767,9 +804,13 @@ class SessionController(
             }
         }
         sendTouch(MotionEvent.ACTION_DOWN, startX, startY, downTime)
-        for (i in 1..steps) {
-            handler.postDelayed({
-                val t = i.toFloat() / steps
+        // Satu runnable yang menjadwalkan dirinya (bukan ±28 lambda
+        // postDelayed sekaligus yang menumpuk di antrean main thread).
+        var step = 0
+        val stepper = object : Runnable {
+            override fun run() {
+                step++
+                val t = step.toFloat() / steps
                 // Kurva gerakan mengikuti setelan kecepatan: kecepatan
                 // rendah = melambat (ease-out) dan berhenti tepat di
                 // jarak yang diatur, tanpa fling bablas; kecepatan
@@ -779,7 +820,7 @@ class SessionController(
                 val p = easeOut + (fling - easeOut) * settings.momentum
                 val x = startX + (endX - startX) * p
                 val y = startY + (endY - startY) * p
-                if (i == steps) {
+                if (step >= steps) {
                     sendTouch(
                         MotionEvent.ACTION_UP, x, y,
                         downTime + stepMs * steps,
@@ -789,12 +830,20 @@ class SessionController(
                 } else {
                     sendTouch(
                         MotionEvent.ACTION_MOVE, x, y,
-                        downTime + stepMs * i,
+                        downTime + stepMs * step,
                     )
+                    handler.postDelayed(this, stepMs)
                 }
-            }, stepMs * i)
+            }
         }
+        handler.postDelayed(stepper, stepMs)
     }
+
+    private val scrollProps = arrayOf(MotionEvent.PointerProperties().apply {
+        id = 0
+        toolType = MotionEvent.TOOL_TYPE_FINGER
+    })
+    private val scrollCoords = arrayOf(MotionEvent.PointerCoords())
 
 
     private fun buildSetupOverlay(): LinearLayout {
@@ -1544,7 +1593,10 @@ class SessionController(
                 stoppingDisplay = false
                 releaseDisplayOnly()
                 handler.postDelayed({ restoreGuardAfterStop() }, 350)
-                if (wasRunning) log("Layar virtual dihentikan.")
+                if (wasRunning) {
+                    log("Layar virtual dihentikan.")
+                    log("Performa sesi: ${PerfStats.summary()}")
+                }
                 refreshInfo()
             }, 900)
             refreshInfo()
@@ -1553,7 +1605,10 @@ class SessionController(
         releaseDisplayOnly()
         restoreImeAfterStop()
         if (!silent) handler.postDelayed({ restoreGuardAfterStop() }, 350)
-        if (wasRunning && !silent) log("Layar virtual dihentikan.")
+        if (wasRunning && !silent) {
+            log("Layar virtual dihentikan.")
+            log("Performa sesi: ${PerfStats.summary()}")
+        }
         refreshInfo()
     }
 
@@ -1600,10 +1655,11 @@ class SessionController(
                     " (letterbox proporsional, tidak gepeng)\n"
                 }) +
                 "Kepadatan: ${effectiveDpi()} dpi\n" +
-                "FPS UI utama (Choreographer): $uiFps (panel maks 60Hz)\n" +
+                "FPS UI utama (sampling Choreographer): $uiFps (panel maks 60Hz)\n" +
+                "Performa: ${PerfStats.summary()}\n" +
                 "Input langsung async: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}" +
                 " ($inputDiagnostic)\n" +
-                "Scroll tombol arah: ${ScrollSettings.read(prefs).summary()}\n" +
+                "Scroll tombol arah: ${ScrollSettings.cached(prefs).summary()}\n" +
                 "Aksesibilitas: ${if (OverlayBridge.isAccessibilityEnabled(context)) "aktif" else "belum aktif"}" +
                 " (${OverlayBridge.overlayStatus})\n" +
                 "Mode home: ${if (homeMode == "system") "bawaan Android" else "cadangan aplikasi"}\n" +
@@ -2154,6 +2210,7 @@ class SessionController(
             return
         }
         if (imeSwapActive && imeActiveNow == ourImeComponent()) {
+            imeVerifiedOurs = true
             imeStatus = "aktif sementara via $imeMethod " +
                 "(IME asli tersimpan: ${imeOriginal ?: "-"})"
             startImeGuard()
@@ -2265,6 +2322,7 @@ class SessionController(
         if (index >= methods.size) {
             // Semua metode ditolak: jujur di log+status, penjaga IME +
             // penekanan fallback + panduan aktivasi sekali oleh pengguna.
+            imeVerifiedOurs = false
             imeSwapInProgress = false
             imeMethod = "semua metode ditolak HyperOS"
             imeActiveNow = currentDefaultIme() ?: "-"
@@ -2288,6 +2346,7 @@ class SessionController(
             handler.postDelayed({
                 imeActiveNow = currentDefaultIme() ?: "-"
                 if (imeActiveNow == ours) {
+                    imeVerifiedOurs = true
                     imeSwapInProgress = false
                     imeMethod = label
                     imeStatus = "aktif sementara via $label; IME asli " +
@@ -2315,23 +2374,32 @@ class SessionController(
     private val imeGuardRunnable = object : Runnable {
         override fun run() {
             if (!imeGuardRunning) return
-            if (!isFullscreen() && displayId >= 0 && ShizukuShell.isReady() &&
-                currentDefaultIme() != ourImeComponent()
-            ) {
-                ShizukuShell.hideSoftInputPrivileged { result ->
-                    if (!imeHideLogged) {
-                        imeHideLogged = true
-                        handler.post {
-                            log(
-                                "Penjaga IME mode BlackBerry: sembunyikan " +
-                                    "keyboard asing -> ${shellOneLine(result)}",
-                            )
+            var intervalMs = 2500L
+            if (!isFullscreen() && displayId >= 0 && ShizukuShell.isReady()) {
+                if (currentDefaultIme() == ourImeComponent()) {
+                    // IME kita terverifikasi aktif: polling dilonggarkan,
+                    // tidak ada IPC/query berkala yang membebani sesi.
+                    imeVerifiedOurs = true
+                } else {
+                    // Keyboard asing terdeteksi: periksa+ sembunyikan
+                    // lebih rapat sampai IME kita kembali aktif.
+                    imeVerifiedOurs = false
+                    intervalMs = 700L
+                    ShizukuShell.hideSoftInputPrivileged { result ->
+                        if (!imeHideLogged) {
+                            imeHideLogged = true
+                            handler.post {
+                                log(
+                                    "Penjaga IME mode BlackBerry: sembunyikan " +
+                                        "keyboard asing -> ${shellOneLine(result)}",
+                                )
+                            }
                         }
                     }
+                    hideSystemIme()
                 }
-                hideSystemIme()
             }
-            handler.postDelayed(this, 700)
+            handler.postDelayed(this, intervalMs)
         }
     }
 
@@ -2389,6 +2457,7 @@ class SessionController(
      * cadangan cmd/ime/refleksi bila tulisan settings tidak diterapkan.
      */
     private fun restoreIme(onDone: () -> Unit = {}) {
+        imeVerifiedOurs = false
         stopImeGuard()
         if (!imeSwapActive && imeOriginal == null &&
             !prefs.contains("ime_hard_kb_original") &&
@@ -2738,12 +2807,28 @@ class SessionController(
         // Sensitivitas + akselerasi ringan ala trackpad laptop.
         val speed = hypot(dx, dy)
         val factor = 1.55f + (speed / 60f).coerceAtMost(1.2f)
-        // Ter-clamp di dalam rect konten VD (bukan area hitam letterbox).
-        val bounds = cursorBounds()
+        // Ter-clamp di dalam rect konten VD (bukan area hitam letterbox),
+        // bounds langsung dari SurfaceView tanpa alokasi per gerakan.
+        val left: Float
+        val top: Float
+        val width: Float
+        val height: Float
+        if (::surfaceView.isInitialized && surfaceView.width > 0 &&
+            surfaceView.height > 0
+        ) {
+            left = surfaceView.left.toFloat()
+            top = surfaceView.top.toFloat()
+            width = surfaceView.width.toFloat()
+            height = surfaceView.height.toFloat()
+        } else {
+            val bounds = contentRect()
+            left = bounds.left; top = bounds.top
+            width = bounds.width; height = bounds.height
+        }
         cursorX = (cursorX + dx * factor)
-            .coerceIn(bounds.left, bounds.left + bounds.width - 1f)
+            .coerceIn(left, left + width - 1f)
         cursorY = (cursorY + dy * factor)
-            .coerceIn(bounds.top, bounds.top + bounds.height - 1f)
+            .coerceIn(top, top + height - 1f)
         cursorView?.moveTo(cursorX, cursorY)
     }
 
@@ -2752,20 +2837,41 @@ class SessionController(
      * konten dikurangi dulu, lalu diskala proporsional ke ukuran VD
      * aktual (custom/preset berapa pun aspeknya tetap akurat).
      */
-    private fun cursorDisplayPos(): Pair<Float, Float> {
-        val bounds = cursorBounds()
-        val x = if (bounds.width > 0) {
-            (cursorX - bounds.left) / bounds.width * currentWidth
+    // Hasil pemetaan kursor terakhir (field, bukan Pair per event).
+    private var cursorDispX = 0f
+    private var cursorDispY = 0f
+
+    private fun updateCursorDisplayPos() {
+        // Bounds langsung dari SurfaceView ter-layout, tanpa alokasi
+        // objek rect per gerakan trackpad.
+        val left: Float
+        val top: Float
+        val width: Float
+        val height: Float
+        if (::surfaceView.isInitialized && surfaceView.width > 0 &&
+            surfaceView.height > 0
+        ) {
+            left = surfaceView.left.toFloat()
+            top = surfaceView.top.toFloat()
+            width = surfaceView.width.toFloat()
+            height = surfaceView.height.toFloat()
+        } else {
+            val bounds = contentRect()
+            left = bounds.left
+            top = bounds.top
+            width = bounds.width
+            height = bounds.height
+        }
+        cursorDispX = (if (width > 0) {
+            (cursorX - left) / width * currentWidth
         } else {
             cursorX
-        }
-        val y = if (bounds.height > 0) {
-            (cursorY - bounds.top) / bounds.height * currentHeight
+        }).coerceIn(0f, (currentWidth - 1).toFloat())
+        cursorDispY = (if (height > 0) {
+            (cursorY - top) / height * currentHeight
         } else {
             cursorY
-        }
-        return x.coerceIn(0f, (currentWidth - 1).toFloat()) to
-            y.coerceIn(0f, (currentHeight - 1).toFloat())
+        }).coerceIn(0f, (currentHeight - 1).toFloat())
     }
 
     /**
@@ -2785,22 +2891,18 @@ class SessionController(
             mouseShellFallback(action, buttonState, scrollX, scrollY)
             return
         }
-        val (x, y) = cursorDisplayPos()
+        updateCursorDisplayPos()
         val now = SystemClock.uptimeMillis()
-        val props = arrayOf(MotionEvent.PointerProperties().apply {
-            id = 0
-            toolType = MotionEvent.TOOL_TYPE_MOUSE
-        })
-        val coords = arrayOf(MotionEvent.PointerCoords().apply {
-            this.x = x
-            this.y = y
+        mouseCoords[0].apply {
+            x = cursorDispX
+            y = cursorDispY
             pressure = if (buttonState != 0) 1f else 0f
             size = 1f
             setAxisValue(MotionEvent.AXIS_HSCROLL, scrollX)
             setAxisValue(MotionEvent.AXIS_VSCROLL, scrollY)
-        })
+        }
         val event = MotionEvent.obtain(
-            downTime, now, action, 1, props, coords,
+            downTime, now, action, 1, mouseProps, mouseCoords,
             0, buttonState, 1f, 1f, 0, 0,
             android.view.InputDevice.SOURCE_MOUSE, 0,
         )
@@ -2816,10 +2918,18 @@ class SessionController(
         }
     }
 
+    private val mouseProps = arrayOf(MotionEvent.PointerProperties().apply {
+        id = 0
+        toolType = MotionEvent.TOOL_TYPE_MOUSE
+    })
+    private val mouseCoords = arrayOf(MotionEvent.PointerCoords())
+
     private fun mouseShellFallback(
         action: Int, buttonState: Int, scrollX: Float, scrollY: Float,
     ) {
-        val (x, y) = cursorDisplayPos()
+        updateCursorDisplayPos()
+        val x = cursorDispX
+        val y = cursorDispY
         val target = displayId.toString()
         when (action) {
             MotionEvent.ACTION_DOWN -> {
@@ -2867,41 +2977,95 @@ class SessionController(
         injectMouse(MotionEvent.ACTION_DOWN, buttonState = button, downTime = now)
         handler.postDelayed({
             injectMouse(MotionEvent.ACTION_UP, buttonState = 0, downTime = now)
-            injectMouse(MotionEvent.ACTION_HOVER_MOVE, downTime = now)
         }, 70)
+    }
+
+    // Koalesensi input trackpad ke irama vsync (latest-wins): gerakan
+    // jari bisa datang jauh lebih rapat dari 60Hz, menginjeksi hover/
+    // drag/scroll per event hanya membanjiri IPC binder dan antrean
+    // input sistem tanpa terlihat lebih mulus di panel 60Hz. Kursor
+    // visual tetap bergerak seketika; yang digabung hanya injeksinya,
+    // posisi/akumulasi terbaru yang dikirim tiap frame.
+    private var pendingHover = false
+    private var pendingDragMove = false
+    private var pendingScrollX = 0f
+    private var pendingScrollY = 0f
+    private var mouseFlushPosted = false
+    private val mouseFlushCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            mouseFlushPosted = false
+            flushMousePending()
+        }
+    }
+
+    private fun scheduleMouseFlush() {
+        if (mouseFlushPosted) return
+        mouseFlushPosted = true
+        Choreographer.getInstance().postFrameCallback(mouseFlushCallback)
+    }
+
+    /** Kirim injeksi trackpad yang tertunda sekarang (jaga urutan klik). */
+    private fun flushMousePending() {
+        if (pendingDragMove) {
+            pendingDragMove = false
+            injectMouse(
+                MotionEvent.ACTION_MOVE,
+                buttonState = MotionEvent.BUTTON_PRIMARY,
+                downTime = dragDownTime,
+            )
+        } else if (pendingHover) {
+            pendingHover = false
+            injectMouse(MotionEvent.ACTION_HOVER_MOVE)
+        }
+        if (pendingScrollX != 0f || pendingScrollY != 0f) {
+            val sx = pendingScrollX
+            val sy = pendingScrollY
+            pendingScrollX = 0f
+            pendingScrollY = 0f
+            injectMouse(
+                MotionEvent.ACTION_SCROLL, scrollX = sx, scrollY = sy,
+            )
+        }
     }
 
     private val trackpadListener = object : TrackpadView.Listener {
         override fun onMove(dx: Float, dy: Float) {
             moveCursor(dx, dy)
-            injectMouse(MotionEvent.ACTION_HOVER_MOVE)
+            pendingHover = true
+            scheduleMouseFlush()
         }
 
-        override fun onTap() = mouseClick(MotionEvent.BUTTON_PRIMARY)
+        override fun onTap() {
+            flushMousePending()
+            mouseClick(MotionEvent.BUTTON_PRIMARY)
+        }
 
-        override fun onRightTap() = mouseClick(MotionEvent.BUTTON_SECONDARY)
+        override fun onRightTap() {
+            flushMousePending()
+            mouseClick(MotionEvent.BUTTON_SECONDARY)
+        }
 
         override fun onScroll(dx: Float, dy: Float) {
             // Geser dua jari: scroll di posisi kursor. Faktor jaraknya
             // mengikuti setelan Scroll Tombol Arah (default = 1,0x)
             // agar rasa scroll-nya konsisten: setelan jarak kecil =
             // scroll dua jari ikut lebih pelan, tidak bablas.
-            val settings = ScrollSettings.read(prefs)
+            // Setelan dari cache memori, akumulasi digabung per frame.
+            val settings = ScrollSettings.cached(prefs)
             val factorX = (settings.horizontalPercent /
                 ScrollSettings.DEFAULT_HORIZONTAL.toFloat())
                 .coerceIn(0.25f, 2.2f)
             val factorY = (settings.verticalPercent /
                 ScrollSettings.DEFAULT_VERTICAL.toFloat())
                 .coerceIn(0.25f, 2.2f)
-            injectMouse(
-                MotionEvent.ACTION_SCROLL,
-                scrollX = dx / 48f * factorX,
-                scrollY = dy / 48f * factorY,
-            )
+            pendingScrollX += dx / 48f * factorX
+            pendingScrollY += dy / 48f * factorY
+            scheduleMouseFlush()
         }
 
         override fun onDragStart() {
             if (displayId < 0 || !ShizukuShell.isReady()) return
+            flushMousePending()
             dragDownTime = SystemClock.uptimeMillis()
             injectMouse(
                 MotionEvent.ACTION_DOWN,
@@ -2912,14 +3076,12 @@ class SessionController(
 
         override fun onDragMove(dx: Float, dy: Float) {
             moveCursor(dx, dy)
-            injectMouse(
-                MotionEvent.ACTION_MOVE,
-                buttonState = MotionEvent.BUTTON_PRIMARY,
-                downTime = dragDownTime,
-            )
+            pendingDragMove = true
+            scheduleMouseFlush()
         }
 
         override fun onDragEnd() {
+            flushMousePending()
             injectMouse(
                 MotionEvent.ACTION_UP,
                 buttonState = 0,
@@ -2936,6 +3098,7 @@ class SessionController(
     // skala ke koordinat VD uniform/proporsional untuk preset/custom
     // berapa pun; sentuhan di area hitam letterbox tidak masuk VD.
     // Preset otomatis 1:1 persis seperti sebelumnya.
+    private val touchScaleMatrix = Matrix()
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var touchDownAt = 0L
@@ -2970,18 +3133,34 @@ class SessionController(
             }
             return true
         }
+        val needsScale = view.width > 0 && view.height > 0 &&
+            (view.width != currentWidth || view.height != currentHeight)
+        if (!needsScale) {
+            // Jalur 1:1 (preset Sesuai layar, yang paling sering):
+            // teruskan event asli tanpa salinan MotionEvent.obtain.
+            // Transaksi AIDL oneway memarshal event secara sinkron
+            // sebelum kembali, jadi event asli aman dipakai ulang
+            // sistem sesudahnya. Latensi sentuh serendah mungkin.
+            if (event.source != android.view.InputDevice.SOURCE_TOUCHSCREEN) {
+                event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            }
+            if (!ShizukuShell.injectMotionEvent(event, displayId)) {
+                directInputOk = false
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    shellTouchFallback(view, event.x, event.y)
+                }
+            } else if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                scheduleInputDiagnostic()
+            }
+            return true
+        }
         val forwarded = MotionEvent.obtain(event)
         try {
-            if (view.width > 0 && view.height > 0 &&
-                (view.width != currentWidth || view.height != currentHeight)
-            ) {
-                val matrix = Matrix()
-                matrix.setScale(
-                    currentWidth.toFloat() / view.width,
-                    currentHeight.toFloat() / view.height,
-                )
-                forwarded.transform(matrix)
-            }
+            touchScaleMatrix.setScale(
+                currentWidth.toFloat() / view.width,
+                currentHeight.toFloat() / view.height,
+            )
+            forwarded.transform(touchScaleMatrix)
             forwarded.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
             if (!ShizukuShell.injectMotionEvent(forwarded, displayId)) {
                 directInputOk = false

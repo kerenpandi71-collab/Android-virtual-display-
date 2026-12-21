@@ -192,7 +192,7 @@ class KeyboardView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        canvas.drawColor(Color.parseColor("#08090A"))
+        canvas.drawColor(COLOR_BG)
         val rows = rows()
         val rowH = height.toFloat() / rows.size
 
@@ -221,7 +221,7 @@ class KeyboardView(context: Context) : View(context) {
             val bubble = bubbleRect.apply {
                 set(cx - bubbleW / 2, pr.top - bubbleH - dp(6f), cx + bubbleW / 2, pr.top - dp(6f))
             }
-            keyPaint.color = Color.parseColor("#1E2126")
+            keyPaint.color = COLOR_BUBBLE
             canvas.drawRoundRect(bubble, dp(14f), dp(14f), keyPaint)
             accentPaint.alpha = 255
             accentRect.set(bubble.left, bubble.bottom - dp(3f), bubble.right, bubble.bottom)
@@ -242,7 +242,16 @@ class KeyboardView(context: Context) : View(context) {
         val pressProgress = if (isPressed) {
             min(1f, (now - pressedAt) / 90f)
         } else 0f
-        if (isPressed && pressProgress < 1f) postInvalidateOnAnimation()
+        if (isPressed && pressProgress < 1f) {
+            // Animasi tekan hanya menggambar ulang tombol ini + area
+            // gelembungnya, bukan seluruh panel keyboard tiap frame.
+            postInvalidateOnAnimation(
+                rect.left.toInt().coerceAtLeast(0),
+                (rect.top - dp(70f)).toInt().coerceAtLeast(0),
+                rect.right.toInt().coerceAtMost(width),
+                rect.bottom.toInt().coerceAtMost(height),
+            )
+        }
 
         val insetX = dp(2.2f) + pressProgress * dp(1.6f)
         val insetTop = dp(4f) + pressProgress * dp(2.4f)
@@ -282,11 +291,7 @@ class KeyboardView(context: Context) : View(context) {
         // Label alt kecil di atas huruf.
         if (key.altLabel != null && !symMode) {
             altPaint.textSize = dp(10.5f)
-            altPaint.color = if (altOnce || altLock) {
-                Color.parseColor("#E5484D")
-            } else {
-                Color.parseColor("#8E949E")
-            }
+            altPaint.color = if (altOnce || altLock) COLOR_ACCENT else COLOR_ALT
             canvas.drawText(key.altLabel, body.centerX(), body.top + dp(15f), altPaint)
         }
 
@@ -300,8 +305,8 @@ class KeyboardView(context: Context) : View(context) {
                 else -> dp(19f)
             }
             letterPaint.color = when {
-                active -> Color.parseColor("#E5484D")
-                isSpecial -> Color.parseColor("#C9CDD4")
+                active -> COLOR_ACCENT
+                isSpecial -> COLOR_SPECIAL
                 else -> Color.WHITE
             }
             val yOffset = if (key.altLabel != null && !symMode) dp(9f) else 0f
@@ -320,7 +325,7 @@ class KeyboardView(context: Context) : View(context) {
 
         // Spasi: garis pill di tengah.
         if (key.type == KeyType.SPACE) {
-            keyPaint.color = Color.parseColor("#3E434B")
+            keyPaint.color = COLOR_SPACE_PILL
             val pillW = body.width() * 0.34f
             accentRect.set(
                 body.centerX() - pillW / 2, body.centerY() - dp(1.6f),
@@ -414,7 +419,7 @@ class KeyboardView(context: Context) : View(context) {
             y >= rect.top - slop && y <= rect.bottom + slop
         if (!inside) return
         emittedForPress = true
-        onKeyReleased(key)
+        onKeyReleased(key, rect)
     }
 
     private fun fireLongPress() {
@@ -431,7 +436,7 @@ class KeyboardView(context: Context) : View(context) {
         invalidateKey(pressedRect)
     }
 
-    private fun onKeyReleased(key: Key) {
+    private fun onKeyReleased(key: Key, rect: RectF) {
         when (key.type) {
             KeyType.CHAR -> {
                 listener?.onChar(outputChar(key))
@@ -465,7 +470,14 @@ class KeyboardView(context: Context) : View(context) {
             KeyType.SYM -> symMode = true
             KeyType.ABC -> symMode = false
         }
-        invalidate()
+        // Tombol karakter/spasi/hapus/enter: cukup gambar ulang tombol
+        // itu. Shift/alt/sym mengubah label banyak tombol: full redraw
+        // hanya untuk mereka.
+        when (key.type) {
+            KeyType.CHAR, KeyType.BACKSPACE, KeyType.ENTER,
+            KeyType.SPACE -> invalidateKey(rect)
+            else -> invalidate()
+        }
     }
 
     private companion object {
@@ -475,6 +487,14 @@ class KeyboardView(context: Context) : View(context) {
         val COLOR_KEY_TOP_PRESSED = Color.parseColor("#454D59")
         val COLOR_HIGHLIGHT = Color.parseColor("#3E434B")
         val COLOR_HIGHLIGHT_PRESSED = Color.parseColor("#5A626E")
+        // Warna di-cache: Color.parseColor per tombol per frame adalah
+        // parsing string di jalur gambar keyboard.
+        val COLOR_BG = Color.parseColor("#08090A")
+        val COLOR_BUBBLE = Color.parseColor("#1E2126")
+        val COLOR_ACCENT = Color.parseColor("#E5484D")
+        val COLOR_ALT = Color.parseColor("#8E949E")
+        val COLOR_SPECIAL = Color.parseColor("#C9CDD4")
+        val COLOR_SPACE_PILL = Color.parseColor("#3E434B")
     }
 
     private fun consumeOnceStates() {

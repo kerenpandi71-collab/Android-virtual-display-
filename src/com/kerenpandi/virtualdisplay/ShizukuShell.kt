@@ -23,9 +23,19 @@ object ShizukuShell {
 
     const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
 
-    private val executor = Executors.newSingleThreadExecutor()
-    /** Antrean khusus input agar ketikan/sentuhan tidak tertahan perintah am/settings. */
-    private val inputExecutor = Executors.newSingleThreadExecutor()
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "privileged-shell")
+    }
+    /**
+     * Antrean khusus input agar ketikan/sentuhan tidak tertahan perintah
+     * am/settings; prioritas setara thread display agar tidak kalah
+     * jadwal dari kerja latar biasa.
+     */
+    private val inputExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "privileged-input").apply {
+            priority = Thread.MAX_PRIORITY - 1
+        }
+    }
     @Volatile private var service: IPrivilegedService? = null
     @Volatile private var binding = false
     private var args: Shizuku.UserServiceArgs? = null
@@ -208,8 +218,10 @@ object ShizukuShell {
      */
     fun injectMotionEvent(event: MotionEvent, displayId: Int): Boolean {
         val current = service ?: return false
+        val start = System.nanoTime()
         return try {
             current.injectMotionEvent(event, displayId)
+            PerfStats.recordInject(System.nanoTime() - start, System.nanoTime())
             true
         } catch (e: Exception) {
             false
@@ -219,8 +231,10 @@ object ShizukuShell {
     /** Injeksi KeyEvent down/up async lewat AIDL oneway. */
     fun injectKeyEvent(event: KeyEvent, displayId: Int): Boolean {
         val current = service ?: return false
+        val start = System.nanoTime()
         return try {
             current.injectKeyEvent(event, displayId)
+            PerfStats.recordInject(System.nanoTime() - start, System.nanoTime())
             true
         } catch (e: Exception) {
             false
