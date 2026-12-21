@@ -21,10 +21,14 @@ pengguna di Pengaturan sistem.
   `am start --display <id> --windowingMode 1 ...` (home bawaan Android
   sebagai activity type HOME, selalu fullscreen), injeksi InputEvent
   langsung async untuk ketikan/sentuhan, penggantian IME sementara
-  (`ime enable`/`ime set` Keyboard BlackBerry selama VD aktif, IME asli
-  pengguna disimpan persis dan dipulihkan saat VD berhenti; fallback
-  `show_ime_with_hard_keyboard=0` sementara dengan simpan+pulihkan bila
-  ditolak),
+  selama mode BlackBerry (tangga metode: `cmd input_method enable/set`,
+  `ime enable/set`, tulis secure settings `enabled_input_methods` +
+  `default_input_method` langsung, refleksi
+  `IInputMethodManager.setInputMethod`; nilai asli kedua setting
+  disimpan persis dan dipulihkan saat berhenti/ganti Fullscreen/sisa
+  sesi; bila semua ditolak, penjaga IME menyembunyikan keyboard asing
+  via `hideSoftInput` + fallback `show_ime_with_hard_keyboard=0`
+  sementara dengan simpan+pulihkan),
   (AIDL oneway, fallback `input -d <id> ...`), serta — **hanya di jalur
   fallback** bila overlay display tidak decorated — **freeform guard
   sementara**: membaca nilai asli `enable_freeform_support` dan
@@ -57,13 +61,18 @@ pengguna di Pengaturan sistem.
   dan mengganggu, karena panel keyboard di dalam aplikasi tidak
   dikenal Android sebagai keyboard; `stateAlwaysHidden`/
   `hideSoftInputFromWindow` hanya berlaku untuk activity sendiri.
-- **Penggantian hanya sementara:** selama VD aktif, IME asli dibaca+
-  disimpan persis (SharedPreferences) lalu Keyboard BlackBerry
-  diaktifkan via Shizuku; saat VD berhenti/aplikasi ditutup/dibuka lagi
-  dengan sisa sesi, IME asli dipulihkan persis. Aplikasi tidak pernah
-  meninggalkan pengguna dengan IME ini sebagai default di luar sesi VD.
-  Bila penggantian otomatis ditolak, pengguna bisa mengaktifkan manual
-  sekali lewat pengaturan keyboard di Pengaturan HP.
+- **Penggantian hanya sementara:** selama mode BlackBerry aktif, IME
+  asli + daftar `enabled_input_methods` asli dibaca dan disimpan persis
+  (SharedPreferences) lalu Keyboard BlackBerry diaktifkan via Shizuku
+  dengan tangga metode di atas, diverifikasi baca-balik, output tiap
+  percobaan dicatat di log diagnosis; saat VD berhenti/ganti
+  Fullscreen/aplikasi dibuka lagi dengan sisa sesi, keduanya dipulihkan
+  persis. Jendela IME BlackBerry sendiri kosong/tidak ditampilkan —
+  panel keyboard overlay yang dipakai, tidak ada keyboard dobel.
+  Aplikasi tidak pernah meninggalkan pengguna dengan IME ini sebagai
+  default di luar sesi VD. Bila semua metode otomatis ditolak, status
+  Pengaturan memberi panduan aktivasi manual sekali lewat Pengaturan
+  HP (tanpa tombol khusus di aplikasi).
 - **Bentuknya:** deklarasi `<service>` dengan
   `android:permission="android.permission.BIND_INPUT_METHOD"` — izin
   ini dipegang sistem, bukan diminta ke pengguna; yang menentukan IME

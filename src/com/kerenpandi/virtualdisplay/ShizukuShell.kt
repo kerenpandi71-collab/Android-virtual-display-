@@ -256,6 +256,28 @@ object ShizukuShell {
         }
     }
 
+    /** setInputMethod via refleksi IInputMethodManager di proses privileged. */
+    fun setInputMethodPrivileged(component: String, onResult: (String) -> Unit) {
+        val current = service
+        if (current == null) { onResult("error:proses privileged belum terhubung"); return }
+        executor.execute {
+            onResult(try { current.setInputMethodPrivileged(component) } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
+    /** hideSoftInput via refleksi IInputMethodManager di proses privileged. */
+    fun hideSoftInputPrivileged(onResult: (String) -> Unit = {}) {
+        val current = service
+        if (current == null) { onResult("error:proses privileged belum terhubung"); return }
+        executor.execute {
+            onResult(try { current.hideSoftInputPrivileged() } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
     /**
      * Jalankan perintah shell privileged secara berurutan.
      * [onResult] dipanggil di thread latar dengan output "exit=<kode>\n<output>".

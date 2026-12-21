@@ -488,6 +488,98 @@ class PrivilegedService : IPrivilegedService.Stub {
         }
     }
 
+
+    // ------------------------------------- IME via IInputMethodManager
+
+    /** Binder layanan input_method + antarmuka IInputMethodManager (refleksi). */
+    private fun inputMethodManager(): Any? {
+        val sm = Class.forName("android.os.ServiceManager")
+        val binder = sm.getMethod("getService", String::class.java)
+            .invoke(null, "input_method") as? IBinder ?: return null
+        val stub = Class.forName("com.android.internal.view.IInputMethodManager\$Stub")
+        return stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+    }
+
+    private fun unwrap(e: Throwable): Throwable =
+        (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
+
+    /**
+     * Tangga refleksi setInputMethod: tanda tangan berubah antar versi
+     * Android/HyperOS, jadi coba semua varian yang dikenal dan laporkan
+     * varian mana yang diterima sistem.
+     */
+    override fun setInputMethodPrivileged(component: String): String {
+        val imm = try {
+            inputMethodManager()
+        } catch (e: Throwable) {
+            return "error:ServiceManager input_method: ${unwrap(e).javaClass.simpleName}: ${unwrap(e).message}"
+        } ?: return "error:layanan input_method tidak ditemukan"
+        val errors = StringBuilder()
+        // Urutan: yang paling umum di Android 11-14 lebih dulu.
+        val candidates = imm.javaClass.methods.filter {
+            it.name == "setInputMethod" || it.name == "setInputMethodAndSubtype" ||
+                it.name == "setInputMethodWithSubtype"
+        }.sortedBy { it.parameterTypes.size }
+        if (candidates.isEmpty()) return "error:tidak ada metode setInputMethod di IInputMethodManager"
+        for (m in candidates) {
+            val args: Array<Any?> = when {
+                m.parameterTypes.size == 1 &&
+                    m.parameterTypes[0] == String::class.java ->
+                    arrayOf(component)
+                m.parameterTypes.size == 2 &&
+                    m.parameterTypes[1] == String::class.java ->
+                    arrayOf(null, component)
+                m.parameterTypes.size == 3 &&
+                    m.parameterTypes[1] == String::class.java ->
+                    arrayOf(null, component, null)
+                m.parameterTypes.size == 2 &&
+                    m.parameterTypes[0] == String::class.java ->
+                    arrayOf(component, null)
+                else -> continue
+            }
+            try {
+                m.isAccessible = true
+                m.invoke(imm, *args)
+                return "ok:${m.name}/${m.parameterTypes.size}arg"
+            } catch (e: Throwable) {
+                val c = unwrap(e)
+                errors.append("${m.name}: ${c.javaClass.simpleName}:${c.message}; ")
+            }
+        }
+        return "error:${errors.toString().take(240)}"
+    }
+
+    /** Sembunyikan IME yang tampil (hideSoftInput semua varian tanda tangan). */
+    override fun hideSoftInputPrivileged(): String {
+        val imm = try {
+            inputMethodManager()
+        } catch (e: Throwable) {
+            return "error:ServiceManager input_method: ${unwrap(e).javaClass.simpleName}: ${unwrap(e).message}"
+        } ?: return "error:layanan input_method tidak ditemukan"
+        val errors = StringBuilder()
+        val candidates = imm.javaClass.methods.filter { it.name == "hideSoftInput" }
+            .sortedBy { it.parameterTypes.size }
+        if (candidates.isEmpty()) return "error:tidak ada metode hideSoftInput"
+        for (m in candidates) {
+            val args: Array<Any?> = m.parameterTypes.map { t ->
+                when {
+                    t == Int::class.javaPrimitiveType -> 0
+                    t == Boolean::class.javaPrimitiveType -> false
+                    else -> null
+                }
+            }.toTypedArray()
+            try {
+                m.isAccessible = true
+                m.invoke(imm, *args)
+                return "ok:hideSoftInput/${m.parameterTypes.size}arg"
+            } catch (e: Throwable) {
+                val c = unwrap(e)
+                errors.append("${c.javaClass.simpleName}:${c.message}; ")
+            }
+        }
+        return "error:${errors.toString().take(240)}"
+    }
+
     // ---------------------------------------------------------------- Perintah
 
     override fun runCommand(command: Array<String>): String {

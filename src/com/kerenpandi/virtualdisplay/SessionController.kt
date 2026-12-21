@@ -183,6 +183,8 @@ class SessionController(
     private var imeStatus = "belum diganti"
     private var imeSwapActive = false
     private var imeSwapInProgress = false
+    /** Metode aktivasi IME yang berhasil (untuk status Pengaturan). */
+    private var imeMethod = "-"
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {
@@ -292,6 +294,7 @@ class SessionController(
         if (isSessionActive) return
         if (!imeSwapActive && imeOriginal == null && guardOriginals == null &&
             !prefs.contains("ime_hard_kb_original") &&
+            !prefs.contains("ime_enabled_original") &&
             !prefs.getBoolean("overlay_display_active", false)
         ) return
         fun doRestore() {
@@ -310,7 +313,8 @@ class SessionController(
                 }
             }
             if (imeSwapActive || imeOriginal != null ||
-                prefs.contains("ime_hard_kb_original")
+                prefs.contains("ime_hard_kb_original") ||
+                prefs.contains("ime_enabled_original")
             ) restoreIme()
             val leftover = guardOriginals
             if (leftover != null && !guardActive && ShizukuShell.isReady()) {
@@ -589,12 +593,13 @@ class SessionController(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(36),
             )
         }
-        // KEYCODE_DPAD_LEFT/UP/DOWN/RIGHT; tekan lama = repeat scroll.
+        // Scroll sentuh seperti Android; tekan lama = guliran berulang.
         val arrows = listOf(
-            "◀" to 21, "▲" to 19, "▼" to 20, "▶" to 22,
+            Triple("◀", -1, 0), Triple("▲", 0, -1),
+            Triple("▼", 0, 1), Triple("▶", 1, 0),
         )
-        arrows.forEachIndexed { index, (label, keyCode) ->
-            arrowRow.addView(arrowButton(label, keyCode).apply {
+        arrows.forEachIndexed { index, (label, dx, dy) ->
+            arrowRow.addView(arrowButton(label, dx, dy).apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(30), 1f).apply {
                     if (index > 0) marginStart = dp(8)
                 }
@@ -604,14 +609,20 @@ class SessionController(
         return container
     }
 
-    /** Tombol arah dengan repeat saat ditekan lama. */
-    private fun arrowButton(label: String, keyCode: Int): TextView {
+    /**
+     * Tombol arah = SCROLL SENTUH seperti Android (bukan DPAD): ▼ menggulir
+     * konten ke bawah seperti swipe jari ke atas, ▲ sebaliknya, ▶ melihat
+     * konten kanan (swipe kiri), ◀ sebaliknya. Tekan lama = guliran
+     * berulang mulus sampai dilepas, tanpa menumpuk antrean.
+     * [dxSign]/[dySign]: arah konten yang ingin dilihat (+1 kanan/bawah).
+     */
+    private fun arrowButton(label: String, dxSign: Int, dySign: Int): TextView {
         val button = text(label, 15f, C.text, bold = true).apply {
             gravity = Gravity.CENTER
             background = rounded(C.surfaceHigh, 10, C.outline)
             isClickable = true
             isFocusable = false
-            contentDescription = "Tombol arah $label"
+            contentDescription = "Scroll $label"
         }
         var repeatRunnable: Runnable? = null
         button.setOnTouchListener { view, event ->
@@ -620,22 +631,24 @@ class SessionController(
                     view.performHapticFeedback(
                         android.view.HapticFeedbackConstants.VIRTUAL_KEY,
                     )
+                    view.background = rounded(C.red, 10, C.red)
                     if (displayId < 0) {
                         toast("Buat layar virtual dulu bro.")
                         return@setOnTouchListener true
                     }
-                    sendKeyEvent(keyCode, "Arah $label")
+                    swipeScroll(dxSign, dySign)
                     val repeat = object : Runnable {
                         override fun run() {
-                            sendKeyEvent(keyCode, "Arah $label")
-                            handler.postDelayed(this, 90)
+                            swipeScroll(dxSign, dySign)
+                            handler.postDelayed(this, 380)
                         }
                     }
                     repeatRunnable = repeat
-                    handler.postDelayed(repeat, 420)
+                    handler.postDelayed(repeat, 460)
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.background = rounded(C.surfaceHigh, 10, C.outline)
                     repeatRunnable?.let { handler.removeCallbacks(it) }
                     repeatRunnable = null
                     true
@@ -645,6 +658,99 @@ class SessionController(
         }
         return button
     }
+
+    private var scrollInFlight = false
+
+    /**
+     * Satu guliran sentuh halus di tengah virtual display: aliran
+     * MotionEvent jari (down -> move bertahap -> up, ±300ms) diinjeksikan
+     * async ke display tujuan, persis seperti swipe jari pengguna.
+     * Jari bergerak berlawanan arah konten yang ingin dilihat.
+     */
+    private fun swipeScroll(dxSign: Int, dySign: Int) {
+        if (displayId < 0 || scrollInFlight) return
+        if (!ShizukuShell.isReady()) {
+            toast("Scroll butuh Shizuku siap bro.")
+            refreshShizuku()
+            return
+        }
+        val target = displayId
+        val w = currentWidth.toFloat()
+        val h = currentHeight.toFloat()
+        val cx = w / 2f
+        val cy = h / 2f
+        val distX = w * 0.52f
+        val distY = h * 0.42f
+        val startX = cx + dxSign * distX / 2f
+        val endX = cx - dxSign * distX / 2f
+        val startY = cy + dySign * distY / 2f
+        val endY = cy - dySign * distY / 2f
+        if (directInputOk == false) {
+            // Fallback shell: swipe sistem dengan durasi sama.
+            runPrivileged(
+                arrayOf(
+                    "input", "-d", target.toString(), "swipe",
+                    startX.toInt().toString(), startY.toInt().toString(),
+                    endX.toInt().toString(), endY.toInt().toString(), "300",
+                ),
+                "Scroll arah (fallback shell)", quiet = true,
+            )
+            return
+        }
+        scrollInFlight = true
+        val downTime = SystemClock.uptimeMillis()
+        val steps = 18
+        val stepMs = 300L / steps
+        fun sendTouch(action: Int, x: Float, y: Float, eventTime: Long) {
+            val props = arrayOf(MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            })
+            val coords = arrayOf(MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
+                size = 1f
+            })
+            val event = MotionEvent.obtain(
+                downTime, eventTime, action, 1, props, coords,
+                0, 0, 1f, 1f, 0, 0,
+                android.view.InputDevice.SOURCE_TOUCHSCREEN, 0,
+            )
+            try {
+                if (!ShizukuShell.injectMotionEvent(event, target)) {
+                    directInputOk = false
+                }
+            } finally {
+                event.recycle()
+            }
+        }
+        sendTouch(MotionEvent.ACTION_DOWN, startX, startY, downTime)
+        for (i in 1..steps) {
+            handler.postDelayed({
+                val t = i.toFloat() / steps
+                // Akselerasi ringan di akhir agar ada momentum/fling
+                // seperti lemparan jari, bukan berhenti mati.
+                val p = 0.2f * t + 0.8f * t * t
+                val x = startX + (endX - startX) * p
+                val y = startY + (endY - startY) * p
+                if (i == steps) {
+                    sendTouch(
+                        MotionEvent.ACTION_UP, x, y,
+                        downTime + stepMs * steps,
+                    )
+                    scrollInFlight = false
+                    scheduleInputDiagnostic()
+                } else {
+                    sendTouch(
+                        MotionEvent.ACTION_MOVE, x, y,
+                        downTime + stepMs * i,
+                    )
+                }
+            }, stepMs * i)
+        }
+    }
+
 
     private fun buildSetupOverlay(): LinearLayout {
         val locale = Locale("id", "ID")
@@ -1829,11 +1935,45 @@ class SessionController(
     }
 
 
+    /** Satu baris ringkas output perintah untuk log diagnosis. */
+    private fun shellOneLine(result: String): String =
+        result.replace('\n', ' ').replace(Regex(" +"), " ").trim().take(240)
+
+    /** Jalankan perintah shell privileged, catat outputnya ke log, lalu callback di main thread. */
+    private fun runShellLogged(
+        label: String,
+        cmd: Array<String>,
+        cb: (String) -> Unit,
+    ) {
+        ShizukuShell.run(cmd) { result ->
+            handler.post {
+                log("IME $label -> ${shellOneLine(result)}")
+                cb(result)
+            }
+        }
+    }
+
+    private fun parseSettingValue(result: String): String =
+        result.substringAfter('\n', "").trim()
+            .takeIf { it.isNotEmpty() && it != "null" } ?: ""
+
     /**
-     * Jadikan IME BlackBerry aktif SEMENTARA selama VD hidup: simpan IME
-     * asli persis (persist), ime enable + ime set via Shizuku, verifikasi.
-     * Gagal -> fallback show_ime_with_hard_keyboard=0 sementara + panduan
-     * manual. Status selalu terlihat di Pengaturan.
+     * Jadikan IME BlackBerry aktif SEMENTARA selama mode BlackBerry hidup,
+     * agar keyboard Android (Gboard dll.) TIDAK muncul di virtual display.
+     *
+     * Bukti uji v2.8.1: satu-satunya metode lama `ime enable`+`ime set`
+     * ditolak HyperOS dan fallback penekanan tidak cukup. Sekarang tangga
+     * 4 metode via proses privileged Shizuku (uid shell), berhenti di yang
+     * pertama terverifikasi berhasil, SEMUA output dicatat ke log:
+     *  1. cmd input_method enable/set
+     *  2. ime enable/set
+     *  3. tulis secure settings langsung: enabled_input_methods (daftar
+     *     asli dipertahankan + IME kita) lalu default_input_method
+     *  4. refleksi IInputMethodManager.setInputMethod dari proses shell
+     * Nilai asli default+enabled disimpan persis (persist) sebelum diubah
+     * dan dipulihkan persis saat berhenti/ganti Fullscreen/sisa sesi.
+     * Bila semua ditolak: penjaga IME menyembunyikan paksa keyboard asing
+     * selama mode BlackBerry + panduan aktivasi sekali di status.
      */
     private fun activateBlackBerryIme() {
         imeActiveNow = currentDefaultIme() ?: "-"
@@ -1845,61 +1985,204 @@ class SessionController(
             return
         }
         if (imeSwapActive && imeActiveNow == ourImeComponent()) {
-            imeStatus = "aktif sementara (IME asli tersimpan: ${imeOriginal ?: "-"})"
+            imeStatus = "aktif sementara via $imeMethod " +
+                "(IME asli tersimpan: ${imeOriginal ?: "-"})"
+            startImeGuard()
             refreshInfo()
             return
         }
         imeSwapInProgress = true
-        ShizukuShell.run(
+        val ours = ourImeComponent()
+        runShellLogged(
+            "baca default_input_method",
             arrayOf("settings", "get", "secure", "default_input_method"),
         ) { getResult ->
-            handler.post {
-                val current = getResult.substringAfter('\n', "").trim()
-                    .takeIf { it.isNotEmpty() && it != "null" }
-                if (current != null && current != ourImeComponent()) {
-                    imeOriginal = current
-                }
-                // Persist sebelum mengubah apa pun, agar bisa dipulihkan
-                // walau aplikasi terbunuh di tengah sesi.
-                prefs.edit()
+            val current = parseSettingValue(getResult)
+            if (current.isNotEmpty() && current != ours) imeOriginal = current
+            runShellLogged(
+                "baca enabled_input_methods",
+                arrayOf("settings", "get", "secure", "enabled_input_methods"),
+            ) { enabledResult ->
+                val enabledOriginal = parseSettingValue(enabledResult)
+                // Persist nilai asli SEBELUM mengubah apa pun. Daftar
+                // enabled asli tidak ditimpa bila sisa sesi kita sendiri
+                // (sudah mengandung IME BlackBerry) yang terbaca.
+                val editor = prefs.edit()
                     .putString("ime_original", imeOriginal)
                     .putBoolean("ime_swap_active", true)
-                    .apply()
-                imeSwapActive = true
-                ShizukuShell.run(
-                    arrayOf("ime", "enable", ourImeComponent()),
-                ) { enableResult ->
-                    ShizukuShell.run(
-                        arrayOf("ime", "set", ourImeComponent()),
-                    ) { setResult ->
-                        handler.post {
-                            imeSwapInProgress = false
-                            imeActiveNow = currentDefaultIme() ?: "-"
-                            if (imeActiveNow == ourImeComponent()) {
-                                imeStatus = "aktif sementara; IME asli " +
-                                    "(${imeOriginal ?: "-"}) dipulihkan saat VD berhenti"
-                                log("IME BlackBerry aktif sementara. IME asli: ${imeOriginal ?: "-"}")
-                            } else {
-                                imeStatus = "penggantian otomatis ditolak " +
-                                    "(enable: ${enableResult.lineSequence().firstOrNull()}, " +
-                                    "set: ${setResult.lineSequence().firstOrNull()}); " +
-                                    "aktifkan Keyboard BlackBerry manual " +
-                                    "lewat pengaturan keyboard di Pengaturan HP"
-                                log("ime enable/set ditolak HyperOS, fallback penekanan IME.")
-                                suppressSystemImeFallback()
-                            }
-                            refreshInfo()
-                        }
-                    }
+                if (!enabledOriginal.contains(ours) ||
+                    !prefs.contains("ime_enabled_original")
+                ) {
+                    editor.putString("ime_enabled_original", enabledOriginal)
                 }
+                editor.apply()
+                imeSwapActive = true
+                log(
+                    "IME asli: ${imeOriginal ?: "-"}; enabled asli: " +
+                        enabledOriginal.ifEmpty { "(kosong)" },
+                )
+                tryImeActivationMethod(0, enabledOriginal)
             }
         }
     }
 
+    /** Daftar enabled_input_methods asli + IME kita (entri asli utuh). */
+    private fun mergedEnabledImes(enabledOriginal: String): String {
+        val ours = ourImeComponent()
+        val entries = enabledOriginal.split(':').filter { it.isNotBlank() }
+        if (entries.any { it.substringBefore(';') == ours }) return enabledOriginal
+        val base = entries.ifEmpty {
+            listOfNotNull(imeOriginal?.takeIf { it.isNotEmpty() && it != ours })
+        }
+        return (base + ours).joinToString(":")
+    }
+
+    /** Tangga metode aktivasi IME; verifikasi baca-balik tiap metode. */
+    private fun tryImeActivationMethod(index: Int, enabledOriginal: String) {
+        val ours = ourImeComponent()
+        val merged = mergedEnabledImes(enabledOriginal)
+        // Tiap metode: label + aksi yang memanggil selesai() saat perintahnya beres.
+        val methods: List<Pair<String, (() -> Unit) -> Unit>> = listOf(
+            "cmd input_method" to { done ->
+                runShellLogged(
+                    "cmd input_method enable",
+                    arrayOf("cmd", "input_method", "enable", ours),
+                ) {
+                    runShellLogged(
+                        "cmd input_method set",
+                        arrayOf("cmd", "input_method", "set", ours),
+                    ) { done() }
+                }
+            },
+            "ime enable/set" to { done ->
+                runShellLogged("ime enable", arrayOf("ime", "enable", ours)) {
+                    runShellLogged("ime set", arrayOf("ime", "set", ours)) { done() }
+                }
+            },
+            "secure settings langsung" to { done ->
+                runShellLogged(
+                    "settings put enabled_input_methods",
+                    arrayOf(
+                        "settings", "put", "secure",
+                        "enabled_input_methods", merged,
+                    ),
+                ) {
+                    runShellLogged(
+                        "settings put default_input_method",
+                        arrayOf(
+                            "settings", "put", "secure",
+                            "default_input_method", ours,
+                        ),
+                    ) { done() }
+                }
+            },
+            "refleksi IInputMethodManager" to { done ->
+                runShellLogged(
+                    "settings put enabled_input_methods (pra-refleksi)",
+                    arrayOf(
+                        "settings", "put", "secure",
+                        "enabled_input_methods", merged,
+                    ),
+                ) {
+                    ShizukuShell.setInputMethodPrivileged(ours) { result ->
+                        handler.post {
+                            log("IME refleksi setInputMethod -> ${shellOneLine(result)}")
+                            done()
+                        }
+                    }
+                }
+            },
+        )
+        if (index >= methods.size) {
+            // Semua metode ditolak: jujur di log+status, penjaga IME +
+            // penekanan fallback + panduan aktivasi sekali oleh pengguna.
+            imeSwapInProgress = false
+            imeMethod = "semua metode ditolak HyperOS"
+            imeActiveNow = currentDefaultIme() ?: "-"
+            imeStatus = "penggantian otomatis ditolak semua metode " +
+                "(cek Log Diagnosis); penjaga IME aktif menyembunyikan " +
+                "keyboard Android di mode BlackBerry. Bila masih muncul, " +
+                "aktifkan sekali: Pengaturan HP > Pengaturan tambahan > " +
+                "Bahasa & masukan > Keyboard saat ini > Keyboard BlackBerry"
+            log(
+                "IME: SEMUA metode aktivasi ditolak; default sekarang " +
+                    "$imeActiveNow. Penjaga IME + fallback penekanan dipakai.",
+            )
+            suppressSystemImeFallback()
+            startImeGuard()
+            refreshInfo()
+            return
+        }
+        val (label, action) = methods[index]
+        action {
+            // Beri sistem waktu menerapkan, lalu verifikasi baca-balik.
+            handler.postDelayed({
+                imeActiveNow = currentDefaultIme() ?: "-"
+                if (imeActiveNow == ours) {
+                    imeSwapInProgress = false
+                    imeMethod = label
+                    imeStatus = "aktif sementara via $label; IME asli " +
+                        "(${imeOriginal ?: "-"}) dipulihkan saat VD berhenti"
+                    log("IME BlackBerry aktif sementara via $label. " +
+                        "IME asli: ${imeOriginal ?: "-"}")
+                    startImeGuard()
+                    refreshInfo()
+                } else {
+                    log(
+                        "IME metode $label belum berhasil " +
+                            "(default=$imeActiveNow), lanjut metode berikutnya.",
+                    )
+                    tryImeActivationMethod(index + 1, enabledOriginal)
+                }
+            }, 400)
+        }
+    }
+
+    // Penjaga IME mode BlackBerry: bila keyboard asing (Gboard dll.) tetap
+    // jadi default/muncul, sembunyikan paksa berkala via proses privileged.
+    // Berhenti total di mode Fullscreen / sesi berhenti / IME kita aktif.
+    private var imeGuardRunning = false
+    private var imeHideLogged = false
+    private val imeGuardRunnable = object : Runnable {
+        override fun run() {
+            if (!imeGuardRunning) return
+            if (!isFullscreen() && displayId >= 0 && ShizukuShell.isReady() &&
+                currentDefaultIme() != ourImeComponent()
+            ) {
+                ShizukuShell.hideSoftInputPrivileged { result ->
+                    if (!imeHideLogged) {
+                        imeHideLogged = true
+                        handler.post {
+                            log(
+                                "Penjaga IME mode BlackBerry: sembunyikan " +
+                                    "keyboard asing -> ${shellOneLine(result)}",
+                            )
+                        }
+                    }
+                }
+                hideSystemIme()
+            }
+            handler.postDelayed(this, 700)
+        }
+    }
+
+    private fun startImeGuard() {
+        if (imeGuardRunning || isFullscreen()) return
+        imeGuardRunning = true
+        imeHideLogged = false
+        handler.postDelayed(imeGuardRunnable, 700)
+    }
+
+    private fun stopImeGuard() {
+        imeGuardRunning = false
+        handler.removeCallbacks(imeGuardRunnable)
+    }
+
     /**
-     * Fallback bila ime set ditolak: matikan show_ime_with_hard_keyboard
-     * sementara (simpan+pulihkan nilai asli) agar IME sistem tidak
-     * muncul di atas ketikan hardware/keyevent BlackBerry.
+     * Fallback tambahan bila aktivasi IME ditolak: matikan
+     * show_ime_with_hard_keyboard sementara (simpan+pulihkan nilai asli).
+     * Terbukti tidak cukup sendirian di v2.8.1, jadi hanya pelengkap
+     * penjaga IME, bukan metode utama.
      */
     private fun suppressSystemImeFallback() {
         if (!ShizukuShell.isReady()) return
@@ -1920,9 +2203,10 @@ class SessionController(
                     ),
                 ) { putResult ->
                     handler.post {
-                        if (putResult.startsWith("exit=0")) {
-                            imeStatus += "; show_ime_with_hard_keyboard=0 sementara"
-                        }
+                        log(
+                            "IME fallback show_ime_with_hard_keyboard=0 -> " +
+                                shellOneLine(putResult),
+                        )
                         refreshInfo()
                     }
                 }
@@ -1930,10 +2214,16 @@ class SessionController(
         }
     }
 
-    /** Pulihkan IME asli pengguna persis + setting hard keyboard. */
+    /**
+     * Pulihkan IME asli pengguna PERSIS: enabled_input_methods +
+     * default_input_method asli, diverifikasi baca-balik, dengan tangga
+     * cadangan cmd/ime/refleksi bila tulisan settings tidak diterapkan.
+     */
     private fun restoreIme(onDone: () -> Unit = {}) {
+        stopImeGuard()
         if (!imeSwapActive && imeOriginal == null &&
-            !prefs.contains("ime_hard_kb_original")
+            !prefs.contains("ime_hard_kb_original") &&
+            !prefs.contains("ime_enabled_original")
         ) {
             onDone()
             return
@@ -1946,21 +2236,33 @@ class SessionController(
         }
         imeSwapInProgress = true
         val original = imeOriginal
+        val enabledOriginal = prefs.getString("ime_enabled_original", null)
         fun finish() {
-            // Pulihkan show_ime_with_hard_keyboard bila sempat diubah.
             val hardKb = prefs.getString("ime_hard_kb_original", null)
             val done = {
                 imeSwapInProgress = false
-                imeSwapActive = false
                 imeActiveNow = currentDefaultIme() ?: "-"
-                imeStatus = "dipulihkan ke IME asli (${original ?: "-"})"
-                prefs.edit()
-                    .remove("ime_original")
-                    .remove("ime_swap_active")
-                    .remove("ime_hard_kb_original")
-                    .apply()
-                imeOriginal = null
-                log("IME asli pengguna dipulihkan: ${original ?: "-"}")
+                val restored = original.isNullOrEmpty() ||
+                    imeActiveNow == original
+                if (restored) {
+                    imeSwapActive = false
+                    imeMethod = "-"
+                    imeStatus = "dipulihkan ke IME asli (${original ?: "-"})"
+                    prefs.edit()
+                        .remove("ime_original")
+                        .remove("ime_swap_active")
+                        .remove("ime_enabled_original")
+                        .remove("ime_hard_kb_original")
+                        .apply()
+                    imeOriginal = null
+                } else {
+                    // Jangan hapus catatan asli: sisa sesi dipulihkan lagi
+                    // saat aplikasi dibuka berikutnya.
+                    imeStatus = "GAGAL memulihkan IME asli, " +
+                        "dicoba lagi saat aplikasi dibuka"
+                }
+                log("IME asli pengguna dipulihkan: ${original ?: "-"} " +
+                    "(default sekarang $imeActiveNow)")
                 refreshInfo()
                 onDone()
             }
@@ -1983,25 +2285,74 @@ class SessionController(
         }
         if (original.isNullOrEmpty()) {
             finish()
+            return
+        }
+        // 1) Tulis balik daftar enabled + default asli persis.
+        val enabledCmd = if (enabledOriginal.isNullOrEmpty()) {
+            arrayOf("settings", "delete", "secure", "enabled_input_methods")
         } else {
-            ShizukuShell.run(arrayOf("ime", "set", original)) { result ->
-                handler.post {
-                    if (!result.startsWith("exit=0") &&
-                        currentDefaultIme() != original
-                    ) {
-                        imeStatus = "GAGAL memulihkan IME asli, akan dicoba " +
-                            "lagi saat aplikasi dibuka"
-                        log("Gagal memulihkan IME: ${result.take(180)}")
+            arrayOf(
+                "settings", "put", "secure",
+                "enabled_input_methods", enabledOriginal,
+            )
+        }
+        runShellLogged("pulihkan enabled_input_methods", enabledCmd) {
+            runShellLogged(
+                "pulihkan default_input_method",
+                arrayOf(
+                    "settings", "put", "secure",
+                    "default_input_method", original,
+                ),
+            ) {
+                handler.postDelayed({
+                    if (currentDefaultIme() == original) {
+                        finish()
+                    } else {
+                        // 2) Cadangan: cmd input_method set, lalu refleksi.
+                        runShellLogged(
+                            "pulihkan via cmd input_method set",
+                            arrayOf("cmd", "input_method", "set", original),
+                        ) {
+                            handler.postDelayed({
+                                if (currentDefaultIme() == original) {
+                                    finish()
+                                } else {
+                                    ShizukuShell.setInputMethodPrivileged(
+                                        original,
+                                    ) { result ->
+                                        handler.post {
+                                            log(
+                                                "IME pulihkan via refleksi -> " +
+                                                    shellOneLine(result),
+                                            )
+                                            if (currentDefaultIme() != original) {
+                                                imeStatus =
+                                                    "GAGAL memulihkan IME asli, " +
+                                                        "dicoba lagi saat aplikasi dibuka"
+                                                log(
+                                                    "Gagal memulihkan IME asli; " +
+                                                        "default=${currentDefaultIme()}",
+                                                )
+                                            }
+                                            finish()
+                                        }
+                                    }
+                                }
+                            }, 400)
+                        }
                     }
-                    finish()
-                }
+                }, 400)
             }
         }
     }
 
     private fun restoreImeAfterStop() {
-        if (imeSwapActive || imeOriginal != null) restoreIme()
+        stopImeGuard()
+        if (imeSwapActive || imeOriginal != null ||
+            prefs.contains("ime_enabled_original")
+        ) restoreIme()
     }
+
 
     // ------------------------------------------------------- Input & keyboard
 

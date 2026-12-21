@@ -18,13 +18,18 @@ import android.view.inputmethod.EditorInfo
  * lewat Shizuku), yang muncul saat kolom teks fokus adalah keyboard
  * BlackBerry yang sama, di area bawah yang sama.
  *
- * Memakai [KeyboardView] yang sama persis dengan panel: alt/shift/caps/
- * sym/tekan lama. Ketikan masuk lewat InputConnection editor tujuan
- * (commitText/deleteSurroundingText/performEditorAction), bukan injeksi.
+ * Ketikan panel bawah overlay masuk lewat InputConnection editor tujuan
+ * (commitText/deleteSurroundingText/performEditorAction), bukan injeksi,
+ * satu jalur anti-dobel lewat [ImeBridge].
+ *
+ * Jendela IME ini SENGAJA kosong/tidak ditampilkan: yang terlihat dan
+ * disentuh pengguna adalah panel keyboard BlackBerry + trackpad di
+ * jendela overlay aksesibilitas. Bila IME menggambar KeyboardView lagi
+ * di dalam virtual display, akan ada keyboard dobel menutupi konten
+ * (persis masalah Gboard di bukti uji v2.8.1).
  */
 class BlackBerryInputMethodService : InputMethodService() {
 
-    private var keyboard: KeyboardView? = null
     private var editorInfo: EditorInfo? = null
 
     private val panelHandler = object : ImeBridge.PanelHandler {
@@ -34,34 +39,36 @@ class BlackBerryInputMethodService : InputMethodService() {
         override fun onEnter(): Boolean = enter()
     }
 
-    override fun onCreateInputView(): View {
-        val kb = KeyboardView(this)
-        kb.listener = object : KeyboardView.Listener {
-            override fun onChar(c: Char) { commit(c.toString()) }
-            override fun onBackspace() { deleteBackward() }
-            override fun onEnter() { enter() }
-            override fun onSpace() { commit(" ") }
-        }
-        // Tinggi diselaraskan panel keyboard bawah agar tidak melompat.
-        val height = ImeBridge.panelHeightPx.takeIf { it > 0 }
-            ?: (resources.displayMetrics.heightPixels * 33 / 100)
-        kb.layoutParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, height,
+    /** View kosong 1px: panel overlay yang jadi keyboard terlihat. */
+    override fun onCreateInputView(): View = View(this).apply {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 1,
         )
-        keyboard = kb
-        return kb
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false
 
-    override fun onEvaluateInputViewShown(): Boolean = true
+    /** Jangan tampilkan jendela IME; panel BlackBerry overlay yang tampil. */
+    override fun onEvaluateInputViewShown(): Boolean = false
+
+    override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(info, restarting)
+        editorInfo = info
+        ImeBridge.imeConnected = true
+        ImeBridge.handler = panelHandler
+    }
+
+    override fun onFinishInput() {
+        ImeBridge.imeConnected = false
+        if (ImeBridge.handler === panelHandler) ImeBridge.handler = null
+        super.onFinishInput()
+    }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         editorInfo = info
         ImeBridge.imeConnected = true
         ImeBridge.handler = panelHandler
-        configureForInputType(info)
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -86,20 +93,6 @@ class BlackBerryInputMethodService : InputMethodService() {
         ImeBridge.imeConnected = false
         if (ImeBridge.handler === panelHandler) ImeBridge.handler = null
         super.onDestroy()
-    }
-
-    /** Sesuaikan lapisan awal dengan tipe kolom: angka/telepon -> alt-lock. */
-    private fun configureForInputType(info: EditorInfo?) {
-        val kb = keyboard ?: return
-        val type = info?.inputType ?: InputType.TYPE_CLASS_TEXT
-        when (type and InputType.TYPE_MASK_CLASS) {
-            InputType.TYPE_CLASS_NUMBER,
-            InputType.TYPE_CLASS_PHONE,
-            InputType.TYPE_CLASS_DATETIME -> kb.setAltLockMode(true)
-            else -> kb.setAltLockMode(false)
-        }
-        // Password/email/teks biasa: layout huruf normal, commit apa adanya
-        // (tanpa autocorrect/kamus, seperti keyboard fisik BlackBerry).
     }
 
     private fun commit(text: String): Boolean {

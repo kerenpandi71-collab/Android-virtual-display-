@@ -80,4 +80,17 @@ interface IPrivilegedService {
      * overlay_display_devices dipulihkan ke nilai asli).
      */
     String createOverlayDisplay(in Surface surface, int width, int height, int dpi) = 14;
+
+    /**
+     * Jadikan IME [component] default lewat refleksi IInputMethodManager
+     * dari proses privileged (uid shell). Hasil "ok:<metode>" / "error:<alasan>".
+     */
+    String setInputMethodPrivileged(String component) = 15;
+
+    /**
+     * Sembunyikan jendela IME yang sedang tampil lewat refleksi
+     * IInputMethodManager.hideSoftInput dari proses privileged.
+     * Hasil "ok:<metode>" / "error:<alasan>".
+     */
+    String hideSoftInputPrivileged() = 16;
 }
