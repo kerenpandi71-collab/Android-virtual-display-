@@ -410,7 +410,9 @@ class MainActivity : Activity() {
                 "${ResolutionSettings.MIN_DPI}–${ResolutionSettings.MAX_DPI}. " +
                 "Aspek yang beda dari area tampilan ditampilkan letterbox " +
                 "(bar hitam, gambar tidak gepeng) dan sentuhan/kursor " +
-                "tetap akurat. Resolusi sangat tinggi bisa terasa berat " +
+                "tetap akurat. Makin besar dari area tampil (lebar 720px " +
+                "di mode BlackBerry), makin berat GPU menggambarnya — " +
+                "untuk rasa paling mulus pakai \"Sesuai layar\" (1:1). " +
                 "di Redmi 12C. DPI custom ini yang dipakai saat Custom " +
                 "dipilih; chip DPI di bawah untuk preset lain.",
         ))
@@ -759,7 +761,8 @@ class MainActivity : Activity() {
         content.addView(guideText(
             "Pilihan di bagian ini berlaku mulai sesi berikutnya " +
                 "(mode tampilan juga bisa diganti dari bar navigasi overlay). " +
-                "\"Sesuai layar\" (default) persis mengikuti area tampilan; " +
+                "\"Sesuai layar\" (default) persis mengikuti area tampilan " +
+                "dan PALING MULUS (buffer 1:1 tanpa scaling GPU); " +
                 "preset/Custom yang aspeknya beda ditampilkan letterbox " +
                 "proporsional, tidak gepeng.",
         ))

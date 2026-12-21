@@ -34,8 +34,13 @@ object ShizukuShell {
     private val inputExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "privileged-input").apply {
             priority = Thread.MAX_PRIORITY - 1
+            inputThreadId = id.toInt()
         }
     }
+    /** ID thread input (untuk sesi ADPF); -1 sebelum thread pertama jalan. */
+    @Volatile var inputThreadId: Int = -1
+        private set
+
     @Volatile private var service: IPrivilegedService? = null
     @Volatile private var binding = false
     private var args: Shizuku.UserServiceArgs? = null
@@ -120,6 +125,7 @@ object ShizukuShell {
      */
     fun createOverlayDisplay(
         surface: Surface, width: Int, height: Int, dpi: Int,
+        mirrorWidth: Int, mirrorHeight: Int,
         onResult: (String) -> Unit,
     ) {
         val current = service
@@ -129,7 +135,9 @@ object ShizukuShell {
         }
         executor.execute {
             val result = try {
-                current.createOverlayDisplay(surface, width, height, dpi)
+                current.createOverlayDisplay(
+                    surface, width, height, dpi, mirrorWidth, mirrorHeight,
+                )
             } catch (e: Exception) {
                 "error:${e.javaClass.simpleName}: ${e.message}"
             }

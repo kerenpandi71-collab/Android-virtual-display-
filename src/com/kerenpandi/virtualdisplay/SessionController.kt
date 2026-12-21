@@ -132,6 +132,15 @@ class SessionController(
     private var pendingOpenDrawer = false
     private var currentWidth = 720
     private var currentHeight = 1040
+    /** Ukuran buffer mirror = area tampil (scaling GPU sekali). */
+    private var mirrorWidth = 0
+    private var mirrorHeight = 0
+    private var keyboardViewRef: KeyboardView? = null
+    private var trackpadViewRef: TrackpadView? = null
+    // Sesi ADPF (API 31+): sinyal ke scheduler bahwa thread UI+input
+    // sensitif frame 60Hz selama VD hidup. Null bila tidak tersedia.
+    private var perfHintSession: android.os.PerformanceHintManager.Session? = null
+    private var adpfStatus = "belum dimulai"
     private val handler = Handler(Looper.getMainLooper())
 
     // View dinamis
@@ -369,6 +378,15 @@ class SessionController(
                 PerfStats.recordFrame(
                     (frameTimeNanos - lastFrameTimeNanos) / 1_000_000L,
                 )
+                // Interval frame terukur sebagai sinyal ADPF: frame
+                // molor (>16,7ms) memberi tahu scheduler menaikkan
+                // clock thread UI/input; frame stabil menahannya.
+                try {
+                    perfHintSession?.reportActualWorkDuration(
+                        (frameTimeNanos - lastFrameTimeNanos)
+                            .coerceIn(1_000_000L, 100_000_000L),
+                    )
+                } catch (e: Throwable) { }
             }
             lastFrameTimeNanos = frameTimeNanos
             val now = SystemClock.uptimeMillis()
@@ -563,6 +581,7 @@ class SessionController(
                 if (bottom - topPx > 0) ImeBridge.panelHeightPx = bottom - topPx
             }
         }
+        keyboardViewRef = keyboard
         root.addView(keyboard)
         root.addView(buildTrackpadArea())
         rootView = root
@@ -642,6 +661,7 @@ class SessionController(
             )
             listener = trackpadListener
         }
+        trackpadViewRef = trackpad
         container.addView(trackpad)
 
         val arrowRow = LinearLayout(context).apply {
@@ -1011,9 +1031,9 @@ class SessionController(
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(
-                if (fullscreen) Color.argb(215, 11, 12, 14) else C.panel,
-            )
+            // Opak selalu: bar tembus pandang di atas VD memaksa
+            // blending alpha GPU tiap frame tanpa manfaat visual.
+            setBackgroundColor(C.panel)
             setPadding(dp(8), 0, dp(8), 0)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
@@ -1136,15 +1156,57 @@ class SessionController(
 
     /** Vote 60Hz fixed-source untuk surface host bila API tersedia. */
     private fun voteHostFrameRate(surface: Surface) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                surface.setFrameRate(
+        try {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> surface.setFrameRate(
+                    60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> surface.setFrameRate(
                     60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                 )
-            } catch (e: Throwable) {
-                // Vote frame rate opsional; panel tetap 60Hz.
             }
+        } catch (e: Throwable) {
+            // Vote frame rate opsional; panel tetap 60Hz.
         }
+    }
+
+    /**
+     * Sesi ADPF: daftarkan thread UI (+ thread input bila sudah jalan)
+     * sebagai sensitif frame 16,7ms selama VD hidup, laporkan interval
+     * frame terukur dari sampling Choreographer. Fallback diam di
+     * API < 31 / ROM tanpa dukungan.
+     */
+    private fun startPerfHintSession() {
+        if (perfHintSession != null) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            adpfStatus = "tidak tersedia (API < 31)"
+            return
+        }
+        try {
+            val manager = context.getSystemService(
+                android.os.PerformanceHintManager::class.java,
+            ) ?: run { adpfStatus = "layanan tidak ada"; return }
+            val tids = mutableListOf(android.os.Process.myTid())
+            if (ShizukuShell.inputThreadId > 0) tids.add(ShizukuShell.inputThreadId)
+            perfHintSession = manager.createHintSession(
+                tids.toIntArray(), 16_666_667L,
+            )
+            adpfStatus = if (perfHintSession != null) {
+                "aktif (target 16,7ms, ${tids.size} thread)"
+            } else {
+                "ditolak sistem"
+            }
+        } catch (e: Throwable) {
+            perfHintSession = null
+            adpfStatus = "gagal: ${e.javaClass.simpleName}"
+        }
+    }
+
+    private fun stopPerfHintSession() {
+        try { perfHintSession?.close() } catch (e: Throwable) { }
+        perfHintSession = null
+        if (adpfStatus.startsWith("aktif")) adpfStatus = "berhenti (sesi selesai)"
     }
 
     /**
@@ -1443,14 +1505,24 @@ class SessionController(
         val (width, height) = effectiveResolution()
         val dpi = effectiveDpi()
         // Letterbox dulu (SurfaceView sebesar rect konten proporsional),
-        // baru buffer VD persis ukuran terpilih: gambar tidak gepeng.
+        // gambar tidak gepeng. Buffer MIRROR dibuat sebesar rect tampil
+        // itu, bukan sebesar VD: SurfaceFlinger menskala sekali saat
+        // mirror, layer SurfaceView lalu tampil 1:1. Custom lebih
+        // besar dari area tampil (mis. 960x1080 di area 720px) tidak
+        // lagi kena scaling GPU ganda tiap frame.
         applySurfaceLayout()
-        surfaceView.holder.setFixedSize(width, height)
+        val rect = contentRect()
+        mirrorWidth = rect.width.toInt().coerceAtLeast(1)
+        mirrorHeight = rect.height.toInt().coerceAtLeast(1)
+        surfaceView.holder.setFixedSize(mirrorWidth, mirrorHeight)
         log(
             "Membuat overlay display ala Dextop ($width\u00d7$height @ $dpi dpi, " +
+                "buffer mirror ${mirrorWidth}\u00d7$mirrorHeight, " +
                 "resolusi terpilih: ${resolutionLabel()})\u2026",
         )
-        ShizukuShell.createOverlayDisplay(host, width, height, dpi) { result ->
+        ShizukuShell.createOverlayDisplay(
+            host, width, height, dpi, mirrorWidth, mirrorHeight,
+        ) { result ->
             handler.post {
                 if (result.startsWith("ok:")) overlayError = null
                 handlePrivilegedResult(gen, result, width, height, dpi)
@@ -1495,6 +1567,7 @@ class SessionController(
 
     private fun onDisplayCreated(gen: Int) {
         creatingDisplay = false
+        startPerfHintSession()
         val openDrawer = pendingOpenDrawer
         pendingOpenDrawer = false
         val shouldLaunch = autoLaunchHome
@@ -1569,6 +1642,7 @@ class SessionController(
     }
 
     private fun releaseDisplayOnly() {
+        stopPerfHintSession()
         displayGeneration++
         creatingDisplay = false
         if (privilegedDisplay) ShizukuShell.releaseVirtualDisplay()
@@ -1657,6 +1731,7 @@ class SessionController(
                 "Kepadatan: ${effectiveDpi()} dpi\n" +
                 "FPS UI utama (sampling Choreographer): $uiFps (panel maks 60Hz)\n" +
                 "Performa: ${PerfStats.summary()}\n" +
+                gpuDiagnosticsLine(width, height) +
                 "Input langsung async: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}" +
                 " ($inputDiagnostic)\n" +
                 "Scroll tombol arah: ${ScrollSettings.cached(prefs).summary()}\n" +
@@ -1691,6 +1766,39 @@ class SessionController(
                 "\u25cf  Overlay aksesibilitas \u2014 tombol Keluar untuk berhenti."
         }
         refreshMode()
+    }
+
+    /**
+     * Status akselerasi GPU yang bisa diverifikasi pengguna: jendela
+     * overlay HW-accelerated, layer view sesi, jalur gambar VD, dan
+     * skala buffer mirror vs VD. Nilai dibaca dari view hidup, bukan
+     * dikarang; layer NONE di jendela HW berarti digambar kanvas GPU
+     * jendela (tanpa buffer offscreen tambahan).
+     */
+    private fun gpuDiagnosticsLine(vdW: Int, vdH: Int): String {
+        fun layerName(view: View?): String = when (view?.layerType) {
+            View.LAYER_TYPE_HARDWARE -> "HW-layer"
+            View.LAYER_TYPE_SOFTWARE -> "SOFTWARE"
+            View.LAYER_TYPE_NONE -> "GPU-kanvas"
+            else -> "-"
+        }
+        val windowHw = rootView?.isHardwareAccelerated
+        val scale = if (mirrorWidth > 0 && vdW > 0) {
+            String.format(
+                Locale.US, "%.2fx", mirrorWidth.toFloat() / vdW,
+            )
+        } else {
+            "-"
+        }
+        return "GPU: jendela overlay HW-accelerated=" +
+            (when (windowHw) { true -> "YA"; false -> "TIDAK"; null -> "belum tampil" }) +
+            ", SurfaceView opaque 1:1, kursor=${layerName(cursorView)}, " +
+            "keyboard=${layerName(keyboardViewRef)}, " +
+            "trackpad=${layerName(trackpadViewRef)}\n" +
+            "Jalur gambar: overlay display $vdW\u00d7$vdH -> mirror " +
+            "${if (mirrorWidth > 0) "$mirrorWidth\u00d7$mirrorHeight" else "-"} " +
+            "(skala $scale, scaling sekali) -> SurfaceView; " +
+            "ADPF: $adpfStatus\n"
     }
 
     private fun typingToDisplay(): Boolean = displayId >= 0 && ShizukuShell.isReady()
@@ -2319,7 +2427,19 @@ class SessionController(
                 }
             },
         )
-        if (index >= methods.size) {
+        // Metode yang TERBUKTI berhasil di HP ini dicoba DULU: log
+        // pengguna membuktikan cmd/ime selalu ditolak HyperOS-nya
+        // (exit 255) dan secure settings selalu berhasil, jadi
+        // mengulang dua metode gagal tiap sesi hanya membuang
+        // ±1 detik + proses shell. Bila metode cache gagal, tangga
+        // penuh tetap dicoba sesudahnya.
+        val cachedMethod = prefs.getString("ime_method_ok", null)
+        val orderedMethods = if (cachedMethod == null) {
+            methods
+        } else {
+            methods.sortedByDescending { it.first == cachedMethod }
+        }
+        if (index >= orderedMethods.size) {
             // Semua metode ditolak: jujur di log+status, penjaga IME +
             // penekanan fallback + panduan aktivasi sekali oleh pengguna.
             imeVerifiedOurs = false
@@ -2340,7 +2460,7 @@ class SessionController(
             refreshInfo()
             return
         }
-        val (label, action) = methods[index]
+        val (label, action) = orderedMethods[index]
         action {
             // Beri sistem waktu menerapkan, lalu verifikasi baca-balik.
             handler.postDelayed({
@@ -2349,6 +2469,8 @@ class SessionController(
                     imeVerifiedOurs = true
                     imeSwapInProgress = false
                     imeMethod = label
+                    // Ingat metode ini untuk sesi berikutnya.
+                    prefs.edit().putString("ime_method_ok", label).apply()
                     imeStatus = "aktif sementara via $label; IME asli " +
                         "(${imeOriginal ?: "-"}) dipulihkan saat VD berhenti"
                     log("IME BlackBerry aktif sementara via $label. " +

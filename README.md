@@ -100,13 +100,30 @@ keyboard, diagnostik, tentang). Logika sesi ada di
   memori, log diagnosis ditulis di thread latar, sampling frame UI
   berkala (bukan callback vsync + refresh diagnostik tiap detik),
   penjaga IME melonggar saat IME BlackBerry terverifikasi aktif,
-  kursor digambar hardware layer, keyboard/trackpad tanpa alokasi dan
+  kursor digambar kanvas GPU jendela HW (tanpa software layer),
+  keyboard/trackpad tanpa alokasi dan
   parsing warna per frame. Diagnostik Pengaturan menampilkan statistik
   performa jujur: jumlah/laju event input, rata-rata+maks durasi
   submit AIDL, FPS frame UI hasil sampling, frame jank dan terburuk.
   Panel tetap maks 60Hz dan aplikasi di dalam VD menentukan FPS-nya
   sendiri.
   Resolusi sangat tinggi diberi peringatan bisa berat di Redmi 12C.
+- **Akselerasi GPU + jalur gambar** (v2.9.1): semua permukaan sesi
+  hardware-accelerated (manifest, jendela overlay
+  `FLAG_HARDWARE_ACCELERATED` + format opak, SurfaceView opak, tanpa
+  software layer/blur di jalur sesi, bar navigasi Fullscreen opak).
+  Buffer mirror dibuat **sebesar area tampil**, bukan sebesar VD,
+  sehingga Custom yang lebih besar dari area tampil (mis. 960×1080 di
+  area 720px) hanya kena scaling GPU **sekali** saat mirror, bukan
+  scaling ganda tiap frame; preset *Sesuai layar* tetap 1:1 tanpa
+  scaling dan paling mulus. Vote frame rate 60Hz fixed-source
+  (strategi seamless API 31+), sesi ADPF PerformanceHint (API 31+,
+  fallback diam) selama VD hidup, dan metode IME yang terbukti
+  berhasil di HP pengguna diingat persisten agar sesi berikutnya
+  tidak mengulang metode yang selalu ditolak HyperOS. Diagnostik
+  menampilkan status GPU/jalur gambar/skala buffer yang bisa
+  diverifikasi. Mirror tetap wajib karena overlay display sistem
+  tidak punya output fisik; yang dihilangkan adalah scaling kedua.
 - **Home bawaan Android (default v2.4):** kandidat secondary home
   dideteksi di perangkat (query `MAIN`+`SECONDARY_HOME`+`DEFAULT`,
   package sendiri disaring, `com.miui.home` diutamakan lalu launcher

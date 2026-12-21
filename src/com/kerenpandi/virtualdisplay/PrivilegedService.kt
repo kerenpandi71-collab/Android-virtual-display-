@@ -83,6 +83,7 @@ class PrivilegedService : IPrivilegedService.Stub {
 
     override fun createOverlayDisplay(
         surface: Surface, width: Int, height: Int, dpi: Int,
+        mirrorWidth: Int, mirrorHeight: Int,
     ): String {
         val context = appContext
             ?: return "error:Context proses privileged tidak tersedia"
@@ -129,7 +130,7 @@ class PrivilegedService : IPrivilegedService.Stub {
         Log.i(TAG, "Overlay display #${found.displayId} '${found.name}' spek=$usedSpec")
 
         val mirror = try {
-            startMirror(surface, found.displayId, width, height)
+            startMirror(surface, found.displayId, width, height, mirrorWidth, mirrorHeight)
         } catch (e: Throwable) {
             val cause = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
             Log.w(TAG, "Mirror overlay gagal: ${cause.javaClass.simpleName}: ${cause.message}")
@@ -171,7 +172,18 @@ class PrivilegedService : IPrivilegedService.Stub {
      * mirror bawaan DisplayManager (displayIdToMirror). Selain itu / bila
      * gagal: display SurfaceControl yang menampilkan layer stack overlay.
      */
-    private fun startMirror(surface: Surface, displayId: Int, width: Int, height: Int): String {
+    private fun startMirror(
+        surface: Surface, displayId: Int, width: Int, height: Int,
+        mirrorWidth: Int, mirrorHeight: Int,
+    ): String {
+        // Buffer mirror = ukuran area tampil, BUKAN ukuran VD: bila VD
+        // custom lebih besar dari area tampil (mis. 960x1080 di area
+        // 720px), SurfaceFlinger menskala sekali ke buffer mirror ini
+        // lalu layer SurfaceView tampil 1:1. Sebelumnya buffer mirror
+        // sebesar VD lalu diskala lagi ke view = scaling GPU ganda
+        // tiap frame di GPU kelas Redmi 12C.
+        val mw = mirrorWidth.coerceAtLeast(1)
+        val mh = mirrorHeight.coerceAtLeast(1)
         var firstError: Throwable? = null
         val order = if (Build.VERSION.SDK_INT >= 34) listOf("dm", "sc") else listOf("sc", "dm")
         for (way in order) {
@@ -183,12 +195,12 @@ class PrivilegedService : IPrivilegedService.Stub {
                         Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
                         Surface::class.java,
                     )
-                    val vd = method.invoke(null, "$NAME Mirror", width, height, displayId, surface)
+                    val vd = method.invoke(null, "$NAME Mirror", mw, mh, displayId, surface)
                         as? VirtualDisplay ?: throw IllegalStateException("mirror VD null")
                     mirrorDisplay = vd
                     return "mirror-displaymanager"
                 } else {
-                    mirrorToken = createSurfaceControlMirror(surface, displayId, width, height)
+                    mirrorToken = createSurfaceControlMirror(surface, displayId, width, height, mw, mh)
                     return "mirror-surfacecontrol"
                 }
             } catch (e: Throwable) {
@@ -201,6 +213,7 @@ class PrivilegedService : IPrivilegedService.Stub {
 
     private fun createSurfaceControlMirror(
         surface: Surface, displayId: Int, width: Int, height: Int,
+        mirrorWidth: Int, mirrorHeight: Int,
     ): IBinder {
         val sc = Class.forName("android.view.SurfaceControl")
         val token = sc.getMethod(
@@ -214,7 +227,7 @@ class PrivilegedService : IPrivilegedService.Stub {
             sc.getMethod(
                 "setDisplayProjection", IBinder::class.java, Int::class.javaPrimitiveType,
                 Rect::class.java, Rect::class.java,
-            ).invoke(null, token, 0, Rect(0, 0, width, height), Rect(0, 0, width, height))
+            ).invoke(null, token, 0, Rect(0, 0, width, height), Rect(0, 0, mirrorWidth, mirrorHeight))
             sc.getMethod("setDisplayLayerStack", IBinder::class.java, Int::class.javaPrimitiveType)
                 .invoke(null, token, layerStack)
         } finally {

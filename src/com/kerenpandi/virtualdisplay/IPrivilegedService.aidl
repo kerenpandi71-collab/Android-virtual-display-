@@ -79,7 +79,12 @@ interface IPrivilegedService {
      * atau "error:<pesan>". Dilepas lewat releaseVirtualDisplay (setting
      * overlay_display_devices dipulihkan ke nilai asli).
      */
-    String createOverlayDisplay(in Surface surface, int width, int height, int dpi) = 14;
+    // width/height = ukuran overlay display (VD); mirrorWidth/Height =
+    // ukuran buffer mirror = persis area tampil SurfaceView, agar
+    // SurfaceFlinger menskala SEKALI saat mirror (bukan mirror sebesar
+    // VD lalu diskala lagi ke view). Untuk preset Sesuai layar keduanya sama.
+    String createOverlayDisplay(in Surface surface, int width, int height, int dpi,
+                                int mirrorWidth, int mirrorHeight) = 14;
 
     /**
      * Jadikan IME [component] default lewat refleksi IInputMethodManager
