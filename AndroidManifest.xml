@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kerenpandi.virtualdisplay"
-    android:versionCode="3"
-    android:versionName="2.0.1">
+    android:versionCode="4"
+    android:versionName="2.1.0">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -19,7 +19,7 @@
         </intent>
         <!-- Agar keberadaan aplikasi Shizuku bisa dideteksi -->
         <package android:name="moe.shizuku.privileged.api" />
-        <!-- Ikon grid home demo: aplikasi terkait yang bisa dibuka -->
+        <!-- Ikon grid secondary home: aplikasi terkait yang bisa dibuka -->
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.APP_CALENDAR" />
@@ -79,12 +79,27 @@
             android:name="moe.shizuku.client.V3_SUPPORT"
             android:value="true" />
 
-        <!-- Activity demo yang diluncurkan ke virtual display -->
+        <!--
+          Secondary home launcher: home khusus display sekunder.
+          launchMode singleTop (bukan singleTask/singleInstance) agar bisa
+          ada satu instance per display dan adaptif ukuran, sesuai syarat
+          kategori SECONDARY_HOME. Sistem hanya meluncurkannya otomatis di
+          virtual display milik sistem; di display buatan aplikasi/shell,
+          MainActivity yang meluncurkannya satu kali.
+        -->
         <activity
-            android:name=".DemoActivity"
-            android:exported="false"
-            android:launchMode="standard"
+            android:name=".SecondaryHomeActivity"
+            android:exported="true"
+            android:label="Virtual Display Home"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
             android:resizeableActivity="true"
-            android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|density" />
+            android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|density">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.SECONDARY_HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

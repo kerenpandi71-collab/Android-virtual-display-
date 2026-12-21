@@ -12,24 +12,30 @@ Shizuku itu sendiri.
 
 - **Untuk apa:** menerima binder dari server Shizuku dan meminta persetujuan
   pengguna memakai proses privileged (identitas shell uid 2000 / root).
-  Proses itu menjalankan `am start --display <id>` (meluncurkan aplikasi
-  pihak ketiga ke virtual display) dan `input -d <id> ...` (tap, swipe,
-  keyevent keyboard & navigasi).
+  Proses itu membuat VirtualDisplay *trusted* milik shell (Surface
+  pratinjau diteruskan lewat AIDL), menjalankan
+  `am start --display <id> --windowingMode 1 ...` (secondary home dan
+  aplikasi yang dibuka dari home itu, selalu fullscreen), dan
+  `input -d <id> ...` (tap, swipe, keyevent keyboard & navigasi).
+  Tidak ada izin Android baru untuk arsitektur secondary home ini:
+  `SecondaryHomeActivity` hanya deklarasi intent-filter
+  `MAIN` + `SECONDARY_HOME` + `DEFAULT` di manifest.
 - **Bentuknya:** `<uses-permission>` dari artefak resmi
   `dev.rikka.shizuku:provider`, `<provider rikka.shizuku.ShizukuProvider>`
   dengan `android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"`,
   meta-data `moe.shizuku.client.V3_SUPPORT`, dan permintaan persetujuan
   runtime lewat `Shizuku.requestPermission()` — hanya saat pengguna menekan
   tombol "Minta Izin Shizuku".
-- **Tanpa izin ini:** aplikasi tetap jalan — virtual display + home demo
-  bawaan berfungsi; peluncuran aplikasi pihak ketiga dan penerusan
-  sentuhan/ketikan tidak bisa (batasan Android, bukan pilihan kami).
+- **Tanpa izin ini:** aplikasi tetap jalan — virtual display buatan
+  aplikasi + secondary home berfungsi; display tidak trusted, membuka
+  aplikasi pihak ketiga dari home dan penerusan sentuhan/ketikan tidak
+  bisa diandalkan (batasan Android, bukan pilihan kami).
 
 ### 2. `<queries>` intent peluncur (bukan izin)
 
-- **Untuk apa:** pemilih aplikasi perlu melihat aplikasi yang punya ikon
-  peluncur (`ACTION_MAIN` + `CATEGORY_LAUNCHER`) dan keberadaan aplikasi
-  Shizuku (`moe.shizuku.privileged.api`) di Android 11+.
+- **Untuk apa:** drawer secondary home perlu melihat aplikasi yang punya
+  ikon peluncur (`ACTION_MAIN` + `CATEGORY_LAUNCHER`) dan keberadaan
+  aplikasi Shizuku (`moe.shizuku.privileged.api`) di Android 11+.
 - **Kenapa bukan `QUERY_ALL_PACKAGES`:** izin itu terlalu luas (melihat semua
   paket terinstall) dan dibatasi kebijakan Play Store. Deklarasi `<queries>`
   yang sempit sudah cukup dan tidak butuh persetujuan pengguna.
@@ -47,7 +53,7 @@ Shizuku itu sendiri.
 | `BIND_INPUT_METHOD` (jadi IME sistem) | ❌ Tidak | Keyboard adalah panel di dalam aplikasi yang mengirim keyevent ke virtual display via Shizuku. Menjadi IME sistem akan meminta pengguna mengganti keyboard default — tidak perlu dan mengganggu. |
 | `INTERNET` | ❌ Tidak | Aplikasi tidak mengakses jaringan sama sekali. (Build mengunduh Shizuku API dari Maven Central, tapi itu di mesin build, bukan di HP.) |
 | `VIBRATE` | ❌ Tidak | Haptic keyboard memakai `View.performHapticFeedback()`, yang tidak butuh izin. |
-| `RECORD_AUDIO` / kamera / lokasi / kontak / storage | ❌ Tidak | Tidak ada fitur yang membutuhkannya. Ikon grid home demo hanya meluncurkan aplikasi terkait (telepon/kamera/dll) ke display yang sama; izin aplikasi itu urusan aplikasi tersebut. |
+| `RECORD_AUDIO` / kamera / lokasi / kontak / storage | ❌ Tidak | Tidak ada fitur yang membutuhkannya. Ikon grid secondary home hanya membuka aplikasi terkait (telepon/kamera/dll) ke display yang sama; izin aplikasi itu urusan aplikasi tersebut. |
 
 ## Ringkasan untuk pengguna
 

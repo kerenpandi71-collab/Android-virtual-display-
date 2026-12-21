@@ -4,10 +4,13 @@ Aplikasi Android native (Kotlin, tanpa Flutter, tanpa root) yang membuat
 **layar virtual** (`VirtualDisplay`) langsung di dalam HP, dengan desain dua
 bagian terinspirasi Minimal OS + keyboard fisik BlackBerry:
 
-- **Atas (±63% layar):** layar virtual hitam minimalis aksen merah. Home
-  bawaannya menampilkan hari/tanggal asli bahasa Indonesia, agenda ringkas,
-  dan grid ikon garis (Catatan, Kalender, Jam, Tugas, Telepon, Pesan,
-  Kamera, Memo) yang membuka aplikasi terkait ke layar yang sama.
+- **Atas (±63% layar):** layar virtual hitam minimalis aksen merah. Di
+  dalamnya berjalan **secondary home launcher** (`SecondaryHomeActivity`,
+  kategori `SECONDARY_HOME`): hari/tanggal asli bahasa Indonesia, agenda
+  ringkas, grid ikon garis (Catatan, Kalender, Jam, Tugas, Telepon, Pesan,
+  Kamera, Memo), dan **drawer semua aplikasi** dengan pencarian. Aplikasi
+  dibuka **dari home itu** secara fullscreen — bukan diluncurkan satu-satu
+  dari aplikasi utama.
 - **Bawah (±37% termasuk bar navigasi tipis):** keyboard QWERTY gaya
   BlackBerry buatan sendiri — 4 baris tombol sculpted ber-fret, label alt,
   shift/caps lock, panel sym, tekan lama, haptic, animasi tekan halus.
@@ -18,9 +21,11 @@ bagian bawah ±37%. Resolusi layar virtual default mengikuti aspek area atas
 (lebar 720, tinggi mengikuti rasio, ±720×1042 di Redmi 12C) supaya aplikasi
 di dalamnya tidak gepeng/terpotong. Seluruh kode di repo ini orisinal.
 
-Dengan bantuan **Shizuku**, aplikasi pihak ketiga bisa diluncurkan ke layar
-virtual itu, ketikan keyboard dikirim ke aplikasi fokus di dalamnya
-(`input -d <id> keyevent/keycombination`), dan sentuhan pratinjau diteruskan.
+Dengan bantuan **Shizuku**, layar virtual dibuat oleh proses privileged
+(shell) sebagai display *trusted* yang dikenal SystemUI, aplikasi dibuka
+fullscreen dari secondary home, ketikan keyboard dikirim ke aplikasi fokus
+di dalamnya (`input -d <id> keyevent/keycombination`), dan sentuhan
+pratinjau diteruskan.
 
 ## Fitur
 
@@ -30,46 +35,62 @@ virtual itu, ketikan keyboard dikirim ke aplikasi fokus di dalamnya
   1280×720, 1920×1080, 1080×1920 (portrait), plus kepadatan
   **160 / 240 / 320 / 420 dpi** di menu Atur. Preset yang aspeknya beda
   ditampilkan letterbox tanpa gepeng.
-- **Home demo gaya Minimal OS** yang otomatis diluncurkan ke layar virtual
-  saat aplikasi dibuka — jalan **tanpa Shizuku**.
+- **Secondary home launcher gaya Minimal OS** yang diluncurkan satu kali ke
+  layar virtual saat aplikasi dibuka — jalan **tanpa Shizuku** (drawer +
+  grid tetap tampil; membuka aplikasi pihak ketiga butuh Shizuku).
 - **Keyboard BlackBerry**: shift sekali / caps lock (tekan dua kali),
   lapisan alt (angka/simbol tercetak di tombol, tekan dua kali untuk kunci),
   tombol 123, panel sym, tekan lama untuk karakter alt, gelembung pratinjau
   karakter, haptic feedback. Tanpa Shizuku, ketikan masuk **kolom uji lokal**
   (kartu putih) dengan indikator mode yang jelas.
-- **Pemilih aplikasi terinstall** (yang punya ikon peluncur, ada pencarian).
+- **Drawer semua aplikasi** di dalam secondary home (ikon + label,
+  pencarian yang bisa diketik dengan keyboard BlackBerry di bawah).
 - **Integrasi Shizuku API 13.1.5** (resmi, dari Maven Central):
   - Kartu status: *belum terinstall / belum jalan / izin belum diberikan /
     menghubungkan / siap*, tombol minta izin, tombol buka aplikasi Shizuku,
     dan panduan singkat menyalakan Shizuku.
-  - Proses privileged (`UserService` + AIDL) menjalankan
-    `am start --display <displayId> -n <komponen>` untuk meluncurkan aplikasi
-    pihak ketiga ke virtual display. Output/error perintah ditampilkan apa
-    adanya di catatan aplikasi.
+  - Proses privileged (`UserService` + AIDL) **membuat VirtualDisplay
+    trusted milik shell** (Surface pratinjau diteruskan lewat AIDL), lalu
+    menjalankan `am start --display <displayId> --windowingMode 1 ...`
+    untuk secondary home dan aplikasi yang dibuka dari home itu — selalu
+    fullscreen, tidak pernah freeform. Output/error perintah ditampilkan
+    apa adanya di catatan aplikasi.
   - Ketikan keyboard dikirim sebagai `input -d <displayId> keyevent` dan
     `keycombination` (shift) per tombol, antre berurutan agar tidak tertukar.
   - Sentuhan pratinjau diteruskan sebagai `input -d <displayId> tap/swipe`:
     tap, swipe, dan tekan-lama (swipe diam 600 ms), dengan pemetaan koordinat
     pratinjau → koordinat display.
-  - Tombol navigasi **Back / Home / Recents** di bar tipis antara layar dan
-    keyboard, lewat `input -d <displayId> keyevent`.
-- **Fallback tanpa Shizuku**: aplikasi tidak crash; virtual display + demo
-  tetap jalan, peluncuran aplikasi pihak ketiga dicoba langsung dan kegagalan
-  dilaporkan jujur di UI.
+  - Tombol navigasi **Back / Recents** lewat `input -d <displayId> keyevent`;
+    **Home** memfokuskan kembali secondary home di layar virtual (bukan
+    keyevent Home sistem).
+- **Fallback tanpa Shizuku**: aplikasi tidak crash; virtual display buatan
+  aplikasi + secondary home tetap jalan, membuka aplikasi pihak ketiga
+  dicoba langsung dan kegagalan dilaporkan jujur di UI.
 - UI hitam minimalis aksen merah gaya Minimal OS, fullscreen immersive, bahasa Indonesia.
 - **Izin sangat sempit**: hanya persetujuan Shizuku + `<queries>` intent peluncur.
   Analisis lengkap izin yang dipakai/tidak dipakai ada di [docs/PERMISSIONS.md](docs/PERMISSIONS.md).
 
 ## Cara kerja singkat
 
-1. Aplikasi membuat `VirtualDisplay` publik dengan permukaan render dari
-   `TextureView` pratinjau. Android memperlakukannya seperti monitor kedua
-   dengan resolusi/DPI sendiri.
-2. Activity diluncurkan ke display itu dengan
-   `ActivityOptions.setLaunchDisplayId(...)` (demo) atau perintah shell
-   privileged `am start --display ...` (aplikasi pihak ketiga, via Shizuku).
-3. Sentuhan pada pratinjau dipetakan ke koordinat display lalu dikirim sebagai
-   perintah `input -d ...` dari proses privileged Shizuku.
+1. Bila Shizuku siap, proses privileged-nya membuat `VirtualDisplay`
+   *trusted* milik shell dengan permukaan render dari `TextureView`
+   pratinjau. Display trusted dikenal SystemUI (WM Shell), sehingga
+   dekorasi jendela tidak menabrak `Display` null seperti crash
+   `CaptionWindowDecoration` di HyperOS pada v2.0.1 (display buatan
+   aplikasi tidak trusted + task freeform). Tanpa Shizuku, display dibuat
+   aplikasi biasa sebagai fallback.
+2. `SecondaryHomeActivity` (kategori `SECONDARY_HOME`, `singleTop`,
+   adaptif ukuran) diluncurkan **satu kali** ke display itu, selalu
+   fullscreen (`--windowingMode 1`). Catatan: sistem hanya meluncurkan
+   secondary home secara otomatis di virtual display **milik sistem**;
+   di display ini aplikasi utama yang meluncurkannya.
+3. Aplikasi lain dibuka dari grid/drawer secondary home, juga selalu
+   fullscreen di display yang sama. Mode freeform sengaja tidak dipakai.
+   Flag `MULTIPLE_TASK`/`NEW_DOCUMENT` lama dibuang.
+4. Sentuhan pada pratinjau dipetakan ke koordinat display lalu dikirim
+   sebagai perintah `input -d ...` dari proses privileged Shizuku.
+5. Menghentikan/membuat ulang display: secondary home difokuskan dulu dan
+   diberi jeda agar transisi task selesai, baru display dilepas.
 
 ## Menyiapkan Shizuku
 
@@ -84,34 +105,42 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
    - Setelah reboot HP, Shizuku perlu dinyalakan lagi dengan cara yang sama.
 3. Buka aplikasi **Virtual Display**, lihat kartu **Shizuku**, tekan
    **Minta Izin Shizuku**, lalu setujui di dialog Shizuku.
-4. Status berubah jadi **Siap** — sekarang aplikasi pihak ketiga bisa
-   diluncurkan ke virtual display dan sentuhan pratinjau diteruskan.
+4. Status berubah jadi **Siap** — layar virtual dibuat ulang sebagai
+   display trusted, aplikasi bisa dibuka dari secondary home, dan sentuhan
+   pratinjau diteruskan.
 
 ## Cara pakai
 
-1. Buka aplikasi — layar virtual dibuat otomatis dan home demo muncul di
-   bagian atas.
+1. Buka aplikasi — layar virtual dibuat otomatis dan secondary home muncul
+   di bagian atas.
 2. Nyalakan Shizuku + beri izin (menu **Atur**) agar ketikan dan aplikasi
    pihak ketiga bisa masuk ke layar virtual. Indikator di bar navigasi
    menunjukkan mode: **● VD aktif** atau **● Uji lokal**.
 3. Ketik dengan keyboard BlackBerry di bawah; tap/swipe langsung di area
-   layar virtual; navigasi Back/Home/Recents ada di bar tipis.
-4. Tombol **Aplikasi** untuk meluncurkan aplikasi lain ke layar virtual.
+   layar virtual; navigasi Back/Home/Recents ada di bar tipis (Home kembali
+   ke secondary home).
+4. Tombol **Aplikasi** membuka drawer semua aplikasi **di dalam secondary
+   home**; pilih aplikasi di sana untuk membukanya fullscreen.
 5. Menu **Atur** untuk preset resolusi/DPI, status Shizuku, catatan, dan
    menghentikan layar virtual.
 
 ## Batasan (jujur)
 
-- **Belum teruji di HP fisik** pemilik repo (model 22120RN86C). Perilaku
-  virtual display, `am start --display`, dan `input -d` bisa berbeda antar
-  merek/versi Android (MIUI/HyperOS, One UI, Pixel, dll).
+- **Crash SystemUI v2.0.1** (`CaptionWindowDecoration` NPE saat transisi
+  freeform di display non-trusted) ditangani di v2.1.0 dengan display
+  trusted via Shizuku + peluncuran selalu fullscreen + secondary home.
+  Perbaikan ini **belum teruji ulang di HP fisik** pemilik repo
+  (Redmi 12C, HyperOS); perilaku bisa berbeda antar merek/versi Android.
+- Secondary home **tidak** diluncurkan sistem secara otomatis di display
+  ini (itu hanya untuk virtual display milik sistem); aplikasi utama yang
+  meluncurkannya satu kali.
 - Input diteruskan **per perintah shell**: ada jeda puluhan–ratusan
   milidetik per tap/swipe, dan drag kontinu terasa patah-patah. Ini bukan
   input injection per-frame.
 - Sebagian aplikasi menolak berjalan di display sekunder, memaksa portrait,
   atau tampil hitam (mis. aplikasi streaming ber-DRM).
-- Tombol Home/Recents yang dikirim ke display sekunder bisa berperilaku
-  berbeda di sebagian perangkat (mis. tetap memengaruhi display utama).
+- Tombol Recents yang dikirim ke display sekunder bisa berperilaku berbeda
+  di sebagian perangkat (mis. tetap memengaruhi display utama).
 - Tanpa Shizuku, meluncurkan aplikasi pihak ketiga ke virtual display
   kemungkinan besar ditolak sistem (`SecurityException`) — itu memang
   batasan Android, bukan bug aplikasi ini.
@@ -147,9 +176,9 @@ build.sh
 res/                        tema, ikon vektor
 docs/PERMISSIONS.md         analisis izin yang dipakai / tidak dipakai
 src/com/kerenpandi/virtualdisplay/
-  MainActivity.kt           layout dua bagian, VirtualDisplay, pemilih aplikasi
+  MainActivity.kt           layout dua bagian, VirtualDisplay, navigasi
   KeyboardView.kt           keyboard QWERTY gaya BlackBerry (Canvas)
-  DemoActivity.kt           home gaya Minimal OS di virtual display
+  SecondaryHomeActivity.kt  secondary home launcher + drawer aplikasi
   ShizukuShell.kt           pembantu bersama proses privileged Shizuku
   IPrivilegedService.aidl   antarmuka proses privileged Shizuku
   PrivilegedService.kt      UserService Shizuku (jalan sebagai shell)
@@ -162,7 +191,8 @@ Package: `com.kerenpandi.virtualdisplay` • minSdk 26 • targetSdk 34
 
 - Input injection yang lebih halus (bukan per perintah shell), misalnya
   lewat `IInputManager.injectInputEvent` dari proses privileged.
-- Mode freeform multi-jendela dan workspace (simpan susunan aplikasi).
+- Workspace (simpan susunan aplikasi). Mode freeform multi-jendela hanya
+  bila terbukti aman dari crash SystemUI di HyperOS.
 - Dukungan keyboard/mouse fisik dan pemetaan tombol.
 - Shortcut keyboard ala BlackBerry (tekan lama huruf = buka aplikasi).
 - Preset resolusi kustom dan rotasi display.

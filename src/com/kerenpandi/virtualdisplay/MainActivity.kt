@@ -2,17 +2,13 @@ package com.kerenpandi.virtualdisplay
 
 import android.app.Activity
 import android.app.ActivityOptions
-import android.app.AlertDialog
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.pm.ResolveInfo
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -20,8 +16,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.Editable
-import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
@@ -31,14 +25,10 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.widget.BaseAdapter
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
-import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -50,19 +40,27 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Virtual Display v2 — desain dua bagian gaya Minimal OS / BlackBerry:
+ * Virtual Display v2.1 — desain dua bagian gaya Minimal OS / BlackBerry:
  *
  * - Atas (±63% tinggi jendela): pratinjau virtual display hitam minimalis.
  *   Resolusi default mengikuti aspek area atas (lebar 720) supaya aplikasi
  *   di dalamnya tidak gepeng/terpotong di layar seperti Redmi 12C
  *   (720×1650, rasio 20,6:9). Proporsi dihitung dari ukuran jendela aktual
  *   lewat bobot layout, bukan piksel hardcode.
- * - Bar navigasi tipis: Back / Home / Recents untuk virtual display,
- *   indikator mode ketik, tombol Aplikasi dan Atur.
+ * - Di dalam layar virtual berjalan SecondaryHomeActivity (secondary home
+ *   launcher): grid + drawer semua aplikasi. Aplikasi dibuka dari home itu
+ *   secara fullscreen, bukan diluncurkan satu-satu dari sini. MainActivity
+ *   hanya membuat display, pratinjau, keyboard, navigasi, dan pengaturan.
+ * - Bar navigasi tipis: Back / Home (kembali ke secondary home) / Recents,
+ *   indikator mode ketik, tombol Aplikasi (drawer di home) dan Atur.
  * - Bawah (±31% + bar navigasi tipis, total ±37%): keyboard QWERTY gaya BlackBerry buatan sendiri
  *   ([KeyboardView]). Ketikan dikirim ke aplikasi fokus di virtual display
  *   via Shizuku (`input -d <id> keyevent/keycombination`); bila Shizuku
  *   belum siap, ketikan masuk kolom uji lokal.
+ *
+ * Display dibuat lewat proses privileged Shizuku bila siap (trusted,
+ * dikenal SystemUI — mencegah crash CaptionWindowDecoration HyperOS),
+ * dengan fallback display buatan aplikasi tanpa Shizuku.
  *
  * Izin: hanya persetujuan Shizuku + <queries> sempit. Lihat
  * docs/PERMISSIONS.md untuk analisis lengkapnya.
@@ -95,10 +93,23 @@ class MainActivity : Activity() {
     private var selectedDpi = 1 // 320 dpi: lebar 720px ≈ 360dp seperti HP
 
     private lateinit var displayManager: DisplayManager
+    /** Display buatan aplikasi (fallback tanpa Shizuku). */
     private var virtualDisplay: VirtualDisplay? = null
+    /** ID display aktif, dari jalur privileged maupun fallback. -1 = mati. */
+    private var displayId: Int = -1
+    /** true bila display dibuat proses privileged Shizuku (trusted/shell). */
+    private var privilegedDisplay = false
+    private var displayFlags: Int = 0
+    private var displayStrategy: String = "-"
+    private var creatingDisplay = false
+    private var stoppingDisplay = false
+    private var privilegedUpgradeFailed = false
+    /** Token generasi: membatalkan callback pembuatan/peluncuran basi. */
+    private var displayGeneration = 0
     private var surface: Surface? = null
     private var wantRunning = true // otomatis buat display saat aplikasi dibuka
-    private var autoLaunchDemo = true
+    private var autoLaunchHome = true
+    private var pendingOpenDrawer = false
     private var currentWidth = 720
     private var currentHeight = 1040
     private var lastTouchToastAt = 0L
@@ -353,7 +364,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(26) }
         }
         row.addView(pillButton("Buat Layar Virtual", primary = true) {
-            autoLaunchDemo = true
+            autoLaunchHome = true
             startVirtualDisplay()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(6) }
@@ -415,7 +426,7 @@ class MainActivity : Activity() {
                 setOnClickListener { onClick() }
             }
         bar.addView(navButton("‹") { sendKeyEvent(4, "Back") })
-        bar.addView(navButton("○") { sendKeyEvent(3, "Home") })
+        bar.addView(navButton("○") { goSecondaryHome(openDrawer = false) })
         bar.addView(navButton("▢") { sendKeyEvent(187, "Recents") })
         modeText = text("Mode uji lokal", 12f, C.textDim, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -427,7 +438,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             isClickable = true
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            setOnClickListener { showAppPicker() }
+            setOnClickListener { goSecondaryHome(openDrawer = true) }
         })
         bar.addView(text("Atur", 13.5f, C.red, bold = true).apply {
             gravity = Gravity.CENTER
@@ -484,8 +495,8 @@ class MainActivity : Activity() {
         // Layar virtual
         content.addView(sectionTitle("Layar virtual"))
         toggleButton = pillButton("Buat Layar Virtual", primary = true) {
-            if (virtualDisplay == null) {
-                autoLaunchDemo = true
+            if (displayId < 0) {
+                autoLaunchHome = true
                 startVirtualDisplay()
             } else {
                 stopVirtualDisplay()
@@ -502,10 +513,10 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(10) }
         }
-        actionRow.addView(pillButton("Home Demo") { launchDemo() }.apply {
+        actionRow.addView(pillButton("Secondary Home") { goSecondaryHome(openDrawer = false) }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginEnd = dp(6) }
         })
-        actionRow.addView(pillButton("Pilih Aplikasi…") { showAppPicker() }.apply {
+        actionRow.addView(pillButton("Semua Aplikasi") { goSecondaryHome(openDrawer = true) }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginStart = dp(6) }
         })
         content.addView(actionRow)
@@ -514,7 +525,7 @@ class MainActivity : Activity() {
         content.addView(chipRow(presets.map { it.label }, presetChips) { index ->
             selectedPreset = index
             refreshChips()
-            if (virtualDisplay != null) {
+            if (displayId >= 0) {
                 log("Preset diganti — membuat ulang layar virtual.")
                 recreateVirtualDisplay()
             }
@@ -524,7 +535,7 @@ class MainActivity : Activity() {
         content.addView(chipRow(dpiOptions.map { "$it dpi" }, dpiChips) { index ->
             selectedDpi = index
             refreshChips()
-            if (virtualDisplay != null) {
+            if (displayId >= 0) {
                 log("DPI diganti ke ${dpiOptions[index]} — membuat ulang layar virtual.")
                 recreateVirtualDisplay()
             }
@@ -543,7 +554,8 @@ class MainActivity : Activity() {
             "• Ketikan & sentuhan diteruskan per perintah shell Shizuku: ada jeda " +
                 "puluhan–ratusan milidetik per tombol, drag kontinu terasa patah-patah.\n" +
                 "• Sebagian aplikasi menolak display sekunder atau tampil hitam (DRM).\n" +
-                "• Belum teruji di HP fisik; perilaku tiap merek Android bisa beda.\n" +
+                "• Aplikasi dibuka fullscreen dari secondary home di layar virtual; " +
+                "mode freeform sengaja dihindari (membuat SystemUI HyperOS crash).\n" +
                 "• Satu-satunya izin yang diminta aplikasi ini adalah persetujuan Shizuku.",
             13.5f, C.textDim,
         ).apply { setLineSpacing(0f, 1.45f) })
@@ -554,7 +566,7 @@ class MainActivity : Activity() {
         }
         content.addView(logText)
         content.addView(text(
-            "Virtual Display v2.0 • Kotlin native • tanpa root",
+            "Virtual Display v2.1 • secondary home launcher • tanpa root",
             12f, C.textDim,
         ).apply {
             gravity = Gravity.CENTER
@@ -632,13 +644,13 @@ class MainActivity : Activity() {
 
     private val surfaceListener = object : TextureView.SurfaceTextureListener {
         override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-            if (wantRunning && virtualDisplay == null) createVirtualDisplay(st)
+            if (wantRunning && displayId < 0 && !creatingDisplay) createVirtualDisplay(st)
         }
         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
             updatePreviewTransform()
         }
         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-            if (virtualDisplay != null) {
+            if (displayId >= 0 || creatingDisplay) {
                 log("Permukaan pratinjau dihancurkan sistem, layar virtual dihentikan.")
                 stopVirtualDisplay(silent = true)
             }
@@ -671,33 +683,130 @@ class MainActivity : Activity() {
 
     private fun recreateVirtualDisplay() {
         val st = textureView.surfaceTexture ?: return
-        releaseDisplayOnly()
-        createVirtualDisplay(st)
+        if (displayId >= 0 && ShizukuShell.isReady()) {
+            // Aman: fokuskan secondary home dulu, beri jeda transisi selesai,
+            // baru display lama dilepas dan yang baru dibuat.
+            goSecondaryHome(openDrawer = false)
+            val gen = displayGeneration
+            handler.postDelayed({
+                if (gen != displayGeneration) return@postDelayed
+                releaseDisplayOnly()
+                createVirtualDisplay(st)
+            }, 450)
+        } else {
+            releaseDisplayOnly()
+            createVirtualDisplay(st)
+        }
     }
 
     private fun createVirtualDisplay(st: SurfaceTexture) {
+        if (displayId >= 0 || creatingDisplay) return
+        val gen = ++displayGeneration
+        creatingDisplay = true
+        refreshInfo()
+        when {
+            ShizukuShell.isReady() -> createPrivilegedDisplay(st, gen)
+            ShizukuShell.hasPermission() -> {
+                // Izin sudah ada: tunggu proses privileged sebentar agar
+                // display bisa dibuat trusted oleh shell, bukan aplikasi.
+                log("Menunggu proses privileged Shizuku untuk membuat display trusted…")
+                var decided = false
+                handler.postDelayed({
+                    if (!decided && gen == displayGeneration) {
+                        decided = true
+                        log("Proses privileged belum siap, memakai display buatan aplikasi.")
+                        createAppDisplay(st, gen)
+                    }
+                }, 1800)
+                ShizukuShell.ensureBound(this) { ok ->
+                    runOnUiThread {
+                        if (!decided && gen == displayGeneration) {
+                            decided = true
+                            if (ok) createPrivilegedDisplay(st, gen)
+                            else createAppDisplay(st, gen)
+                        }
+                    }
+                }
+            }
+            else -> createAppDisplay(st, gen)
+        }
+    }
+
+    /** Jalur utama: display trusted dibuat proses privileged Shizuku. */
+    private fun createPrivilegedDisplay(st: SurfaceTexture, gen: Int) {
+        val (width, height) = effectiveResolution()
+        val dpi = dpiOptions[selectedDpi]
+        st.setDefaultBufferSize(width, height)
+        val newSurface = Surface(st)
+        ShizukuShell.createVirtualDisplay(newSurface, width, height, dpi) { result ->
+            runOnUiThread {
+                if (gen != displayGeneration) {
+                    // Sudah dibatalkan/diganti: jangan tinggalkan display yatim.
+                    if (result.startsWith("ok:")) ShizukuShell.releaseVirtualDisplay()
+                    newSurface.release()
+                    return@runOnUiThread
+                }
+                if (result.startsWith("ok:")) {
+                    val parts = result.split(":", limit = 4)
+                    surface = newSurface
+                    displayId = parts.getOrNull(1)?.toIntOrNull() ?: -1
+                    displayFlags = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                    displayStrategy = parts.getOrNull(3) ?: "privileged"
+                    privilegedDisplay = true
+                    currentWidth = width
+                    currentHeight = height
+                    log(
+                        "Layar virtual trusted hidup via Shizuku ($displayStrategy): " +
+                            "ID #$displayId, $width×$height @ $dpi dpi, flags=$displayFlags.",
+                    )
+                    onDisplayCreated(gen)
+                } else {
+                    log(
+                        "Display privileged gagal (${result.take(220)}), " +
+                            "fallback ke display buatan aplikasi.",
+                    )
+                    privilegedUpgradeFailed = true
+                    newSurface.release()
+                    createAppDisplay(st, gen)
+                }
+            }
+        }
+    }
+
+    /** Fallback tanpa Shizuku: display buatan aplikasi biasa. */
+    private fun createAppDisplay(st: SurfaceTexture, gen: Int) {
+        if (gen != displayGeneration) return
         val (width, height) = effectiveResolution()
         val dpi = dpiOptions[selectedDpi]
         try {
             st.setDefaultBufferSize(width, height)
             val newSurface = Surface(st)
-            val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
-            var vd = try {
-                displayManager.createVirtualDisplay(
-                    "Virtual Display", width, height, dpi, newSurface, flags,
-                )
-            } catch (e: SecurityException) {
-                log("Flag publik ditolak (${e.message}), mencoba mode privat…")
-                null
-            }
-            if (vd == null) {
-                vd = displayManager.createVirtualDisplay(
-                    "Virtual Display", width, height, dpi, newSurface, 0,
-                )
+            // Tanpa OWN_CONTENT_ONLY agar aplikasi lain boleh tampil;
+            // flag sentuh/rotasi tersembunyi dicoba dulu, lalu yang publik.
+            val flagSets = listOf(
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+                    FLAG_SUPPORTS_TOUCH or FLAG_ROTATES_WITH_CONTENT or
+                    FLAG_DESTROY_CONTENT_ON_REMOVAL,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION,
+                0,
+            )
+            var vd: VirtualDisplay? = null
+            for (flags in flagSets) {
+                vd = try {
+                    displayManager.createVirtualDisplay(
+                        "Virtual Display", width, height, dpi, newSurface, flags,
+                    )
+                } catch (e: SecurityException) {
+                    log("Flag display $flags ditolak (${e.message}), mencoba berikutnya…")
+                    null
+                }
+                if (vd != null) break
             }
             if (vd == null) {
                 newSurface.release()
+                creatingDisplay = false
                 wantRunning = false
                 log("Gagal: sistem mengembalikan virtual display kosong.")
                 toast("Gagal membuat layar virtual di perangkat ini.")
@@ -706,24 +815,39 @@ class MainActivity : Activity() {
             }
             surface = newSurface
             virtualDisplay = vd
+            displayId = vd.display.displayId
+            displayFlags = vd.display.flags
+            displayStrategy = "aplikasi (fallback)"
+            privilegedDisplay = false
             currentWidth = width
             currentHeight = height
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            updatePreviewTransform()
             log(
-                "Layar virtual hidup: ID #${vd.display.displayId}, " +
+                "Layar virtual hidup (fallback aplikasi): ID #$displayId, " +
                     "$width×$height @ $dpi dpi.",
             )
-            if (autoLaunchDemo) {
-                autoLaunchDemo = false
-                handler.postDelayed({ launchDemo() }, 400)
-            }
+            onDisplayCreated(gen)
         } catch (e: Exception) {
+            creatingDisplay = false
             wantRunning = false
             log("Gagal membuat layar virtual: ${e.javaClass.simpleName}: ${e.message}")
             toast("Gagal membuat layar virtual: ${e.message}")
+            refreshInfo()
         }
+    }
+
+    private fun onDisplayCreated(gen: Int) {
+        creatingDisplay = false
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updatePreviewTransform()
         refreshInfo()
+        if (autoLaunchHome) {
+            autoLaunchHome = false
+            val openDrawer = pendingOpenDrawer
+            pendingOpenDrawer = false
+            handler.postDelayed({
+                if (gen == displayGeneration) goSecondaryHome(openDrawer)
+            }, 400)
+        }
     }
 
     /** Letterbox pratinjau bila aspek preset beda dari area atas, tanpa gepeng. */
@@ -755,15 +879,37 @@ class MainActivity : Activity() {
     }
 
     private fun releaseDisplayOnly() {
+        displayGeneration++
+        creatingDisplay = false
+        if (privilegedDisplay) ShizukuShell.releaseVirtualDisplay()
         virtualDisplay?.release()
         virtualDisplay = null
+        displayId = -1
+        privilegedDisplay = false
+        displayFlags = 0
+        displayStrategy = "-"
         surface?.release()
         surface = null
     }
 
     private fun stopVirtualDisplay(silent: Boolean = false) {
-        val wasRunning = virtualDisplay != null
+        val wasRunning = displayId >= 0 || creatingDisplay
         wantRunning = false
+        if (!silent && displayId >= 0 && ShizukuShell.isReady() && !stoppingDisplay) {
+            // Jangan lepas display selagi task bertransisi (sumber crash
+            // SystemUI): kembali ke secondary home dulu, jeda, baru lepas.
+            stoppingDisplay = true
+            goSecondaryHome(openDrawer = false)
+            handler.postDelayed({
+                stoppingDisplay = false
+                releaseDisplayOnly()
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (wasRunning) log("Layar virtual dihentikan.")
+                refreshInfo()
+            }, 450)
+            refreshInfo()
+            return
+        }
         releaseDisplayOnly()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (wasRunning && !silent) log("Layar virtual dihentikan.")
@@ -772,26 +918,26 @@ class MainActivity : Activity() {
 
     private fun refreshInfo() {
         if (!::setupOverlay.isInitialized) return
-        val vd = virtualDisplay
-        setupOverlay.visibility = if (vd == null) View.VISIBLE else View.GONE
+        val alive = displayId >= 0
+        setupOverlay.visibility = if (alive) View.GONE else View.VISIBLE
         if (::toggleButton.isInitialized) {
-            toggleButton.text = if (vd == null) "Buat Layar Virtual" else "Hentikan Layar Virtual"
+            toggleButton.text = if (alive) "Hentikan Layar Virtual" else "Buat Layar Virtual"
         }
-        val (width, height) = if (vd != null) {
+        val (width, height) = if (alive) {
             currentWidth to currentHeight
         } else {
             effectiveResolution()
         }
         if (::setupStatus.isInitialized) {
             setupStatus.text = when {
-                vd != null -> "●  Layar virtual hidup (#${vd.display.displayId})"
-                wantRunning -> "●  Menyiapkan layar virtual…"
+                alive -> "●  Layar virtual hidup (#$displayId)"
+                creatingDisplay || wantRunning -> "●  Menyiapkan layar virtual…"
                 else -> "●  Layar virtual mati"
             }
             setupStatus.setTextColor(
                 when {
-                    vd != null -> C.green
-                    wantRunning -> C.amber
+                    alive -> C.green
+                    creatingDisplay || wantRunning -> C.amber
                     else -> C.textDim
                 },
             )
@@ -799,8 +945,10 @@ class MainActivity : Activity() {
         if (::infoText.isInitialized) {
             val displays = displayManager.displays.joinToString(", ") { "#${it.displayId}" }
             infoText.text =
-                "Status: ${if (vd != null) "hidup" else "mati"}\n" +
-                    "Display ID: ${vd?.display?.displayId?.let { "#$it" } ?: "—"}\n" +
+                "Status: ${if (alive) "hidup" else "mati"}\n" +
+                    "Display ID: ${if (alive) "#$displayId" else "—"}\n" +
+                    "Mode: ${if (privilegedDisplay) "trusted via Shizuku" else "buatan aplikasi"}" +
+                    " ($displayStrategy, flags=$displayFlags)\n" +
                     "Resolusi: $width × $height\n" +
                     "Kepadatan: ${dpiOptions[selectedDpi]} dpi\n" +
                     "Display terdeteksi sistem: $displays"
@@ -808,13 +956,13 @@ class MainActivity : Activity() {
         refreshMode()
     }
 
-    private fun typingToDisplay(): Boolean = virtualDisplay != null && ShizukuShell.isReady()
+    private fun typingToDisplay(): Boolean = displayId >= 0 && ShizukuShell.isReady()
 
     private fun refreshMode() {
         if (!::modeText.isInitialized) return
         modeText.text = when {
             typingToDisplay() -> "● VD aktif"
-            virtualDisplay != null -> "● Uji lokal"
+            displayId >= 0 -> "● Uji lokal"
             else -> "● Uji lokal"
         }
         modeText.setTextColor(if (typingToDisplay()) C.green else C.textDim)
@@ -845,7 +993,7 @@ class MainActivity : Activity() {
                 "●  Shizuku belum terinstall", C.red,
                 "Install Shizuku dari Play Store / GitHub (moe.shizuku.privileged.api), " +
                     "lalu nyalakan lewat Wireless debugging. Tanpa Shizuku, layar virtual + " +
-                    "home demo tetap jalan dan keyboard bisa dicoba di mode uji lokal.",
+                    "secondary home tetap jalan dan keyboard bisa dicoba di mode uji lokal.",
                 "Shizuku Belum Ada",
             )
             ShizukuState.NOT_RUNNING -> arrayOf(
@@ -858,7 +1006,7 @@ class MainActivity : Activity() {
             ShizukuState.NO_PERMISSION -> arrayOf(
                 "●  Shizuku jalan, izin belum diberikan", C.amber,
                 "Berikan izin agar aplikasi ini bisa memakai proses privileged Shizuku untuk " +
-                    "meluncurkan aplikasi ke layar virtual dan meneruskan ketikan/sentuhan. " +
+                    "membuat layar virtual trusted dan meneruskan ketikan/sentuhan ke secondary home. " +
                     "Ini satu-satunya izin yang diminta aplikasi ini.",
                 "Minta Izin Shizuku",
             )
@@ -871,7 +1019,7 @@ class MainActivity : Activity() {
                 val uid = try { Shizuku.getUid() } catch (e: Throwable) { -1 }
                 arrayOf(
                     "●  Siap — proses privileged terhubung (uid $uid)", C.green,
-                    "Aplikasi pihak ketiga diluncurkan lewat Shizuku, dan ketikan keyboard + " +
+                    "Layar virtual trusted dibuat Shizuku; aplikasi dibuka fullscreen dari secondary home, ketikan + " +
                         "sentuhan pratinjau diteruskan ke layar virtual.",
                     "Shizuku Siap ✓",
                 )
@@ -894,7 +1042,21 @@ class MainActivity : Activity() {
         if (state == ShizukuState.CONNECTING) {
             ShizukuShell.ensureBound(this) { runOnUiThread { refreshShizuku(); refreshMode() } }
         }
+        if (state == ShizukuState.READY) maybeUpgradeToPrivilegedDisplay()
         refreshMode()
+    }
+
+    /**
+     * Display fallback buatan aplikasi diganti display trusted begitu
+     * Shizuku siap (mis. izin baru diberikan), agar SystemUI mengenalnya.
+     */
+    private fun maybeUpgradeToPrivilegedDisplay() {
+        if (!wantRunning || displayId < 0 || privilegedDisplay ||
+            creatingDisplay || stoppingDisplay || privilegedUpgradeFailed
+        ) return
+        log("Shizuku siap — membuat ulang layar virtual sebagai display trusted…")
+        autoLaunchHome = true
+        recreateVirtualDisplay()
     }
 
     private fun onShizukuButton() {
@@ -949,78 +1111,69 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------ Peluncuran
 
-    private fun launchOnVirtualDisplay(intent: Intent, label: String) {
-        val vd = virtualDisplay
-        if (vd == null) {
-            toast("Buat layar virtual dulu bro, baru luncurkan $label.")
+    /**
+     * Satu-satunya peluncuran dari MainActivity: secondary home ke layar
+     * virtual, selalu fullscreen (windowingMode 1). Aplikasi lain dibuka
+     * dari drawer/grid di dalam secondary home itu, bukan dari sini.
+     * Tombol Aplikasi/Home cukup memfokuskan home (drawer terbuka/tertutup).
+     */
+    private fun goSecondaryHome(openDrawer: Boolean) {
+        showSettings(false)
+        if (displayId < 0) {
+            autoLaunchHome = true
+            pendingOpenDrawer = openDrawer
+            startVirtualDisplay()
+            toast("Menyiapkan layar virtual + secondary home…")
             return
         }
-        val displayId = vd.display.displayId
-        intent.addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
-                Intent.FLAG_ACTIVITY_NEW_DOCUMENT,
-        )
-        val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
-        try {
-            startActivity(intent, options.toBundle())
-            log("$label diluncurkan ke display #$displayId.")
-        } catch (e: SecurityException) {
-            log(
-                "Sistem menolak meluncurkan $label ke display #$displayId " +
-                    "(SecurityException: ${e.message}). Nyalakan Shizuku dan beri izin, lalu coba lagi.",
-            )
-            toast("Ditolak sistem: $label butuh Shizuku di perangkat ini.")
-        } catch (e: Exception) {
-            log("Gagal meluncurkan $label: ${e.javaClass.simpleName}: ${e.message}")
-            toast("Gagal meluncurkan $label: ${e.message}")
-        }
-    }
-
-    private fun launchDemo() {
-        launchOnVirtualDisplay(Intent(this, DemoActivity::class.java), "Home demo")
-    }
-
-    private data class AppEntry(
-        val label: String,
-        val packageName: String,
-        val activityName: String,
-        val icon: Drawable,
-    )
-
-    private fun launchThirdPartyApp(app: AppEntry) {
-        val vd = virtualDisplay
-        if (vd == null) {
-            toast("Buat layar virtual dulu bro, baru luncurkan ${app.label}.")
-            return
-        }
-        val displayId = vd.display.displayId
+        val targetDisplay = displayId
         if (ShizukuShell.isReady()) {
             runPrivileged(
                 arrayOf(
                     "am", "start",
-                    "--display", displayId.toString(),
-                    "-n", "${app.packageName}/${app.activityName}",
+                    "--display", targetDisplay.toString(),
+                    "--windowingMode", "1",
+                    "-a", Intent.ACTION_MAIN,
+                    "-c", "android.intent.category.SECONDARY_HOME",
+                    "-f", "0x10200000", // NEW_TASK | RESET_TASK_IF_NEEDED
+                    "--ez", SecondaryHomeActivity.EXTRA_OPEN_DRAWER, openDrawer.toString(),
+                    "-n", "$packageName/${SecondaryHomeActivity::class.java.name}",
                 ),
-                "Meluncurkan ${app.label} via Shizuku ke display #$displayId",
+                "Secondary home fullscreen ke display #$targetDisplay",
+                quiet = true,
             )
-        } else {
-            log(
-                "Shizuku belum siap — mencoba meluncurkan ${app.label} secara langsung. " +
-                    "Kalau ditolak sistem, nyalakan Shizuku dan beri izin dulu.",
+            return
+        }
+        // Tanpa Shizuku: coba langsung (home adalah activity sendiri).
+        val intent = Intent(Intent.ACTION_MAIN)
+            .addCategory("android.intent.category.SECONDARY_HOME")
+            .setClass(this, SecondaryHomeActivity::class.java)
+            .putExtra(SecondaryHomeActivity.EXTRA_OPEN_DRAWER, openDrawer)
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP,
             )
-            val intent = Intent(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_LAUNCHER)
-                .setComponent(ComponentName(app.packageName, app.activityName))
-            launchOnVirtualDisplay(intent, app.label)
+        val options = ActivityOptions.makeBasic().setLaunchDisplayId(targetDisplay)
+        try {
+            val method = ActivityOptions::class.java
+                .getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
+            method.invoke(options, 1) // WINDOWING_MODE_FULLSCREEN
+        } catch (e: Throwable) {
+            // Refleksi ditolak: task mengikuti display tujuan apa adanya.
+        }
+        try {
+            startActivity(intent, options.toBundle())
+            log("Secondary home diluncurkan ke display #$targetDisplay (tanpa Shizuku).")
+        } catch (e: Exception) {
+            log("Gagal meluncurkan secondary home: ${e.javaClass.simpleName}: ${e.message}")
+            toast("Gagal membuka secondary home: ${e.message}")
         }
     }
 
     // ------------------------------------------------------- Input & keyboard
 
     private fun sendKeyEvent(keyCode: Int, label: String) {
-        val vd = virtualDisplay
-        if (vd == null) {
+        if (displayId < 0) {
             toast("Buat layar virtual dulu bro.")
             return
         }
@@ -1030,8 +1183,8 @@ class MainActivity : Activity() {
             return
         }
         runPrivileged(
-            arrayOf("input", "-d", vd.display.displayId.toString(), "keyevent", keyCode.toString()),
-            "Keyevent $label ke display #${vd.display.displayId}",
+            arrayOf("input", "-d", displayId.toString(), "keyevent", keyCode.toString()),
+            "Keyevent $label ke display #$displayId",
             quiet = true,
         )
     }
@@ -1073,7 +1226,7 @@ class MainActivity : Activity() {
             refreshMode()
             return
         }
-        val displayId = virtualDisplay!!.display.displayId.toString()
+        val displayId = this.displayId.toString()
         val command = charCommand(displayId, c)
         if (command == null) {
             // Karakter di luar peta keyevent (mis. €): coba `input text`.
@@ -1152,7 +1305,7 @@ class MainActivity : Activity() {
     }
 
     private fun forwardTouch(view: View, event: MotionEvent) {
-        val vd = virtualDisplay ?: return
+        if (displayId < 0) return
         if (!ShizukuShell.isReady()) {
             val now = System.currentTimeMillis()
             if (now - lastTouchToastAt > 2500) {
@@ -1167,7 +1320,7 @@ class MainActivity : Activity() {
         fun mapY(y: Float): Int =
             ((y - rect[1]) / rect[3] * currentHeight).roundToInt().coerceIn(0, currentHeight - 1)
 
-        val displayId = vd.display.displayId.toString()
+        val displayId = this.displayId.toString()
         val distance = hypot(event.x - touchDownX, event.y - touchDownY)
         val duration = System.currentTimeMillis() - touchDownAt
         val slop = dp(12).toFloat()
@@ -1203,142 +1356,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------- Pemilih app
-
-    private fun showAppPicker() {
-        if (virtualDisplay == null) {
-            toast("Buat layar virtual dulu bro, baru pilih aplikasi.")
-            return
-        }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(16), dp(20), dp(8))
-            setBackgroundColor(C.surface)
-        }
-        val search = EditText(this).apply {
-            hint = "Cari aplikasi…"
-            setHintTextColor(C.textDim)
-            setTextColor(C.text)
-            textSize = 15f
-            background = rounded(C.surfaceHigh, 999)
-            setPadding(dp(18), dp(12), dp(18), dp(12))
-            isSingleLine = true
-        }
-        container.addView(search)
-        val loading = text("Memuat daftar aplikasi…", 14f, C.textDim).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(24), 0, dp(24))
-        }
-        container.addView(loading)
-        val listView = ListView(this).apply {
-            divider = null
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(420),
-            ).apply { topMargin = dp(8) }
-        }
-        container.addView(listView)
-        container.addView(text(
-            "Dengan Shizuku siap aplikasi diluncurkan lewat jalur privileged. " +
-                "Sebagian aplikasi tetap bisa menolak display sekunder atau tampil hitam (DRM).",
-            12f, C.textDim,
-        ).apply {
-            setLineSpacing(0f, 1.35f)
-            setPadding(0, dp(10), 0, dp(10))
-        })
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Luncurkan ke layar virtual")
-            .setView(container)
-            .setNegativeButton("Batal", null)
-            .create()
-        dialog.show()
-        dialog.window?.setBackgroundDrawable(rounded(C.surface, 24))
-
-        Thread {
-            val apps = loadLaunchableApps()
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                loading.visibility = View.GONE
-                listView.visibility = View.VISIBLE
-                val adapter = AppAdapter(apps)
-                listView.adapter = adapter
-                search.addTextChangedListener(object : TextWatcher {
-                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
-                        adapter.filter(s?.toString().orEmpty())
-                    }
-                    override fun afterTextChanged(s: Editable?) {}
-                })
-                listView.setOnItemClickListener { _, _, position, _ ->
-                    val app = adapter.getItem(position)
-                    dialog.dismiss()
-                    showSettings(false)
-                    launchThirdPartyApp(app)
-                }
-            }
-        }.start()
-    }
-
-    private fun loadLaunchableApps(): List<AppEntry> {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolved: List<ResolveInfo> = packageManager.queryIntentActivities(intent, 0)
-        return resolved
-            .filter { it.activityInfo.packageName != packageName }
-            .map {
-                AppEntry(
-                    label = it.loadLabel(packageManager).toString(),
-                    packageName = it.activityInfo.packageName,
-                    activityName = it.activityInfo.name,
-                    icon = it.loadIcon(packageManager),
-                )
-            }
-            .distinctBy { it.packageName }
-            .sortedBy { it.label.lowercase() }
-    }
-
-    private inner class AppAdapter(private val all: List<AppEntry>) : BaseAdapter() {
-        private var shown: List<AppEntry> = all
-
-        fun filter(query: String) {
-            val q = query.trim().lowercase()
-            shown = if (q.isEmpty()) all else all.filter {
-                it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
-            }
-            notifyDataSetChanged()
-        }
-
-        override fun getCount(): Int = shown.size
-        override fun getItem(position: Int): AppEntry = shown[position]
-        override fun getItemId(position: Int): Long = position.toLong()
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val app = shown[position]
-            val row = (convertView as? LinearLayout) ?: LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(6), dp(10), dp(6), dp(10))
-                addView(ImageView(this@MainActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
-                    tag = "icon"
-                })
-                val texts = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
-                    ).apply { marginStart = dp(14) }
-                    addView(text("", 15f, C.text, bold = true).apply { tag = "label" })
-                    addView(text("", 12f, C.textDim).apply { tag = "pkg" })
-                }
-                addView(texts)
-            }
-            (row.findViewWithTag<View>("icon") as ImageView).setImageDrawable(app.icon)
-            (row.findViewWithTag<View>("label") as TextView).text = app.label
-            (row.findViewWithTag<View>("pkg") as TextView).text = app.packageName
-            return row
-        }
-    }
-
     // ----------------------------------------------------------------- Util
 
     private val logLines = ArrayDeque<String>()
@@ -1356,5 +1373,10 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_SHIZUKU_PERMISSION = 1001
+
+        // DisplayManager.VIRTUAL_DISPLAY_FLAG_* tersembunyi dari SDK publik.
+        private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
+        private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
+        private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
     }
 }

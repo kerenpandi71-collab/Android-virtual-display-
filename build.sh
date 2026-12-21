@@ -55,7 +55,9 @@ echo "== aapt2 link =="
   build/compiled.zip
 
 echo "== aidl =="
-"$BT/aidl" -Isrc --out=build/gen-aidl \
+# -p framework.aidl: agar tipe parcelable framework (android.view.Surface)
+# dikenal compiler AIDL.
+"$BT/aidl" -Isrc -p"$SDK/platforms/android-34/framework.aidl" --out=build/gen-aidl \
   src/com/kerenpandi/virtualdisplay/IPrivilegedService.aidl
 find build/gen-aidl -name '*.java'
 
@@ -69,6 +71,7 @@ cat build/kotlin-sources.txt
   @build/kotlin-sources.txt \
   build/gen-aidl/com/kerenpandi/virtualdisplay/IPrivilegedService.java
 test -f build/classes/com/kerenpandi/virtualdisplay/MainActivity.class
+test -f build/classes/com/kerenpandi/virtualdisplay/SecondaryHomeActivity.class
 test -f build/classes/com/kerenpandi/virtualdisplay/PrivilegedService.class
 
 echo "== javac (kelas Java hasil generate: AIDL + R) =="
@@ -104,7 +107,8 @@ for descriptor in \
   'Lcom/kerenpandi/virtualdisplay/IPrivilegedService$Stub;' \
   'Lcom/kerenpandi/virtualdisplay/IPrivilegedService$Stub$Proxy;' \
   'Lcom/kerenpandi/virtualdisplay/ShizukuShell;' \
-  'Lcom/kerenpandi/virtualdisplay/MainActivity;'; do
+  'Lcom/kerenpandi/virtualdisplay/MainActivity;' \
+  'Lcom/kerenpandi/virtualdisplay/SecondaryHomeActivity;'; do
   if ! grep -qF "Class descriptor  : '$descriptor'" <<<"$DEXDUMP_OUT"; then
     echo "GAGAL: kelas $descriptor tidak ada di classes.dex" >&2
     exit 1

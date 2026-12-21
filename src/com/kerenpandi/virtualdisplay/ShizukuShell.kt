@@ -5,12 +5,13 @@ import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
+import android.view.Surface
 import rikka.shizuku.Shizuku
 import java.util.concurrent.Executors
 
 /**
  * Pembantu bersama untuk memakai proses privileged Shizuku (UserService).
- * Dipakai MainActivity (layar utama) dan DemoActivity (home di virtual
+ * Dipakai MainActivity (layar utama) dan SecondaryHomeActivity (home di virtual
  * display) agar keduanya bisa menjalankan perintah shell privileged.
  *
  * Perintah dijalankan berurutan di satu thread latar supaya urutan ketikan
@@ -89,13 +90,49 @@ object ShizukuShell {
             .daemon(false)
             .processNameSuffix("privileged")
             .debuggable(false)
-            .version(1)
+            .version(2)
             .also { args = it }
         try {
             Shizuku.bindUserService(userServiceArgs, connection)
         } catch (e: Throwable) {
             binding = false
             flushCallbacks(false)
+        }
+    }
+
+    /**
+     * Buat VirtualDisplay dari proses privileged (trusted, milik shell).
+     * [onResult] dipanggil di thread latar dengan hasil mentah AIDL:
+     * "ok:<displayId>:<displayFlags>:<strategi>" atau "error:<pesan>".
+     */
+    fun createVirtualDisplay(
+        surface: Surface, width: Int, height: Int, dpi: Int,
+        onResult: (String) -> Unit,
+    ) {
+        val current = service
+        if (current == null) {
+            onResult("error:Proses privileged Shizuku belum terhubung.")
+            return
+        }
+        executor.execute {
+            val result = try {
+                current.createVirtualDisplay(surface, width, height, dpi)
+            } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            }
+            onResult(result)
+        }
+    }
+
+    /** Lepaskan VirtualDisplay privileged (best-effort, antre berurutan). */
+    fun releaseVirtualDisplay() {
+        val current = service ?: return
+        executor.execute {
+            try {
+                current.releaseVirtualDisplay()
+            } catch (e: Exception) {
+                // Abaikan: display juga mati saat proses privileged berhenti.
+            }
         }
     }
 
