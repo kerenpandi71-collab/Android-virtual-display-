@@ -141,6 +141,12 @@ class SessionController(
     private var sessionPerfLogged = false
     /** Paket home untuk pengukuran frame VD via gfxinfo. */
     private var vdFramePackage: String? = null
+    /** Paket yang gfxinfo-nya sudah di-reset di awal sesi ini. */
+    private val vdFrameResetPackages = mutableSetOf<String>()
+    /** HW-accelerated jendela overlay, ditangkap saat view TER-ATTACH. */
+    private var windowHwCaptured: Boolean? = null
+    private var windowHwLogged = false
+    private var navBarRef: View? = null
     private var keyboardViewRef: KeyboardView? = null
     private var trackpadViewRef: TrackpadView? = null
     // Sesi ADPF (API 31+): sinyal ke scheduler bahwa thread UI+input
@@ -507,7 +513,46 @@ class SessionController(
 
     fun buildUi(): View {
         displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
-        return if (isFullscreen()) buildFullscreenUi() else buildBlackBerryUi()
+        val root = if (isFullscreen()) buildFullscreenUi() else buildBlackBerryUi()
+        // View.isHardwareAccelerated HANYA valid saat view ter-attach
+        // ke jendela (mAttachInfo); view lepas selalu false. Status
+        // lama dibaca setelah overlay dihapus sehingga selalu
+        // "TIDAK" walau flag jendela terpasang. Tangkap saat attach,
+        // simpan persisten, dan log sekali per sesi.
+        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                v.post { captureWindowHw(v) }
+            }
+            override fun onViewDetachedFromWindow(v: View) {}
+        })
+        return root
+    }
+
+    private fun captureWindowHw(root: View) {
+        if (!root.isAttachedToWindow) return
+        val hw = root.isHardwareAccelerated
+        windowHwCaptured = hw
+        prefs.edit().putBoolean("last_window_hw", hw).apply()
+        if (!windowHwLogged) {
+            windowHwLogged = true
+            log(
+                "Jendela overlay HW-accelerated (dibaca saat ter-attach): " +
+                    if (hw) "YA" else "TIDAK — ROM menolak HW untuk " +
+                    "jendela overlay aksesibilitas; keyboard/trackpad/" +
+                    "kursor/nav dipindah ke HW-layer GPU",
+            )
+        }
+        if (!hw) {
+            // Mitigasi bila ROM benar-benar menolak HW-accelerated
+            // untuk TYPE_ACCESSIBILITY_OVERLAY: permukaan sesi yang
+            // sering redraw diberi HW-layer sendiri (GPU), SurfaceView
+            // VD tetap layer SurfaceFlinger terpisah. Di jendela HW
+            // layer dibiarkan NONE (kanvas GPU jendela, tanpa buffer
+            // offscreen tambahan).
+            listOf(keyboardViewRef, trackpadViewRef, cursorView, navBarRef)
+                .forEach { it?.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
+        }
+        refreshInfo()
     }
 
     /** Area virtual display bersama: SurfaceView + overlay status/banner. */
@@ -519,6 +564,10 @@ class SessionController(
             // Buffer opaque: SurfaceFlinger tidak perlu blending alpha
             // untuk area virtual display yang selalu penuh.
             holder.setFormat(android.graphics.PixelFormat.OPAQUE)
+            // Z-order baku eksplisit: SurfaceView di bawah lapisan
+            // jendela (kursor/nav), tanpa media-overlay/layer ekstra.
+            setZOrderOnTop(false)
+            setZOrderMediaOverlay(false)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
@@ -1037,6 +1086,7 @@ class SessionController(
         // tetap, indikator VD hanya titik kecil, tanpa teks status panjang
         // yang terjepit. Total lebar tombol 332dp + padding 16dp < 360dp.
         val bar = LinearLayout(context).apply {
+            navBarRef = this
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             // Opak selalu: bar tembus pandang di atas VD memaksa
@@ -1593,23 +1643,49 @@ class SessionController(
         }
     }
 
-    /** Paket home yang frame-nya diukur di VD (gfxinfo). */
+    /**
+     * Paket home yang frame-nya diukur di VD (gfxinfo). Diputuskan
+     * dari komponen home yang BENAR-BENAR diluncurkan/terdeteksi di
+     * VD (mis. com.kerenpandi.desktop), bukan paket kita sendiri.
+     * Paket kita hanya bila home cadangan aplikasi yang jalan.
+     */
     private fun homePackageForGfxInfo(): String {
-        val launched = launchedHomeComponent.substringBefore('/')
+        val launched = launchedHomeComponent
+            .removeSuffix(" (cadangan)").substringBefore('/')
         if (launched.contains('.') && launched != "-") return launched
+        if (homeMode != "system") return context.packageName
+        if (systemHomeCandidates.isEmpty()) {
+            systemHomeCandidates = detectSystemHomeCandidates()
+        }
         systemHomeCandidates.firstOrNull()?.let { return it.packageName }
         return context.packageName
     }
+
+    private fun vdFrameLabel(pkg: String): String =
+        if (pkg == context.packageName) "home cadangan $pkg" else "home $pkg"
 
     private fun onDisplayCreated(gen: Int) {
         creatingDisplay = false
         startPerfHintSession()
         // Reset statistik frame home agar pengukuran sesi ini bersih;
         // dibaca sekali saat sesi berhenti (tanpa polling).
+        // Reset gfxinfo semua kandidat home + paket kita (cadangan):
+        // paket yang benar-benar jalan baru diketahui setelah home
+        // terdeteksi/diluncurkan, dan reset harus mendahului sesi.
+        // Dulu hanya paket kita yang ter-reset karena kandidat belum
+        // terdeteksi saat display dibuat, sehingga yang terukur
+        // frame kita sendiri, bukan home di VD.
+        if (systemHomeCandidates.isEmpty()) {
+            systemHomeCandidates = detectSystemHomeCandidates()
+        }
+        vdFrameResetPackages.clear()
+        val resetPkgs = (systemHomeCandidates.map { it.packageName } +
+            context.packageName).distinct().take(4)
+        vdFrameResetPackages.addAll(resetPkgs)
         vdFramePackage = homePackageForGfxInfo()
-        ShizukuShell.run(
-            arrayOf("dumpsys", "gfxinfo", vdFramePackage!!, "reset"),
-        )
+        resetPkgs.forEach { pkg ->
+            ShizukuShell.run(arrayOf("dumpsys", "gfxinfo", pkg, "reset"))
+        }
         val openDrawer = pendingOpenDrawer
         pendingOpenDrawer = false
         val shouldLaunch = autoLaunchHome
@@ -1698,14 +1774,20 @@ class SessionController(
 
     /** Baca frame VD (gfxinfo home) sekali saat berhenti, lalu log. */
     private fun queryVdFramesAndLogPerf() {
-        val pkg = vdFramePackage ?: homePackageForGfxInfo()
+        // Putuskan paket saat berhenti: komponen home yang benar-benar
+        // jalan di VD sudah diketahui sekarang.
+        val pkg = homePackageForGfxInfo()
+        vdFramePackage = pkg
         if (!ShizukuShell.isReady()) {
             log("Performa sesi: ${PerfStats.summary()}")
             return
         }
         ShizukuShell.run(arrayOf("dumpsys", "gfxinfo", pkg, "framestats")) { result ->
             handler.post {
-                PerfStats.recordVdGfxInfo(result, pkg)
+                PerfStats.recordVdGfxInfo(
+                    result, vdFrameLabel(pkg),
+                    wasReset = pkg in vdFrameResetPackages,
+                )
                 log("Frame VD: ${PerfStats.vdFrameSummary}")
                 log("Performa sesi: ${PerfStats.summary()}")
                 refreshInfo()
@@ -1848,13 +1930,29 @@ class SessionController(
      * jendela (tanpa buffer offscreen tambahan).
      */
     private fun gpuDiagnosticsLine(vdW: Int, vdH: Int): String {
+        // HW hanya valid dibaca saat view ter-attach; sesi mati pakai
+        // tangkapan ter-attach sesi terakhir (persisten), bukan view
+        // lepas yang selalu false.
+        val liveHw = rootView?.takeIf { it.isAttachedToWindow }
+            ?.isHardwareAccelerated
+        val windowHw = liveHw ?: windowHwCaptured
+            ?: if (prefs.contains("last_window_hw")) {
+                prefs.getBoolean("last_window_hw", false)
+            } else {
+                null
+            }
+        val hwSource = when {
+            liveHw != null -> " (ter-attach)"
+            windowHw != null -> " (tangkapan sesi terakhir)"
+            else -> ""
+        }
         fun layerName(view: View?): String = when (view?.layerType) {
             View.LAYER_TYPE_HARDWARE -> "HW-layer"
             View.LAYER_TYPE_SOFTWARE -> "SOFTWARE"
-            View.LAYER_TYPE_NONE -> "GPU-kanvas"
+            View.LAYER_TYPE_NONE ->
+                if (windowHw == true) "GPU-kanvas" else "kanvas-jendela"
             else -> "-"
         }
-        val windowHw = rootView?.isHardwareAccelerated
         // Sesi mati: pakai konfigurasi sesi terakhir yang tersimpan
         // agar baris GPU/Jalur gambar SELALU tampil di Pengaturan.
         val lastMirrorW = if (mirrorWidth > 0) mirrorWidth
@@ -1870,7 +1968,9 @@ class SessionController(
         }
         val suffix = if (mirrorWidth > 0) "" else " (konfigurasi sesi terakhir)"
         return "GPU: jendela overlay HW-accelerated=" +
-            (when (windowHw) { true -> "YA"; false -> "TIDAK"; null -> "YA (manifest+flag jendela)" }) +
+            (when (windowHw) {
+                true -> "YA"; false -> "TIDAK"; null -> "belum terukur"
+            }) + hwSource +
             ", SurfaceView opaque, kursor=${layerName(cursorView)}, " +
             "keyboard=${layerName(keyboardViewRef)}, " +
             "trackpad=${layerName(trackpadViewRef)}\n" +
@@ -3332,6 +3432,12 @@ class SessionController(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
                 view.parent?.requestDisallowInterceptTouchEvent(false)
         }
+        // Latensi jujur yang bisa diukur: umur event sentuh saat
+        // disubmit ke injeksi (eventTime -> sekarang). Bukan latensi
+        // tampil ujung-ke-ujung; itu tidak diklaim.
+        PerfStats.recordTouchAge(
+            SystemClock.uptimeMillis() - event.eventTime,
+        )
         if (directInputOk == false) {
             // Injeksi terbukti ditolak: fallback tap/swipe shell saat lepas.
             if (event.actionMasked == MotionEvent.ACTION_UP) {

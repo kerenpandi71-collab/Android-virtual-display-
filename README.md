@@ -58,6 +58,39 @@ Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
 keyboard, diagnostik, tentang). Logika sesi ada di
 `SessionController`, hanya dipakai host overlay.
 
+## v2.9.3 — perbaikan diagnostik HW + paket gfxinfo + latensi terukur
+
+Uji v2.9.2 (skala render 55%, Custom 960x1080) tetap terasa delay dan
+lognya membuktikan dua bug diagnostik kita sendiri:
+
+- **Baris GPU "HW-accelerated=TIDAK" adalah bacaan palsu**: flag
+  `FLAG_HARDWARE_ACCELERATED` memang terpasang di jendela overlay dan
+  manifest, tetapi status dibaca dari view yang sudah lepas dari
+  jendela (setelah sesi berhenti) — `View.isHardwareAccelerated`
+  selalu false untuk view lepas. Sekarang keadaan HW ditangkap saat
+  view ter-attach, disimpan persisten, dan di-log sekali per sesi
+  ("Jendela overlay HW-accelerated (dibaca saat ter-attach): ...").
+  Bila ROM ternyata benar-benar menolak HW untuk
+  `TYPE_ACCESSIBILITY_OVERLAY`, keyboard/trackpad/kursor/nav otomatis
+  dipindah ke HW-layer GPU dan diagnostik menyatakannya apa adanya;
+  tidak ada klaim HW tanpa bukti ter-attach.
+- **Diagnostik frame VD mengukur paket yang salah** (paket aplikasi
+  ini sendiri, karena kandidat home belum terdeteksi saat display
+  dibuat). Sekarang gfxinfo semua kandidat home + home cadangan
+  di-reset di awal sesi dan paket yang dibaca saat berhenti adalah
+  home yang benar-benar jalan di VD (mis. `com.kerenpandi.desktop`),
+  dilabeli "home cadangan" hanya bila home cadangan yang jalan.
+- **Latensi yang bisa dikendalikan**: sentuhan langsung memang sudah
+  diteruskan secepatnya tanpa throttle/koalesensi (trackpad tetap
+  vsync latest-wins); sekarang umur event sentuh saat disubmit
+  (eventTime -> submit) diukur dan ditampilkan jujur sebagai bukan
+  latensi tampil. SurfaceView z-order baku eksplisit, vote 60 Hz
+  fixed-source di surface host, dan refresh rate mode overlay
+  display dicatat di log strategi display.
+- Batasan tetap: mirror overlay display adalah satu komposisi ekstra
+  per frame dibanding layar native dan tidak bisa dihilangkan pada
+  metode ini; skala render 55% terbukti bukan penentu delay.
+
 ## v2.9.2 — skala render mirror + diagnostik frame VD
 
 Pengguna masih merasakan frame drop di Custom 960×1080 walau jank UI

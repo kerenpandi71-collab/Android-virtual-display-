@@ -29,6 +29,10 @@ object PerfStats {
     @Volatile private var windowCount = 0L
     @Volatile private var eventsPerSecond = 0L
 
+    @Volatile private var touchAgeCount = 0L
+    @Volatile private var touchAgeEmaMs = 0.0
+    @Volatile private var touchAgeMaxMs = 0L
+
     @Volatile var uiFps = 0
     @Volatile private var jankFrames = 0L
     @Volatile private var worstFrameMs = 0L
@@ -54,6 +58,18 @@ object PerfStats {
         worstFrameMs = 0
         sampledFrames = 0
         vdFrameSummary = "belum diukur sesi ini"
+        touchAgeCount = 0
+        touchAgeEmaMs = 0.0
+        touchAgeMaxMs = 0
+    }
+
+    /** Umur event sentuh saat disubmit (ms); bukan latensi tampil. */
+    fun recordTouchAge(ageMs: Long) {
+        if (ageMs < 0L || ageMs > 1000L) return
+        touchAgeCount++
+        touchAgeEmaMs = if (touchAgeEmaMs == 0.0) ageMs.toDouble()
+            else touchAgeEmaMs + (ageMs - touchAgeEmaMs) * 0.05
+        if (ageMs > touchAgeMaxMs) touchAgeMaxMs = ageMs
     }
 
     /** Catat satu submit injeksi input. Dipanggil di jalur panas. */
@@ -92,7 +108,7 @@ object PerfStats {
      * Bila framestats kosong, fallback ringkasan gfxinfo biasa
      * (total/janky/persentil) dan dinyatakan apa adanya.
      */
-    fun recordVdGfxInfo(output: String, packageName: String) {
+    fun recordVdGfxInfo(output: String, label: String, wasReset: Boolean = true) {
         val completed = ArrayList<Long>()
         for (line in output.lineSequence()) {
             val parts = line.trim().split(',')
@@ -122,11 +138,12 @@ object PerfStats {
             if (intervals > 0 && activeIntervals > 0) {
                 val activeFps = 1000.0 / (activeSumMs / activeIntervals)
                 vdFrameSummary =
-                    "home $packageName ${completed.size} frame, " +
+                    "$label ${completed.size} frame, " +
                     "fps aktif ${"%.0f".format(activeFps)}, " +
                     "interval >25ms $over25, >50ms $over50 " +
                     "dari $intervals, terburuk ${"%.0f".format(worstMs)} ms " +
-                    "(gfxinfo framestats)"
+                    "(gfxinfo framestats" +
+                    (if (wasReset) ")" else ", tidak di-reset di awal sesi)")
                 return
             }
         }
@@ -137,10 +154,10 @@ object PerfStats {
         val janky = grab("Janky frames")
         val p90 = grab("90th percentile")
         vdFrameSummary = if (total != null) {
-            "home $packageName total $total frame, janky ${janky ?: "-"}, " +
+            "$label total $total frame, janky ${janky ?: "-"}, " +
                 "p90 ${p90 ?: "-"}ms (gfxinfo ringkasan; framestats kosong)"
         } else {
-            "tidak terukur (gfxinfo $packageName kosong/ditolak)"
+            "tidak terukur (gfxinfo $label kosong/ditolak)"
         }
     }
 
@@ -154,6 +171,13 @@ object PerfStats {
             "; frame UI ~$uiFps fps (sampling, panel maks 60Hz)" +
             ", jank $jankFrames/$sampledFrames frame" +
             ", frame terburuk ${worstFrameMs} ms" +
+            (if (touchAgeCount > 0) {
+                "; sentuh->submit rata-rata " +
+                    "${"%.1f".format(touchAgeEmaMs)} ms maks " +
+                    "$touchAgeMaxMs ms (bukan latensi tampil)"
+            } else {
+                ""
+            }) +
             "; frame VD: $vdFrameSummary"
     }
 }

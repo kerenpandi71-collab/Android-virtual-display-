@@ -138,7 +138,12 @@ class PrivilegedService : IPrivilegedService.Stub {
             return "error:mirror overlay gagal: ${cause.javaClass.simpleName}: ${cause.message}"
         }
         val decorated = if (usedSpec.contains(OVERLAY_MARKER)) "decorated+trusted" else "plain"
-        return "ok:${found.displayId}:${found.flags}:overlaydisplay+$decorated+$mirror"
+        // Refresh rate mode display overlay apa adanya (overlay
+        // display sistem tidak menerima requestedRefreshRate dari
+        // kita; vote 60Hz ada di surface host SurfaceView).
+        val refresh = try { found.refreshRate } catch (e: Throwable) { 0f }
+        return "ok:${found.displayId}:${found.flags}:" +
+            "overlaydisplay+$decorated+$mirror+refresh${refresh}Hz"
     }
 
     private fun waitForOverlayDisplay(dm: DisplayManager, before: Set<Int>, timeoutMs: Long): Display? {
