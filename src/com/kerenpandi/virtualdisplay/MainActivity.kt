@@ -95,6 +95,10 @@ class MainActivity : Activity() {
     private val presetChips = mutableListOf<TextView>()
     private val dpiChips = mutableListOf<TextView>()
     private val renderScaleChips = mutableListOf<TextView>()
+    private val predictionChips = mutableListOf<TextView>()
+    private val hoverChips = mutableListOf<TextView>()
+    private lateinit var smoothSummary: TextView
+    private lateinit var smoothRestoreButton: Button
     private lateinit var customPanel: LinearLayout
     private lateinit var customSummary: TextView
     private lateinit var customWidthInput: EditText
@@ -731,6 +735,83 @@ class MainActivity : Activity() {
                 "atau home bawaan tidak ditemukan/gagal — tidak pernah " +
                 "diganti diam-diam.",
         ))
+        content.addView(text("Mode Lancar (seperti native)", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
+        })
+        smoothSummary = guideText(SmoothModeSettings.summary(prefs)).apply {
+            (layoutParams as LinearLayout.LayoutParams).topMargin = 0
+        }
+        content.addView(smoothSummary)
+        content.addView(pillButton("Aktifkan Mode Lancar", primary = true) {
+            SmoothModeSettings.apply(prefs)
+            DiagLog.append(
+                "Mode Lancar diaktifkan: Sesuai layar 1:1, skala " +
+                    "render 100%, DPI ${SmoothModeSettings.SMOOTH_DPI}, " +
+                    "prediksi sentuh aktif, hover trackpad mati " +
+                    "(setelan sebelumnya disimpan).",
+            )
+            toast("Mode Lancar aktif bro — mulai sesi berikutnya ya.")
+            refresh()
+        }.apply { layoutParams = fullWidth(52, topMarginDp = 12) })
+        smoothRestoreButton = pillButton("Kembali ke setelan sebelumnya") {
+            if (SmoothModeSettings.restore(prefs)) {
+                DiagLog.append("Setelan sebelum Mode Lancar dikembalikan.")
+                toast("Setelan sebelumnya dikembalikan bro.")
+            }
+            refresh()
+        }.apply { layoutParams = fullWidth(52, topMarginDp = 10) }
+        content.addView(smoothRestoreButton)
+        content.addView(guideText(
+            "Mode Lancar mendekati layar native, bukan menyamai: " +
+                "mirror overlay display tetap satu komposisi ekstra " +
+                "(±1 frame) yang tidak bisa hilang pada metode ini. " +
+                "Resolusi Custom besar dan home/aplikasi yang berat " +
+                "di dalam layar virtual tetap lebih berat. Sesudah " +
+                "Mode Lancar kamu tetap bebas mengubah setelan manual " +
+                "di bawah.",
+        ))
+        content.addView(text("Prediksi sentuh geseran", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(listOf("Aktif", "Mati"), predictionChips) { index ->
+            SmoothModeSettings.setTouchPrediction(prefs, index == 0)
+            DiagLog.append(
+                "Prediksi sentuh dipilih: " +
+                    if (index == 0) "aktif" else "mati",
+            )
+            refresh()
+        })
+        content.addView(guideText(
+            "Geseran sentuh langsung satu jari diprediksi satu frame " +
+                "ke depan dari kecepatan terakhir (ala touch " +
+                "resampling Android), batas kecil, mati sendiri saat " +
+                "arah berbalik atau gerakan pelan. Klik dan ketikan " +
+                "tidak pernah diprediksi. Aktif otomatis di Mode Lancar.",
+        ))
+        content.addView(text("Hover trackpad", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(listOf("Aktif", "Mati"), hoverChips) { index ->
+            SmoothModeSettings.setTrackpadHover(prefs, index == 0)
+            DiagLog.append(
+                "Hover trackpad dipilih: " +
+                    if (index == 0) "aktif" else "mati",
+            )
+            refresh()
+        })
+        content.addView(guideText(
+            "Hover mengirim posisi kursor ke aplikasi layar virtual " +
+                "tiap frame saat kursor bergerak (efek hover), tapi " +
+                "bisa membangunkan aplikasi untuk redraw. Mode Lancar " +
+                "mematikannya; kursor tetap bergerak dan klik tetap " +
+                "akurat karena posisi dikirim tepat sebelum klik.",
+        ))
         content.addView(text("Preset resolusi", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1076,6 +1157,25 @@ class MainActivity : Activity() {
             val renderScale = RenderScaleSettings.read(prefs)
             renderScaleChips.forEachIndexed { i, chip ->
                 styleChip(chip, RenderScaleSettings.OPTIONS[i] == renderScale)
+            }
+            if (::smoothSummary.isInitialized) {
+                setTextIfChanged(smoothSummary, SmoothModeSettings.summary(prefs))
+            }
+            if (::smoothRestoreButton.isInitialized) {
+                smoothRestoreButton.visibility =
+                    if (SmoothModeSettings.hasSnapshot(prefs)) {
+                        View.VISIBLE
+                    } else {
+                        View.GONE
+                    }
+            }
+            val prediction = SmoothModeSettings.touchPrediction(prefs)
+            predictionChips.forEachIndexed { i, chip ->
+                styleChip(chip, (i == 0) == prediction)
+            }
+            val hover = SmoothModeSettings.trackpadHover(prefs)
+            hoverChips.forEachIndexed { i, chip ->
+                styleChip(chip, (i == 0) == hover)
             }
             val imeNow = try {
                 Settings.Secure.getString(

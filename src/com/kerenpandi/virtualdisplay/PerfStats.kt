@@ -32,6 +32,7 @@ object PerfStats {
     @Volatile private var touchAgeCount = 0L
     @Volatile private var touchAgeEmaMs = 0.0
     @Volatile private var touchAgeMaxMs = 0L
+    @Volatile private var predictedMoves = 0L
 
     @Volatile var uiFps = 0
     @Volatile private var jankFrames = 0L
@@ -61,6 +62,12 @@ object PerfStats {
         touchAgeCount = 0
         touchAgeEmaMs = 0.0
         touchAgeMaxMs = 0
+        predictedMoves = 0
+    }
+
+    /** Satu MOVE geseran langsung yang diprediksi satu frame. */
+    fun recordPredictedMove() {
+        predictedMoves++
     }
 
     /** Umur event sentuh saat disubmit (ms); bukan latensi tampil. */
@@ -175,6 +182,11 @@ object PerfStats {
                 "; sentuh->submit rata-rata " +
                     "${"%.1f".format(touchAgeEmaMs)} ms maks " +
                     "$touchAgeMaxMs ms (bukan latensi tampil)"
+            } else {
+                ""
+            }) +
+            (if (predictedMoves > 0) {
+                "; prediksi sentuh $predictedMoves event"
             } else {
                 ""
             }) +

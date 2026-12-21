@@ -58,6 +58,49 @@ Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
 keyboard, diagnostik, tentang). Logika sesi ada di
 `SessionController`, hanya dipakai host overlay.
 
+## v2.9.4 — Mode Lancar (seperti native) + prediksi sentuh
+
+Log uji terbaru membuktikan sisi aplikasi ini sudah bersih: jendela
+overlay HW-accelerated=YA (terbukti ter-attach), preset Sesuai layar
+Fullscreen 720x1650 jank UI 0/1392 frame, submit input 0,12 ms.
+Sisa delay adalah pipeline mirror (+1 komposisi) + render
+aplikasi/home di VD pada resolusi VD. Versi ini menyerang dua hal
+itu sejauh yang bisa dikendalikan:
+
+- **Mode Lancar (seperti native)** satu ketuk di Pengaturan >
+  Virtual Display: preset Sesuai layar (VD = area tampil 1:1, tanpa
+  scaling GPU), skala render mirror 100%, DPI 320, prediksi sentuh
+  aktif, hover trackpad mati. Setelan sebelumnya disimpan dan bisa
+  dikembalikan sekali ketuk ("Kembali ke setelan sebelumnya");
+  sesudahnya pengguna tetap bebas mengubah manual.
+- **Prediksi sentuh geseran langsung** (toggle Pengaturan, aktif di
+  Mode Lancar): posisi MOVE satu jari diproyeksikan satu frame
+  (16,7 ms) ke depan dari kecepatan terakhir, ala touch resampling
+  Android, offset maks 24 px host, mati saat arah berbalik atau
+  gerakan pelan (<0,35 px/ms). DOWN/UP/klik/ketikan/scroll tombol
+  arah tidak pernah diprediksi; UP tetap koordinat asli jari.
+  Jumlah event terprediksi tampil di diagnostik Performa.
+- **Hover trackpad** kini bisa dimatikan (toggle Pengaturan, mati di
+  Mode Lancar): tidak ada injeksi hover tiap vsync yang membangunkan
+  aplikasi di VD untuk redraw; kursor tetap bergerak dan klik tetap
+  akurat karena hover dikirim tepat sebelum klik.
+- **Paket frame VD diperbaiki tuntas**: token sesi mencegah callback
+  gfxinfo sesi lama menimpa ringkasan sesi baru, label home direset
+  tiap sesi, dan bila deteksi lokal kosong paket home dicari lewat
+  shell (di awal sesi untuk reset, saat berhenti untuk membaca) —
+  yang terukur home yang benar-benar jalan (mis.
+  `com.kerenpandi.desktop`), bukan paket aplikasi ini.
+- Refresh rate overlay display tercatat di log strategi dan vote
+  SurfaceView 60 Hz fixed-source kini tertulis di baris Jalur
+  gambar. Sampling Choreographer (1 detik ukur/4 detik tidur) dan
+  penjaga IME (2,5 detik saat IME terverifikasi) sudah ringan dan
+  tidak membangunkan UI tiap frame.
+- Jujur: Mode Lancar **mendekati** native, bukan menyamai. Mirror
+  overlay display tetap satu komposisi ekstra (±1 frame) yang tidak
+  bisa hilang pada metode ini; resolusi Custom besar dan
+  home/aplikasi berat di VD tetap lebih berat. Metode VirtualDisplay
+  langsung yang sudah dihapus tidak dihidupkan lagi.
+
 ## v2.9.3 — perbaikan diagnostik HW + paket gfxinfo + latensi terukur
 
 Uji v2.9.2 (skala render 55%, Custom 960x1080) tetap terasa delay dan

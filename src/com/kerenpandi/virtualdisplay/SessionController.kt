@@ -143,6 +143,13 @@ class SessionController(
     private var vdFramePackage: String? = null
     /** Paket yang gfxinfo-nya sudah di-reset di awal sesi ini. */
     private val vdFrameResetPackages = mutableSetOf<String>()
+    /** Token sesi performa: callback gfxinfo sesi lama tidak boleh
+     * menimpa ringkasan sesi baru yang sudah di-reset. */
+    private var perfSessionToken = 0
+    /** Prediksi sentuh geseran langsung (Mode Lancar / toggle). */
+    private var touchPredictionEnabled = false
+    /** Injeksi hover trackpad tiap vsync (Mode Lancar mematikannya). */
+    private var trackpadHoverEnabled = true
     /** HW-accelerated jendela overlay, ditangkap saat view TER-ATTACH. */
     private var windowHwCaptured: Boolean? = null
     private var windowHwLogged = false
@@ -290,14 +297,27 @@ class SessionController(
     fun startSession() {
         PerfStats.reset()
         sessionPerfLogged = false
+        perfSessionToken++
         vdFramePackage = null
+        vdFrameResetPackages.clear()
+        // Label home sesi lama tidak boleh dipakai memutuskan paket
+        // frame VD sesi ini.
+        launchedHomeComponent = "-"
+        resetTouchPrediction()
+        touchPredictionEnabled = SmoothModeSettings.touchPrediction(prefs)
+        trackpadHoverEnabled = SmoothModeSettings.trackpadHover(prefs)
         displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
         homeMode = prefs.getString("home_mode", "system") ?: "system"
         selectedPreset = prefs.getInt("selected_preset", 0).coerceIn(presets.indices)
         selectedDpi = prefs.getInt("selected_dpi", 1).coerceIn(dpiOptions.indices)
         log("Sesi dimulai — mode tampilan: " +
             (if (isFullscreen()) "Fullscreen" else "BlackBerry") +
-            ", resolusi terpilih: ${resolutionLabel()}")
+            ", resolusi terpilih: ${resolutionLabel()}" +
+            ", prediksi sentuh: " +
+            (if (touchPredictionEnabled) "aktif" else "mati") +
+            ", hover trackpad: " +
+            (if (trackpadHoverEnabled) "aktif" else "mati") +
+            (if (SmoothModeSettings.isActive(prefs)) ", Mode Lancar aktif" else ""))
         autoLaunchHome = true
         startVirtualDisplay()
     }
@@ -1686,6 +1706,25 @@ class SessionController(
         resetPkgs.forEach { pkg ->
             ShizukuShell.run(arrayOf("dumpsys", "gfxinfo", pkg, "reset"))
         }
+        if (systemHomeCandidates.isEmpty() && homeMode == "system") {
+            // Deteksi lokal kosong (package visibility): kandidat dari
+            // shell di-reset juga selagi sesi masih sangat awal, agar
+            // frame home yang benar-benar jalan ikut terukur bersih.
+            val token = perfSessionToken
+            detectSystemHomeCandidatesShell { list ->
+                if (token != perfSessionToken) return@detectSystemHomeCandidatesShell
+                systemHomeCandidates = list
+                list.map { it.packageName }.distinct()
+                    .filter { it !in vdFrameResetPackages }
+                    .take(4)
+                    .forEach { pkg ->
+                        vdFrameResetPackages.add(pkg)
+                        ShizukuShell.run(
+                            arrayOf("dumpsys", "gfxinfo", pkg, "reset"),
+                        )
+                    }
+            }
+        }
         val openDrawer = pendingOpenDrawer
         pendingOpenDrawer = false
         val shouldLaunch = autoLaunchHome
@@ -1774,24 +1813,43 @@ class SessionController(
 
     /** Baca frame VD (gfxinfo home) sekali saat berhenti, lalu log. */
     private fun queryVdFramesAndLogPerf() {
-        // Putuskan paket saat berhenti: komponen home yang benar-benar
-        // jalan di VD sudah diketahui sekarang.
-        val pkg = homePackageForGfxInfo()
-        vdFramePackage = pkg
+        // Token sesi: callback gfxinfo yang terlambat dari sesi lama
+        // tidak boleh menimpa ringkasan sesi baru (sumber label paket
+        // lama yang masih muncul di status sesi berikutnya).
+        val token = perfSessionToken
         if (!ShizukuShell.isReady()) {
             log("Performa sesi: ${PerfStats.summary()}")
             return
         }
-        ShizukuShell.run(arrayOf("dumpsys", "gfxinfo", pkg, "framestats")) { result ->
-            handler.post {
-                PerfStats.recordVdGfxInfo(
-                    result, vdFrameLabel(pkg),
-                    wasReset = pkg in vdFrameResetPackages,
-                )
-                log("Frame VD: ${PerfStats.vdFrameSummary}")
-                log("Performa sesi: ${PerfStats.summary()}")
-                refreshInfo()
+        fun query(pkg: String) {
+            vdFramePackage = pkg
+            ShizukuShell.run(arrayOf("dumpsys", "gfxinfo", pkg, "framestats")) { result ->
+                handler.post {
+                    if (token != perfSessionToken) return@post
+                    PerfStats.recordVdGfxInfo(
+                        result, vdFrameLabel(pkg),
+                        wasReset = pkg in vdFrameResetPackages,
+                    )
+                    log("Frame VD: ${PerfStats.vdFrameSummary}")
+                    log("Performa sesi: ${PerfStats.summary()}")
+                    refreshInfo()
+                }
             }
+        }
+        // Putuskan paket saat berhenti: komponen home yang benar-benar
+        // jalan di VD sudah diketahui sekarang.
+        val pkg = homePackageForGfxInfo()
+        if (pkg != context.packageName || homeMode != "system") {
+            query(pkg)
+            return
+        }
+        // Home bawaan tapi paket belum diketahui (deteksi lokal kosong
+        // karena package visibility): tanya lewat shell dulu, jangan
+        // jatuh ke paket kita sendiri.
+        detectSystemHomeCandidatesShell { list ->
+            if (token != perfSessionToken) return@detectSystemHomeCandidatesShell
+            systemHomeCandidates = list
+            query(list.firstOrNull()?.packageName ?: pkg)
         }
     }
 
@@ -1977,7 +2035,13 @@ class SessionController(
             "Jalur gambar: overlay display $vdW\u00d7$vdH -> mirror " +
             "${if (lastMirrorW > 0) "$lastMirrorW\u00d7$lastMirrorH" else "-"} " +
             "(skala render $lastScale%, buffer/VD $scale, scaling sekali) " +
-            "-> SurfaceView$suffix; ADPF: $adpfStatus\n"
+            "-> SurfaceView$suffix; vote SurfaceView 60Hz fixed-source" +
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                " seamless"
+            } else {
+                ""
+            }) +
+            "; ADPF: $adpfStatus\n"
     }
 
     private fun typingToDisplay(): Boolean = displayId >= 0 && ShizukuShell.isReady()
@@ -3337,8 +3401,13 @@ class SessionController(
     private val trackpadListener = object : TrackpadView.Listener {
         override fun onMove(dx: Float, dy: Float) {
             moveCursor(dx, dy)
-            pendingHover = true
-            scheduleMouseFlush()
+            // Hover mati (Mode Lancar): kursor visual tetap bergerak,
+            // tapi tidak ada injeksi hover tiap vsync yang membangunkan
+            // aplikasi di VD. Klik tetap mengirim hover sebelum DOWN.
+            if (trackpadHoverEnabled) {
+                pendingHover = true
+                scheduleMouseFlush()
+            }
         }
 
         override fun onTap() {
@@ -3410,6 +3479,75 @@ class SessionController(
     private var touchDownAt = 0L
     private var lastTouchToastAtMs = 0L
 
+    // Prediksi sentuh geseran langsung (ala touch resampling Android):
+    // posisi MOVE satu jari diproyeksikan satu frame (16,7ms) ke depan
+    // dari kecepatan terakhir agar gambar mengikuti jari tanpa menunggu
+    // pipeline mirror. Batas ketat: hanya MOVE satu pointer, kecepatan
+    // cukup, arah tidak berbalik, offset maks 24px host. DOWN/UP/CANCEL,
+    // klik, ketikan, dan scroll tombol arah tidak pernah diprediksi;
+    // UP tetap koordinat asli jari.
+    private var predLastX = 0f
+    private var predLastY = 0f
+    private var predLastTime = 0L
+    private var predVelX = 0f
+    private var predVelY = 0f
+    private var predHasSample = false
+
+    private fun resetTouchPrediction() {
+        predHasSample = false
+        predVelX = 0f
+        predVelY = 0f
+        predLastTime = 0L
+    }
+
+    /** Offset prediksi (px host) untuk MOVE ini; 0,0 bila tidak layak. */
+    private fun touchPredictionOffset(event: MotionEvent): Pair<Float, Float> {
+        if (!touchPredictionEnabled ||
+            event.actionMasked != MotionEvent.ACTION_MOVE ||
+            event.pointerCount != 1
+        ) {
+            return 0f to 0f
+        }
+        val dt = event.eventTime - predLastTime
+        if (!predHasSample || dt !in 4L..40L) return 0f to 0f
+        val velX = (event.x - predLastX) / dt
+        val velY = (event.y - predLastY) / dt
+        val speed = hypot(velX, velY)
+        // Gerakan pelan/presisi tidak diprediksi.
+        if (speed < 0.35f) return 0f to 0f
+        // Arah berbalik dari kecepatan sebelumnya: jangan prediksi.
+        if ((predVelX != 0f || predVelY != 0f) &&
+            velX * predVelX + velY * predVelY <= 0f
+        ) {
+            return 0f to 0f
+        }
+        var offsetX = velX * 16.7f
+        var offsetY = velY * 16.7f
+        val magnitude = hypot(offsetX, offsetY)
+        val maxOffset = 24f
+        if (magnitude > maxOffset) {
+            offsetX *= maxOffset / magnitude
+            offsetY *= maxOffset / magnitude
+        }
+        return offsetX to offsetY
+    }
+
+    private fun recordTouchSample(event: MotionEvent) {
+        if (event.pointerCount != 1) {
+            resetTouchPrediction()
+            return
+        }
+        val dt = event.eventTime - predLastTime
+        if (predHasSample && dt in 4L..40L) {
+            predVelX = (event.x - predLastX) / dt
+            predVelY = (event.y - predLastY) / dt
+        }
+        predLastX = event.x
+        predLastY = event.y
+        predLastTime = event.eventTime
+        predHasSample = true
+    }
+
     private fun handlePreviewTouch(view: View, event: MotionEvent): Boolean {
         if (displayId < 0) return true
         if (!ShizukuShell.isReady()) {
@@ -3428,10 +3566,22 @@ class SessionController(
                 touchDownY = event.y
                 touchDownAt = System.currentTimeMillis()
                 view.parent?.requestDisallowInterceptTouchEvent(true)
+                resetTouchPrediction()
+                recordTouchSample(event)
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 view.parent?.requestDisallowInterceptTouchEvent(false)
+                resetTouchPrediction()
+            }
         }
+        // Offset prediksi dihitung dari sampel SEBELUMNYA, baru sampel
+        // event ini dicatat. Hanya MOVE yang bisa punya offset.
+        val (predictX, predictY) = touchPredictionOffset(event)
+        if (event.actionMasked == MotionEvent.ACTION_MOVE) {
+            recordTouchSample(event)
+        }
+        val predicted = predictX != 0f || predictY != 0f
+        if (predicted) PerfStats.recordPredictedMove()
         // Latensi jujur yang bisa diukur: umur event sentuh saat
         // disubmit ke injeksi (eventTime -> sekarang). Bukan latensi
         // tampil ujung-ke-ujung; itu tidak diklaim.
@@ -3447,7 +3597,7 @@ class SessionController(
         }
         val needsScale = view.width > 0 && view.height > 0 &&
             (view.width != currentWidth || view.height != currentHeight)
-        if (!needsScale) {
+        if (!needsScale && !predicted) {
             // Jalur 1:1 (preset Sesuai layar, yang paling sering):
             // teruskan event asli tanpa salinan MotionEvent.obtain.
             // Transaksi AIDL oneway memarshal event secara sinkron
@@ -3468,11 +3618,22 @@ class SessionController(
         }
         val forwarded = MotionEvent.obtain(event)
         try {
-            touchScaleMatrix.setScale(
-                currentWidth.toFloat() / view.width,
-                currentHeight.toFloat() / view.height,
-            )
-            forwarded.transform(touchScaleMatrix)
+            if (predicted) {
+                // Salinan saja yang digeser; event asli sistem dan
+                // koordinat UP berikutnya tetap asli jari. Dibatasi
+                // di dalam rect view agar tidak keluar area VD.
+                forwarded.setLocation(
+                    (event.x + predictX).coerceIn(0f, (view.width - 1).coerceAtLeast(0).toFloat()),
+                    (event.y + predictY).coerceIn(0f, (view.height - 1).coerceAtLeast(0).toFloat()),
+                )
+            }
+            if (needsScale) {
+                touchScaleMatrix.setScale(
+                    currentWidth.toFloat() / view.width,
+                    currentHeight.toFloat() / view.height,
+                )
+                forwarded.transform(touchScaleMatrix)
+            }
             forwarded.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
             if (!ShizukuShell.injectMotionEvent(forwarded, displayId)) {
                 directInputOk = false
