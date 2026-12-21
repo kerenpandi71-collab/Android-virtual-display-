@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import rikka.shizuku.Shizuku
 import java.util.concurrent.Executors
@@ -92,7 +94,7 @@ object ShizukuShell {
             .daemon(false)
             .processNameSuffix("privileged")
             .debuggable(false)
-            .version(3)
+            .version(4)
             .also { args = it }
         try {
             Shizuku.bindUserService(userServiceArgs, connection)
@@ -196,6 +198,62 @@ object ShizukuShell {
             onResult(try {
                 current.injectMotion(displayId, action, x, y, downTime, eventTime)
             } catch (e: Exception) { false })
+        }
+    }
+
+    /**
+     * Teruskan MotionEvent apa adanya lewat AIDL oneway, langsung dari
+     * thread pemanggil (UI) tanpa antrean executor: tidak ada throttle,
+     * tidak ada IPC sinkron yang menunggu hasil. false = proses
+     * privileged belum terhubung / binder gagal, pemanggil fallback shell.
+     */
+    fun injectMotionEvent(event: MotionEvent, displayId: Int): Boolean {
+        val current = service ?: return false
+        return try {
+            current.injectMotionEvent(event, displayId)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Injeksi KeyEvent down/up async lewat AIDL oneway. */
+    fun injectKeyEvent(event: KeyEvent, displayId: Int): Boolean {
+        val current = service ?: return false
+        return try {
+            current.injectKeyEvent(event, displayId)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Ikat ulang Surface host (SurfaceView) ke display yang hidup. */
+    fun setDisplaySurface(surface: Surface, onResult: (Boolean) -> Unit = {}) {
+        val current = service
+        if (current == null) { onResult(false); return }
+        executor.execute {
+            onResult(try { current.setDisplaySurface(surface) } catch (e: Exception) { false })
+        }
+    }
+
+    /** Ubah ukuran display privileged (surfaceChanged ukuran berubah). */
+    fun resizeVirtualDisplay(width: Int, height: Int, dpi: Int, onResult: (Boolean) -> Unit = {}) {
+        val current = service
+        if (current == null) { onResult(false); return }
+        executor.execute {
+            onResult(try {
+                current.resizeVirtualDisplay(width, height, dpi)
+            } catch (e: Exception) { false })
+        }
+    }
+
+    /** Diagnostik hasil injeksi langsung dari proses privileged. */
+    fun inputDiagnostics(onResult: (String) -> Unit) {
+        val current = service
+        if (current == null) { onResult("belum terhubung"); return }
+        executor.execute {
+            onResult(try { current.inputDiagnostics() } catch (e: Exception) { "error" })
         }
     }
 

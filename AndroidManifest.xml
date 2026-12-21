@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kerenpandi.virtualdisplay"
-    android:versionCode="5"
-    android:versionName="2.2.0">
+    android:versionCode="6"
+    android:versionName="2.3.0">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -82,23 +82,28 @@
             android:value="true" />
 
         <!--
-          Secondary home launcher: home khusus display sekunder.
-          launchMode singleTop (bukan singleTask/singleInstance) agar bisa
-          ada satu instance per display dan adaptif ukuran, sesuai syarat
-          kategori SECONDARY_HOME. Sistem hanya meluncurkannya otomatis di
-          virtual display milik sistem; di display buatan aplikasi/shell,
-          MainActivity yang meluncurkannya satu kali.
+          Secondary home: lapisan desktop display sekunder, mengikuti cara
+          desktop display sistem (seperti Dextop). singleTask + taskAffinity
+          sendiri agar selalu satu task di bawah jendela aplikasi dan tombol
+          Home mengembalikannya ke depan tanpa task baru. Tema wallpaper
+          fullscreen: latar wallpaper sistem tembus di belakang widget
+          Minimal OS. Pada display trusted+decorated, WindowManager sendiri
+          yang memulai SECONDARY_HOME ini; MainActivity hanya meluncurkan
+          manual bila sistem tidak memulainya (fallback), jadi exported=true
+          dipertahankan untuk jalur shell/manual itu.
         -->
         <activity
             android:name=".SecondaryHomeActivity"
             android:exported="true"
             android:label="Virtual Display Home"
-            android:launchMode="singleTop"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.kerenpandi.virtualdisplay.secondaryhome"
             android:excludeFromRecents="true"
             android:resizeableActivity="true"
             android:hardwareAccelerated="true"
+            android:theme="@android:style/Theme.Wallpaper.NoTitleBar.Fullscreen"
             android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"
-            android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|density">
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.SECONDARY_HOME" />

@@ -11,6 +11,13 @@ package com.kerenpandi.virtualdisplay
  */
 object DrawerBridge {
     @Volatile var drawerOpen: Boolean = false
+
+    /**
+     * Display tempat SecondaryHomeActivity sedang hidup (-1 = tidak ada).
+     * Dipakai MainActivity agar tidak meluncurkan duplikat bila sistem
+     * sendiri sudah memulai secondary home di display decorated.
+     */
+    @Volatile var homeDisplayId: Int = -1
     @Volatile var safeMode: Boolean = false
     @Volatile var query: String = ""
 

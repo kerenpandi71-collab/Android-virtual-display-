@@ -12,18 +12,20 @@ Shizuku itu sendiri.
 
 - **Untuk apa:** menerima binder dari server Shizuku dan meminta persetujuan
   pengguna memakai proses privileged (identitas shell uid 2000 / root).
-  Proses itu membuat VirtualDisplay *trusted* milik shell (Surface
-  pratinjau diteruskan lewat AIDL), menjalankan
+  Proses itu membuat display lewat IDisplayManager sistem
+  (trusted + SHOW_SYSTEM_DECORATIONS, Surface host SurfaceView diteruskan
+  lewat AIDL; fallback DisplayManager konteks shell), menjalankan
   `am start --display <id> --windowingMode 1 ...` (secondary home sebagai
   activity type HOME dan aplikasi yang dibuka dari home itu, selalu
-  fullscreen), injeksi InputEvent langsung untuk ketikan/sentuhan
-  (fallback `input -d <id> ...`), serta **freeform guard sementara**:
-  membaca nilai asli `enable_freeform_support` dan
+  fullscreen), injeksi InputEvent langsung async untuk ketikan/sentuhan
+  (AIDL oneway, fallback `input -d <id> ...`), serta — **hanya di jalur
+  aman fallback** bila display decorated+trusted gagal — **freeform guard
+  sementara**: membaca nilai asli `enable_freeform_support` dan
   `force_desktop_mode_on_external_displays`, mematikannya selama display
-  aktif agar SystemUI HyperOS tidak membuat dekorasi freeform yang crash,
-  lalu memulihkannya persis (termasuk menghapus bila semula null) saat
-  display berhenti/aplikasi dibuka lagi. Nilai asli disimpan di
-  SharedPreferences aplikasi dan di proses privileged.
+  aktif, lalu memulihkannya persis (termasuk menghapus bila semula null)
+  saat display berhenti/aplikasi dibuka lagi. Di jalur utama
+  decorated+trusted setting global itu tidak diubah sama sekali. Nilai
+  asli disimpan di SharedPreferences aplikasi dan di proses privileged.
   `force_resizable_activities` hanya dibaca untuk diagnostik di menu Atur.
   Tidak ada izin Android baru untuk arsitektur secondary home ini:
   `SecondaryHomeActivity` hanya deklarasi intent-filter
@@ -54,7 +56,7 @@ Shizuku itu sendiri.
 |---|---|---|
 | `QUERY_ALL_PACKAGES` | ❌ Tidak | `<queries>` intent launcher cukup; jauh lebih sempit. |
 | `POST_NOTIFICATIONS` | ❌ Tidak | Tidak ada notifikasi yang perlu ditampilkan. |
-| `FOREGROUND_SERVICE` (+ tipe FGS Android 14) | ❌ Tidak (untuk sekarang) | Virtual display terikat `Surface` dari `TextureView` pratinjau; kalau aplikasi ke latar, permukaan dihancurkan sistem dan display mati — foreground service tidak bisa menyelamatkan permukaan itu. Selama pratinjau terlihat, proses tidak akan dibunuh. Kalau nanti ada mode "display tetap hidup di latar" (permukaan offscreen), barulah FGS tipe `specialUse`/`mediaProjection` dievaluasi lagi beserta `POST_NOTIFICATIONS`. |
+| `FOREGROUND_SERVICE` (+ tipe FGS Android 14) | ❌ Tidak (untuk sekarang) | Virtual display terikat `Surface` host `SurfaceView`; kalau aplikasi ke latar, permukaan dihancurkan sistem dan display mati — foreground service tidak bisa menyelamatkan permukaan itu. Selama host terlihat, proses tidak akan dibunuh. Kalau nanti ada mode "display tetap hidup di latar" (permukaan offscreen), barulah FGS tipe `specialUse`/`mediaProjection` dievaluasi lagi beserta `POST_NOTIFICATIONS`. |
 | `WAKE_LOCK` | ❌ Tidak | Cukup `FLAG_KEEP_SCREEN_ON` pada jendela selama display hidup; tidak perlu menahan CPU saat layar mati. |
 | `SYSTEM_ALERT_WINDOW` (overlay) | ❌ Tidak | Semua UI (pratinjau, keyboard, panel pengaturan) berada di dalam jendela aplikasi sendiri. |
 | `AccessibilityService` | ❌ Tidak | Input diinjeksi lewat Shizuku, bukan aksesibilitas. Layanan aksesibilitas izinnya sangat sensitif dan tidak diperlukan. |

@@ -25,6 +25,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.BaseAdapter
 import android.widget.FrameLayout
@@ -40,13 +41,18 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Secondary home launcher (kategori SECONDARY_HOME) di dalam virtual display.
+ * Secondary home (kategori SECONDARY_HOME): lapisan desktop virtual
+ * display, mengikuti cara desktop display sistem (seperti Dextop, kode
+ * orisinal). singleTask + taskAffinity sendiri + tema wallpaper fullscreen
+ * membuatnya selalu di bawah jendela aplikasi; pada display
+ * trusted+decorated WindowManager sendiri yang memulainya, MainActivity
+ * hanya fallback manual. Wallpaper sistem tembus di belakang lapisan
+ * Minimal OS gelap semi-transparan; jam/tanggal/agenda adalah widget
+ * desktop, dock aplikasi cepat menempel di bawah area display.
  *
- * v2.2: pencarian drawer adalah TextView kustom yang diperbarui lewat
- * [DrawerBridge] dari keyboard BlackBerry — tanpa EditText, tanpa fokus IME,
- * jadi keyboard Android pengguna tidak pernah muncul/berbentrok di sini.
- * Ikon aplikasi asli di-decode+scale sekali di background dan di-cache
- * sebagai bitmap ukuran tampil; drawer grid 4 kolom dengan ViewHolder.
+ * Pencarian drawer adalah TextView kustom lewat [DrawerBridge] dari
+ * keyboard BlackBerry — tanpa EditText, tanpa fokus IME. Ikon aplikasi
+ * asli di-cache sebagai bitmap ukuran tampil; drawer grid 4 kolom.
  */
 class SecondaryHomeActivity : Activity() {
 
@@ -83,7 +89,10 @@ class SecondaryHomeActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Lapisan desktop: wallpaper sistem tampil di belakang home ini.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
         ownDisplayId = currentDisplayId()
+        DrawerBridge.homeDisplayId = ownDisplayId
         DrawerBridge.safeMode = intent?.getBooleanExtra(EXTRA_SAFE_MODE, false) == true
         setContentView(buildUi())
         DrawerBridge.onQueryChanged = { q -> runOnUiThread { applyQuery(q) } }
@@ -98,6 +107,7 @@ class SecondaryHomeActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         ownDisplayId = currentDisplayId()
+        DrawerBridge.homeDisplayId = ownDisplayId
         if (intent?.hasExtra(EXTRA_SAFE_MODE) == true) {
             DrawerBridge.safeMode = intent.getBooleanExtra(EXTRA_SAFE_MODE, false)
         }
@@ -126,6 +136,8 @@ class SecondaryHomeActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        ownDisplayId = currentDisplayId()
+        DrawerBridge.homeDisplayId = ownDisplayId
         hideSystemIme()
         handler.removeCallbacks(ticker)
         handler.post(ticker)
@@ -137,6 +149,9 @@ class SecondaryHomeActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (DrawerBridge.homeDisplayId == ownDisplayId) {
+            DrawerBridge.homeDisplayId = -1
+        }
         DrawerBridge.updateDrawerOpen(false)
         DrawerBridge.onQueryChanged = null
         DrawerBridge.onEnter = null
@@ -193,8 +208,16 @@ class SecondaryHomeActivity : Activity() {
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-            setPadding(dp(24), dp(18), dp(24), dp(18))
+            // Gradasi hitam semi-transparan: wallpaper sistem tetap tembus
+            // samar di belakang widget Minimal OS (lapisan desktop).
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#D9000000"),
+                    Color.parseColor("#F2000000"),
+                ),
+            )
+            setPadding(dp(24), dp(14), dp(24), dp(10))
         }
 
         val statusRow = LinearLayout(this).apply {
@@ -226,7 +249,7 @@ class SecondaryHomeActivity : Activity() {
         dayText = label("", 43f, Color.WHITE, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(16) }
+            ).apply { topMargin = dp(10) }
         }
         root.addView(dayText)
         dateText = label("", 16f, Color.parseColor("#C9CDD4")).apply {
@@ -258,40 +281,99 @@ class SecondaryHomeActivity : Activity() {
         root.addView(agendaCard())
         root.addView(quickGrid())
 
-        val allApps = label("Semua Aplikasi  ›", 15f, Color.WHITE, bold = true).apply {
-            gravity = Gravity.CENTER
-            isClickable = true
-            background = rounded(Color.parseColor("#E5484D"), 999)
-            setPadding(dp(20), dp(12), dp(20), dp(12))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(14) }
-            setOnClickListener { openDrawer() }
-        }
-        root.addView(allApps)
-
-        root.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
-            )
-        })
-        root.addView(label(
-            "Home kembali ke sini · aplikasi dibuka fullscreen dari home ini",
-            11.5f, DIM,
-        ).apply { gravity = Gravity.CENTER })
-
         val homeScroll = ScrollView(this).apply {
-            setBackgroundColor(Color.BLACK)
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             addView(root)
         }
+        val desktop = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(homeScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(dock())
+        }
         drawerPanel = buildDrawer()
         return FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            addView(homeScroll, FrameLayout.LayoutParams(-1, -1))
+            addView(desktop, FrameLayout.LayoutParams(-1, -1))
             addView(drawerPanel, FrameLayout.LayoutParams(-1, -1))
         }
+    }
+
+    /**
+     * Dock desktop menempel di bawah area display: aplikasi cepat +
+     * tombol Semua Aplikasi di tengah membuka drawer.
+     */
+    private fun dock(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.parseColor("#E6121418"), 22, Color.parseColor("#2A2E35"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(16), dp(6), dp(16), dp(12)) }
+        }
+        val items = quickItems()
+        fun dockCell(item: QuickItem): View {
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                isClickable = true
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { launchIntentOnThisDisplay(item.intent(), item.name) }
+            }
+            val iconFrame = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+            }
+            iconFrame.addView(LineIconView(this, item.kind), FrameLayout.LayoutParams(-1, -1))
+            val realIcon = ImageView(this).apply {
+                visibility = View.GONE
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+            iconFrame.addView(realIcon, FrameLayout.LayoutParams(-1, -1))
+            quickIconViews["dock-" + item.key] = realIcon
+            cell.addView(iconFrame)
+            cell.addView(label(item.name, 10f, Color.parseColor("#E6E8EC")).apply {
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(3) }
+            })
+            return cell
+        }
+        // Telepon, Pesan | Semua Aplikasi | Kamera, Jam
+        bar.addView(dockCell(items[4]))
+        bar.addView(dockCell(items[5]))
+        val allApps = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            isClickable = true
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { openDrawer() }
+        }
+        allApps.addView(label("▦", 20f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#E5484D"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+        })
+        allApps.addView(label("Semua Aplikasi", 10f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(3) }
+        })
+        bar.addView(allApps)
+        bar.addView(dockCell(items[6]))
+        bar.addView(dockCell(items[2]))
+        return bar
     }
 
     private fun agendaCard(): View {
@@ -322,7 +404,7 @@ class SecondaryHomeActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(9), 0, dp(9))
+            setPadding(0, dp(7), 0, dp(7))
             if (onClick != null) {
                 isClickable = true
                 setOnClickListener { onClick() }
@@ -403,14 +485,14 @@ class SecondaryHomeActivity : Activity() {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
                     background = rounded(Color.parseColor("#101215"), 16, Color.parseColor("#1E2126"))
-                    setPadding(dp(4), dp(11), dp(4), dp(9))
+                    setPadding(dp(4), dp(8), dp(4), dp(7))
                     isClickable = true
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         .apply { if (index > 0) marginStart = dp(8) }
                     setOnClickListener { launchIntentOnThisDisplay(item.intent(), item.name) }
                 }
                 val iconFrame = FrameLayout(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+                    layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
                 }
                 iconFrame.addView(LineIconView(this, item.kind), FrameLayout.LayoutParams(-1, -1))
                 val realIcon = ImageView(this).apply {
@@ -448,6 +530,7 @@ class SecondaryHomeActivity : Activity() {
                         resolved.loadIcon(packageManager)
                     } ?: continue
                     loaded[item.key] = bitmap
+                    loaded["dock-" + item.key] = bitmap
                 } catch (e: Throwable) {
                     // Ikon garis tetap tampil sebagai fallback.
                 }

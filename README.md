@@ -22,17 +22,21 @@ bagian bawah ±37%. Resolusi layar virtual default mengikuti aspek area atas
 (lebar 720, tinggi mengikuti rasio, ±720×1042 di Redmi 12C) supaya aplikasi
 di dalamnya tidak gepeng/terpotong. Seluruh kode di repo ini orisinal.
 
-Dengan bantuan **Shizuku**, layar virtual dibuat oleh proses privileged
-(shell) sebagai display *trusted* yang dikenal SystemUI, aplikasi dibuka
-fullscreen dari secondary home, ketikan/sentuhan diinjeksi langsung
-(`InputManager.injectInputEvent`, fallback `input -d`), dan mode
-freeform/desktop dimatikan sementara selama display aktif (freeform guard,
-dipulihkan persis sesudahnya).
+Mesin display mengikuti **cara kerja desktop display sistem** (seperti
+yang dipakai [NarYuki/Dextop](https://github.com/NarYuki/Dextop); kode di
+repo ini orisinal, bukan salinan Dextop yang berlisensi GPL-3.0): host
+**SurfaceView** 1:1, display dibuat proses privileged Shizuku lewat
+**IDisplayManager** sistem sebagai display *trusted* +
+`SHOW_SYSTEM_DECORATIONS`, secondary home sebagai lapisan desktop
+(singleTask, tema wallpaper), dan input diteruskan apa adanya secara
+async. Freeform guard v2.2 hanya dipakai di jalur aman fallback.
 
 ## Fitur
 
-- **Buat / hentikan VirtualDisplay** lewat `DisplayManager.createVirtualDisplay`
-  dengan `Surface` dari `TextureView`, tanpa root.
+- **Host SurfaceView 1:1** (v2.3, menggantikan TextureView v2.2 yang ada
+  salinan GPU ekstra): buffer VirtualDisplay ditulis langsung ke surface
+  SurfaceView dan dikomposisi SurfaceFlinger; ukuran buffer persis piksel
+  area atas, vote frame rate 60Hz fixed-source, sentuhan dipetakan 1:1.
 - **Preset resolusi**: *Sesuai layar* (default, mengikuti aspek area atas),
   1280×720, 1920×1080, 1080×1920 (portrait), plus kepadatan
   **160 / 240 / 320 / 420 dpi** di menu Atur. Preset yang aspeknya beda
@@ -51,25 +55,31 @@ dipulihkan persis sesudahnya).
   - Kartu status: *belum terinstall / belum jalan / izin belum diberikan /
     menghubungkan / siap*, tombol minta izin, tombol buka aplikasi Shizuku,
     dan panduan singkat menyalakan Shizuku.
-  - Proses privileged (`UserService` + AIDL) **membuat VirtualDisplay
-    trusted milik shell** (Surface pratinjau diteruskan lewat AIDL), lalu
-    menjalankan `am start --display <displayId> --windowingMode 1 ...`
-    untuk secondary home dan aplikasi yang dibuka dari home itu — selalu
-    fullscreen, tidak pernah freeform. Output/error perintah ditampilkan
-    apa adanya di catatan aplikasi.
-  - Ketikan dan sentuhan diinjeksi langsung sebagai KeyEvent/MotionEvent
-    ke display tujuan (aliran down/move/up ter-throttle ±60Hz untuk
-    sentuhan), antre berurutan; perintah shell `input -d` hanya fallback
-    bila injeksi langsung ditolak.
-  - **Freeform guard**: sebelum display dibuat, nilai asli
-    `enable_freeform_support` dan `force_desktop_mode_on_external_displays`
-    dibaca dan disimpan (SharedPreferences + proses privileged), keduanya
-    dimatikan selama display aktif, lalu dipulihkan persis — termasuk
-    menghapus kembali bila semula tidak ada (null) — saat display berhenti
-    atau aplikasi dibuka lagi setelah terbunuh.
-    `force_resizable_activities` hanya dibaca untuk diagnostik.
-  - **Mode aman** (manual di menu Atur, otomatis bila guard gagal): hanya
-    secondary home + keyboard, aplikasi pihak ketiga tidak dibuka.
+  - Proses privileged (`UserService` + AIDL) **membuat display lewat
+    IDisplayManager sistem** (`VirtualDisplayConfig.Builder` refleksi,
+    package `com.android.shell`, `setRequestedRefreshRate(60)` di
+    Android 14+). Tangga flag mulai
+    `PUBLIC|PRESENTATION|OWN_CONTENT_ONLY|SUPPORTS_TOUCH|SHOW_SYSTEM_DECORATIONS|TRUSTED`,
+    lalu kemampuan opsional dikurangi bertahap bila firmware menolak;
+    fallback berikutnya DisplayManager konteks shell, lalu display buatan
+    aplikasi. `OWN_FOCUS` sengaja tidak dipakai (IME tidak mengikuti
+    jendela aktif di HyperOS). Strategi yang berhasil tampil di menu Atur.
+  - Ketikan dan sentuhan diteruskan **apa adanya** sebagai
+    KeyEvent/MotionEvent (downTime/eventTime asli, historical points,
+    semua pointer) lewat AIDL **oneway** + injeksi async — tanpa throttle
+    buatan, tanpa antrean proses shell. Perintah shell `input -d` hanya
+    fallback bila injeksi langsung terbukti ditolak (diagnostik di Atur).
+  - **Freeform guard hanya jalur aman fallback**: bila strategi
+    decorated+trusted gagal, nilai asli `enable_freeform_support` dan
+    `force_desktop_mode_on_external_displays` dibaca/disimpan
+    (SharedPreferences + proses privileged), dimatikan selama display
+    aktif, lalu dipulihkan persis — termasuk menghapus kembali bila semula
+    null — saat display berhenti/aplikasi dibuka lagi. Di jalur utama
+    decorated+trusted setting itu **tidak** diubah, agar secondary home
+    sistem tidak terhalang. `force_resizable_activities` hanya dibaca.
+  - **Mode aman** (manual di menu Atur, otomatis bila display fallback dan
+    guard gagal): hanya secondary home + keyboard, aplikasi pihak ketiga
+    tidak dibuka.
   - Tombol navigasi **Back / Recents** lewat `input -d <displayId> keyevent`;
     **Home** memfokuskan kembali secondary home di layar virtual (bukan
     keyevent Home sistem).
@@ -82,27 +92,34 @@ dipulihkan persis sesudahnya).
 
 ## Cara kerja singkat
 
-1. Bila Shizuku siap, proses privileged-nya membuat `VirtualDisplay`
-   *trusted* milik shell dengan permukaan render dari `TextureView`
-   pratinjau. Display trusted dikenal SystemUI (WM Shell), sehingga
-   dekorasi jendela tidak menabrak `Display` null seperti crash
-   `CaptionWindowDecoration` di HyperOS pada v2.0.1 (display buatan
-   aplikasi tidak trusted + task freeform). Tanpa Shizuku, display dibuat
-   aplikasi biasa sebagai fallback.
-2. `SecondaryHomeActivity` (kategori `SECONDARY_HOME`, `singleTop`,
-   adaptif ukuran) diluncurkan **satu kali** ke display itu, selalu
-   fullscreen (`--windowingMode 1`). Catatan: sistem hanya meluncurkan
-   secondary home secara otomatis di virtual display **milik sistem**;
-   di display ini aplikasi utama yang meluncurkannya.
-3. Aplikasi lain dibuka dari grid/drawer secondary home, juga selalu
-   fullscreen di display yang sama. Mode freeform sengaja tidak dipakai.
-   Flag `MULTIPLE_TASK`/`NEW_DOCUMENT` lama dibuang.
-4. Sentuhan pada pratinjau dipetakan ke koordinat display lalu diinjeksi
-   langsung dari proses privileged Shizuku. Pencarian drawer diperbarui
-   lewat jembatan internal dari keyboard BlackBerry — tanpa EditText/IME,
-   jadi keyboard Android pengguna tidak muncul/berbentrok.
-5. Menghentikan/membuat ulang display: secondary home difokuskan dulu dan
-   diberi jeda agar transisi task selesai, baru display dilepas.
+1. Host area atas adalah **SurfaceView**; buffer VirtualDisplay ditulis
+   langsung ke surface-nya dan dikomposisi SurfaceFlinger (v2.2 memakai
+   TextureView+SurfaceTexture: ada salinan GPU ekstra, terasa lemot).
+   Ukuran buffer persis piksel area atas (720×±1042 di Redmi 12C).
+2. Bila Shizuku siap, proses privileged membuat display lewat
+   **IDisplayManager** sistem dengan tangga flag decorated+trusted di
+   atas. Display seperti itu dikenal WindowManager/SystemUI seperti
+   secondary display sistem, sehingga sistem sendiri yang memulai
+   `SECONDARY_HOME` di sana dan dekorasi jendela tidak menabrak `Display`
+   null (crash `CaptionWindowDecoration` HyperOS di versi lama). Aplikasi
+   menunggu sebentar dan tidak meluncurkan duplikat bila home sudah jalan;
+   peluncuran manual hanya fallback.
+3. `SecondaryHomeActivity` adalah **lapisan desktop**: `singleTask`,
+   taskAffinity sendiri, `excludeFromRecents`, tema wallpaper fullscreen
+   (`FLAG_SHOW_WALLPAPER`, gradasi Minimal OS semi-transparan di atas
+   wallpaper sistem), widget jam/tanggal/agenda, grid aplikasi cepat, dan
+   **dock** di bawah area display (Telepon, Pesan, Semua Aplikasi, Kamera,
+   Jam). Home selalu di bawah jendela aplikasi; tombol Home
+   mengembalikannya ke depan tanpa task baru.
+4. Aplikasi dibuka dari grid/dock/drawer home, selalu fullscreen
+   (`--windowingMode 1`) di display yang sama. Pencarian drawer diperbarui
+   lewat jembatan internal dari keyboard BlackBerry — tanpa EditText/IME.
+5. Sentuhan diteruskan apa adanya (semua pointer + historical points)
+   lewat AIDL oneway dan diinjeksi async; ketikan KeyEvent down/up async.
+   Tidak ada throttle buatan dan tidak ada proses shell per event.
+6. Menghentikan/membuat ulang display: secondary home difokuskan dulu dan
+   diberi jeda agar transisi task selesai, baru display dilepas dan
+   setting guard (bila jalur fallback) dipulihkan.
 
 ## Menyiapkan Shizuku
 
@@ -138,23 +155,26 @@ Shizuku memberi aplikasi ini identitas shell (uid 2000) tanpa root. Langkahnya:
 
 ## Batasan (jujur)
 
-- **Crash SystemUI** (`CaptionWindowDecoration` NPE) masih terjadi di
-  v2.1.0 di Redmi 12C/HyperOS pemilik repo. v2.2.0 menambah lapisan:
-  display trusted tanpa flag presentation, secondary home diluncurkan
-  sebagai activity type HOME, semua aplikasi fullscreen, freeform guard
-  sementara, stop tertib dengan jeda lebih panjang, dan mode aman sebagai
-  fallback. **Belum teruji di HP fisik**; menu Atur menampilkan strategi
-  display, status guard, nilai setting asli, FPS pratinjau, dan mode aman
-  untuk diagnosis.
+- **Crash SystemUI** (`CaptionWindowDecoration` NPE) terjadi di v2.1.0
+  dan v2.2.0 di Redmi 12C/HyperOS pemilik repo. v2.3.0 mengganti mesinnya
+  ke cara sistem/Dextop (SurfaceView 1:1 + IDisplayManager
+  decorated+trusted + secondary home lapisan desktop); display decorated
+  yang dikenal sistem adalah obat arsitekturalnya, tapi **belum teruji di
+  HP fisik dan crash tidak diklaim pasti hilang**. Bila strategi itu
+  gagal dibuat, jalur aman v2.2 (guard + peluncuran manual + mode aman)
+  tetap melindungi. Menu Atur menampilkan strategi display, status
+  decorated+trusted, guard, nilai setting asli, FPS UI utama
+  (Choreographer, bukan FPS buffer display), diagnostik input, mode aman.
 - **Panel Redmi 12C maksimum 60Hz.** Target performa adalah 60fps stabil
-  tanpa jank (layout keyboard ter-cache, invalidate per tombol, ikon
-  ter-cache, ticker per menit), bukan refresh rate di atas 60Hz.
-- Secondary home **tidak** diluncurkan sistem secara otomatis di display
-  ini (itu hanya untuk virtual display milik sistem); aplikasi utama yang
-  meluncurkannya satu kali.
+  tanpa jank dan latensi sentuh serendah layar native, bukan refresh rate
+  di atas 60Hz.
+- Secondary home diluncurkan sistem secara otomatis hanya bila display
+  decorated+trusted diterima HyperOS; bila tidak, aplikasi utama
+  meluncurkannya manual sebagai fallback (terlihat dari strategi di Atur).
 - Injeksi input langsung bergantung API tersembunyi Android; bila HyperOS
-  menolaknya, fallback perintah shell lebih lambat dan drag terasa
-  patah-patah. Statusnya terlihat di menu Atur.
+  menolaknya, fallback perintah shell lebih lambat. Statusnya di menu Atur.
+- Preset resolusi selain *Sesuai layar* diskala SurfaceView ke area atas
+  (tidak letterbox); preset default 1:1 tanpa scaling.
 - Sebagian aplikasi menolak berjalan di display sekunder, memaksa portrait,
   atau tampil hitam (mis. aplikasi streaming ber-DRM).
 - Tombol Recents yang dikirim ke display sekunder bisa berperilaku berbeda

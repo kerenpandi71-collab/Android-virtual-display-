@@ -7,7 +7,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Matrix
-import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
@@ -17,10 +16,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.Gravity
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.TextureView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -42,13 +45,16 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Virtual Display v2.2 — desain dua bagian gaya Minimal OS / BlackBerry:
+ * Virtual Display v2.3 — desain dua bagian gaya Minimal OS / BlackBerry,
+ * mesin display mengikuti cara desktop display sistem (seperti Dextop,
+ * kode orisinal):
  *
- * - Atas (±63% tinggi jendela): pratinjau virtual display hitam minimalis.
- *   Resolusi default mengikuti aspek area atas (lebar 720) supaya aplikasi
- *   di dalamnya tidak gepeng/terpotong di layar seperti Redmi 12C
- *   (720×1650, rasio 20,6:9). Proporsi dihitung dari ukuran jendela aktual
- *   lewat bobot layout, bukan piksel hardcode.
+ * - Atas (±63% tinggi jendela): host virtual display berupa SurfaceView.
+ *   Buffer VirtualDisplay ditulis langsung ke surface SurfaceView dan
+ *   dikomposisi SurfaceFlinger (tanpa salinan GPU ekstra seperti
+ *   TextureView+SurfaceTexture di v2.2 yang terasa lemot). Ukuran buffer
+ *   persis piksel area atas (720×±1042 di Redmi 12C 720×1650) sehingga
+ *   pemetaan sentuhan 1:1 dan tidak ada scaling.
  * - Di dalam layar virtual berjalan SecondaryHomeActivity (secondary home
  *   launcher): grid + drawer semua aplikasi. Aplikasi dibuka dari home itu
  *   secara fullscreen, bukan diluncurkan satu-satu dari sini. MainActivity
@@ -60,9 +66,12 @@ import kotlin.math.roundToInt
  *   via injeksi InputEvent langsung Shizuku (fallback `input -d`); bila Shizuku
  *   belum siap, ketikan masuk kolom uji lokal.
  *
- * Display dibuat lewat proses privileged Shizuku bila siap (trusted,
- * dikenal SystemUI — mencegah crash CaptionWindowDecoration HyperOS),
- * dengan fallback display buatan aplikasi tanpa Shizuku.
+ * Display dibuat proses privileged Shizuku lewat IDisplayManager sistem
+ * (trusted + SHOW_SYSTEM_DECORATIONS) agar dikenal WindowManager/SystemUI
+ * seperti secondary display sistem dan sistem sendiri memulai
+ * SECONDARY_HOME di sana. Bila jalur itu gagal, fallback berurutan:
+ * DisplayManager konteks shell + freeform guard + mode aman, lalu display
+ * buatan aplikasi tanpa Shizuku.
  *
  * Izin: hanya persetujuan Shizuku + <queries> sempit. Lihat
  * docs/PERMISSIONS.md untuk analisis lengkapnya.
@@ -108,18 +117,16 @@ class MainActivity : Activity() {
     private var privilegedUpgradeFailed = false
     /** Token generasi: membatalkan callback pembuatan/peluncuran basi. */
     private var displayGeneration = 0
-    private var surface: Surface? = null
     private var wantRunning = true // otomatis buat display saat aplikasi dibuka
     private var autoLaunchHome = true
     private var pendingOpenDrawer = false
     private var currentWidth = 720
     private var currentHeight = 1040
-    private var lastTouchToastAt = 0L
     private val handler = Handler(Looper.getMainLooper())
 
     // View dinamis
     private lateinit var topFrame: FrameLayout
-    private lateinit var textureView: TextureView
+    private lateinit var surfaceView: SurfaceView
     private lateinit var setupOverlay: LinearLayout
     private lateinit var setupStatus: TextView
     private lateinit var setupShizuku: TextView
@@ -147,10 +154,15 @@ class MainActivity : Activity() {
     private var safeModeManual = false
     private var safeModeAuto = false
     private lateinit var safeModeButton: Button
-    private var previewFps = 0
+    /** FPS UI utama dari Choreographer (jujur: bukan FPS buffer display). */
+    private var uiFps = 0
     private var frameCount = 0
     private var frameWindowStart = 0L
     private var directInputOk: Boolean? = null
+    private var inputDiagnostic = "belum diuji"
+    /** true bila strategi display decorated+trusted ala sistem berhasil. */
+    private var decoratedTrustedDisplay = false
+    private var hostSurface: Surface? = null
 
     private fun effectiveSafeMode(): Boolean = safeModeManual || safeModeAuto
 
@@ -210,11 +222,37 @@ class MainActivity : Activity() {
         log("Membuat virtual display otomatis…")
     }
 
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            val now = SystemClock.uptimeMillis()
+            if (frameWindowStart == 0L) frameWindowStart = now
+            frameCount++
+            if (now - frameWindowStart >= 1000L) {
+                uiFps = (frameCount * 1000L / (now - frameWindowStart)).toInt()
+                frameCount = 0
+                frameWindowStart = now
+                if (::settingsPanel.isInitialized &&
+                    settingsPanel.visibility == View.VISIBLE
+                ) {
+                    refreshInfo()
+                }
+            }
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         applyImmersive()
         hideSystemIme()
         refreshShizuku()
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
+        Choreographer.getInstance().postFrameCallback(frameCallback)
+    }
+
+    override fun onPause() {
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
+        super.onPause()
     }
 
     private fun hideSystemIme() {
@@ -313,15 +351,16 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 67f,
             )
         }
-        textureView = TextureView(this).apply {
+        surfaceView = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            surfaceTextureListener = surfaceListener
-            isOpaque = true
+            // Sentuhan diterima SurfaceView itu sendiri: overlay transparan
+            // di atasnya hanya menambah lapisan komposisi.
             setOnTouchListener { view, event -> handlePreviewTouch(view, event) }
         }
-        topFrame.addView(textureView)
+        surfaceView.holder.addCallback(surfaceCallback)
+        topFrame.addView(surfaceView)
         setupOverlay = buildSetupOverlay()
         topFrame.addView(setupOverlay)
         localCard = buildLocalCard()
@@ -573,7 +612,8 @@ class MainActivity : Activity() {
         content.addView(safeModeButton)
         content.addView(text(
             "Mode aman: hanya secondary home + keyboard, aplikasi pihak ketiga " +
-                "tidak dibuka. Otomatis aktif bila freeform guard gagal disiapkan.",
+                "tidak dibuka. Otomatis aktif bila display decorated+trusted " +
+                "gagal dan freeform guard juga gagal disiapkan.",
             12.5f, C.textDim,
         ).apply {
             setLineSpacing(0f, 1.4f)
@@ -613,9 +653,12 @@ class MainActivity : Activity() {
         content.addView(sectionTitle("Batasan — jujur aja bro"))
         content.addView(text(
             "• Panel Redmi 12C maksimum 60Hz: targetnya 60fps stabil tanpa jank, " +
-                "bukan di atas 60Hz. FPS pratinjau terlihat di info di atas.\n" +
-                "• Ketikan & sentuhan diinjeksi langsung via Shizuku; bila ditolak, " +
-                "fallback perintah shell yang lebih lambat.\n" +
+                "bukan di atas 60Hz. Info di atas menampilkan FPS UI utama " +
+                "(Choreographer), bukan FPS buffer display.\n" +
+                "• Host display SurfaceView 1:1: buffer virtual display langsung " +
+                "dikomposisi SurfaceFlinger, tanpa salinan GPU TextureView.\n" +
+                "• Ketikan & sentuhan diteruskan apa adanya, async tanpa throttle, " +
+                "via Shizuku; fallback perintah shell hanya bila injeksi ditolak.\n" +
                 "• Sebagian aplikasi menolak display sekunder atau tampil hitam (DRM).\n" +
                 "• Aplikasi dibuka fullscreen dari secondary home di layar virtual; " +
                 "mode freeform sengaja dihindari (membuat SystemUI HyperOS crash).\n" +
@@ -629,7 +672,7 @@ class MainActivity : Activity() {
         }
         content.addView(logText)
         content.addView(text(
-            "Virtual Display v2.2 • secondary home launcher • tanpa root",
+            "Virtual Display v2.3 • SurfaceView + IDisplayManager • tanpa root",
             12f, C.textDim,
         ).apply {
             gravity = Gravity.CENTER
@@ -667,6 +710,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
+            refreshInputDiagnostic()
         }
     }
 
@@ -713,114 +757,158 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------- VirtualDisplay
 
-    private val surfaceListener = object : TextureView.SurfaceTextureListener {
-        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-            if (wantRunning && displayId < 0 && !creatingDisplay) createVirtualDisplay(st)
-        }
-        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-            updatePreviewTransform()
-        }
-        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-            if (displayId >= 0 || creatingDisplay) {
-                log("Permukaan pratinjau dihancurkan sistem, layar virtual dihentikan.")
-                stopVirtualDisplay(silent = true)
+    /**
+     * Host SurfaceView: buffer VirtualDisplay langsung ke surface ini,
+     * dikomposisi SurfaceFlinger tanpa salinan GPU perantara.
+     */
+    private val surfaceCallback = object : SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            hostSurface = holder.surface
+            voteHostFrameRate(holder.surface)
+            if (wantRunning && displayId < 0 && !creatingDisplay) {
+                createVirtualDisplay()
             }
-            return true
         }
-        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-            val now = SystemClock.uptimeMillis()
-            if (frameWindowStart == 0L) frameWindowStart = now
-            frameCount++
-            if (now - frameWindowStart >= 1000L) {
-                previewFps = (frameCount * 1000L / (now - frameWindowStart)).toInt()
-                frameCount = 0
-                frameWindowStart = now
-                if (::settingsPanel.isInitialized && settingsPanel.visibility == View.VISIBLE) {
-                    refreshInfo()
+
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
+            hostSurface = holder.surface
+            voteHostFrameRate(holder.surface)
+            if (displayId >= 0 && (w != currentWidth || h != currentHeight) &&
+                presets[selectedPreset].auto
+            ) {
+                // Ukuran area atas berubah: resize display mengikuti 1:1,
+                // hanya bila ukuran benar-benar berubah.
+                currentWidth = w
+                currentHeight = h
+                if (privilegedDisplay) {
+                    ShizukuShell.resizeVirtualDisplay(w, h, dpiOptions[selectedDpi])
+                } else {
+                    try {
+                        virtualDisplay?.resize(w, h, dpiOptions[selectedDpi])
+                    } catch (e: Exception) {
+                        log("Resize display gagal: ${e.message}")
+                    }
                 }
+                log("Display di-resize mengikuti area atas: $w×$h.")
+                refreshInfo()
+            } else if (displayId >= 0) {
+                // Surface baru ukuran sama: ikat ulang tanpa membuat ulang.
+                if (privilegedDisplay) {
+                    ShizukuShell.setDisplaySurface(holder.surface)
+                } else {
+                    try {
+                        virtualDisplay?.surface = holder.surface
+                    } catch (e: Exception) {
+                        log("Ikat ulang surface gagal: ${e.message}")
+                    }
+                }
+            }
+        }
+
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            hostSurface = null
+            if (displayId >= 0 || creatingDisplay) {
+                log("Surface host dihancurkan sistem, display dilepas (dibuat lagi saat kembali).")
+                if (wantRunning) autoLaunchHome = true
+                releaseDisplayOnly()
+                refreshInfo()
             }
         }
     }
 
-    /** Resolusi efektif preset terpilih; preset otomatis mengikuti aspek area atas. */
+    /** Vote 60Hz fixed-source untuk surface host bila API tersedia. */
+    private fun voteHostFrameRate(surface: Surface) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                surface.setFrameRate(
+                    60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                )
+            } catch (e: Throwable) {
+                // Vote frame rate opsional; panel tetap 60Hz.
+            }
+        }
+    }
+
+    /**
+     * Resolusi efektif: preset otomatis = persis piksel area atas
+     * (720×±1042 di Redmi 12C) agar buffer 1:1 tanpa scaling.
+     */
     private fun effectiveResolution(): Pair<Int, Int> {
         val preset = presets[selectedPreset]
         if (!preset.auto) return preset.width to preset.height
         val viewW = topFrame.width.takeIf { it > 0 } ?: 720
-        val viewH = topFrame.height.takeIf { it > 0 } ?: 1040
-        val width = 720
-        var height = (width.toFloat() * viewH / viewW).roundToInt()
-        if (height % 2 != 0) height += 1 // banyak encoder/display suka genap
-        return width to height.coerceIn(480, 2400)
+        val viewH = topFrame.height.takeIf { it > 0 } ?: 1042
+        return viewW to viewH
     }
 
     private fun startVirtualDisplay() {
         wantRunning = true
-        val st = textureView.surfaceTexture
-        if (st == null) {
+        if (hostSurface == null) {
             refreshInfo()
             return
         }
-        createVirtualDisplay(st)
+        createVirtualDisplay()
     }
 
     private fun recreateVirtualDisplay() {
-        val st = textureView.surfaceTexture ?: return
+        if (hostSurface == null) return
+        autoLaunchHome = true
         if (displayId >= 0 && ShizukuShell.isReady()) {
-            // Aman: fokuskan secondary home dulu, beri jeda transisi selesai,
+            // Fokuskan secondary home dulu, beri jeda transisi selesai,
             // baru display lama dilepas dan yang baru dibuat.
             goSecondaryHome(openDrawer = false)
             val gen = displayGeneration
             handler.postDelayed({
                 if (gen != displayGeneration) return@postDelayed
                 releaseDisplayOnly()
-                createVirtualDisplay(st)
+                createVirtualDisplay()
             }, 900)
         } else {
             releaseDisplayOnly()
-            createVirtualDisplay(st)
+            createVirtualDisplay()
         }
     }
 
-    private fun createVirtualDisplay(st: SurfaceTexture) {
-        if (displayId >= 0 || creatingDisplay) return
+    private fun createVirtualDisplay() {
+        if (displayId >= 0 || creatingDisplay || hostSurface == null) return
         val gen = ++displayGeneration
         creatingDisplay = true
         refreshInfo()
         when {
-            ShizukuShell.isReady() -> prepareGuardThenCreate(st, gen)
+            ShizukuShell.isReady() -> restoreLeftoverGuardThenCreate(gen)
             ShizukuShell.hasPermission() -> {
                 // Izin sudah ada: tunggu proses privileged sebentar agar
-                // display bisa dibuat trusted oleh shell, bukan aplikasi.
-                log("Menunggu proses privileged Shizuku untuk membuat display trusted…")
+                // display bisa dibuat lewat IDisplayManager oleh shell.
+                log("Menunggu proses privileged Shizuku untuk display sistem…")
                 var decided = false
                 handler.postDelayed({
                     if (!decided && gen == displayGeneration) {
                         decided = true
                         log("Proses privileged belum siap, memakai display buatan aplikasi.")
-                        createAppDisplay(st, gen)
+                        createAppDisplay(gen)
                     }
                 }, 1800)
                 ShizukuShell.ensureBound(this) { ok ->
                     runOnUiThread {
                         if (!decided && gen == displayGeneration) {
                             decided = true
-                            if (ok) prepareGuardThenCreate(st, gen)
-                            else createAppDisplay(st, gen)
+                            if (ok) restoreLeftoverGuardThenCreate(gen)
+                            else createAppDisplay(gen)
                         }
                     }
                 }
             }
-            else -> createAppDisplay(st, gen)
+            else -> createAppDisplay(gen)
         }
     }
 
     /**
-     * Pulihkan sisa guard sesi sebelumnya (bila ada), lalu siapkan guard
-     * baru SEBELUM VD dibuat. Gagal guard -> mode aman otomatis, VD tetap
-     * dibuat untuk home+keyboard saja.
+     * Pulihkan sisa guard sesi sebelumnya dulu (bila ada). Guard baru TIDAK
+     * disiapkan di muka: jalur utama decorated+trusted tidak mematikan
+     * freeform/desktop (itu bisa mencegah secondary home sistem); guard
+     * hanya disiapkan sesudahnya bila strategi display jatuh ke fallback.
      */
-    private fun prepareGuardThenCreate(st: SurfaceTexture, gen: Int) {
+    private fun restoreLeftoverGuardThenCreate(gen: Int) {
         val leftover = guardOriginals
         if (leftover != null && !guardActive) {
             log("Memulihkan setting freeform sisa sesi sebelumnya…")
@@ -834,9 +922,23 @@ class MainActivity : Activity() {
                     } else {
                         log("Gagal memulihkan sisa guard: ${result.take(180)}")
                     }
-                    if (gen == displayGeneration) prepareGuardThenCreate(st, gen)
+                    if (gen == displayGeneration) createPrivilegedDisplay(gen)
                 }
             }
+            return
+        }
+        createPrivilegedDisplay(gen)
+    }
+
+    /**
+     * Jalur aman fallback: siapkan freeform guard setelah display fallback
+     * hidup, sebelum secondary home/aplikasi dibuka. Gagal -> mode aman.
+     */
+    private fun prepareGuardForFallback(gen: Int, then: () -> Unit) {
+        if (guardActive) {
+            safeModeAuto = false
+            DrawerBridge.safeMode = effectiveSafeMode()
+            then()
             return
         }
         ShizukuShell.prepareFreeformGuard { result ->
@@ -846,11 +948,11 @@ class MainActivity : Activity() {
                     val originals = result.removePrefix("ok:")
                     guardOriginals = originals
                     guardActive = true
-                    guardStatus = "aktif (freeform+desktop dimatikan sementara)"
+                    guardStatus = "aktif jalur aman (freeform+desktop dimatikan sementara)"
                     settingsDiagnostic = originals
                     safeModeAuto = false
                     prefs.edit().putString("guard_originals", originals).apply()
-                    log("Freeform guard aktif. Nilai asli: $originals")
+                    log("Freeform guard jalur aman aktif. Nilai asli: $originals")
                 } else {
                     guardActive = false
                     guardStatus = "GAGAL disiapkan -> mode aman otomatis"
@@ -859,7 +961,8 @@ class MainActivity : Activity() {
                     toast("Freeform guard gagal, mode aman aktif bro. Cek menu Atur.")
                 }
                 DrawerBridge.safeMode = effectiveSafeMode()
-                createPrivilegedDisplay(st, gen)
+                refreshInfo()
+                then()
             }
         }
     }
@@ -891,31 +994,32 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Jalur utama: display trusted dibuat proses privileged Shizuku. */
-    private fun createPrivilegedDisplay(st: SurfaceTexture, gen: Int) {
+    /** Jalur utama: display lewat IDisplayManager proses privileged. */
+    private fun createPrivilegedDisplay(gen: Int) {
+        val host = hostSurface ?: run { creatingDisplay = false; return }
         val (width, height) = effectiveResolution()
         val dpi = dpiOptions[selectedDpi]
-        st.setDefaultBufferSize(width, height)
-        val newSurface = Surface(st)
-        ShizukuShell.createVirtualDisplay(newSurface, width, height, dpi) { result ->
+        surfaceView.holder.setFixedSize(width, height)
+        ShizukuShell.createVirtualDisplay(host, width, height, dpi) { result ->
             runOnUiThread {
                 if (gen != displayGeneration) {
                     // Sudah dibatalkan/diganti: jangan tinggalkan display yatim.
                     if (result.startsWith("ok:")) ShizukuShell.releaseVirtualDisplay()
-                    newSurface.release()
                     return@runOnUiThread
                 }
                 if (result.startsWith("ok:")) {
                     val parts = result.split(":", limit = 4)
-                    surface = newSurface
                     displayId = parts.getOrNull(1)?.toIntOrNull() ?: -1
                     displayFlags = parts.getOrNull(2)?.toIntOrNull() ?: 0
                     displayStrategy = parts.getOrNull(3) ?: "privileged"
                     privilegedDisplay = true
+                    decoratedTrustedDisplay =
+                        displayStrategy.contains("decorated") &&
+                            displayStrategy.contains("trusted")
                     currentWidth = width
                     currentHeight = height
                     log(
-                        "Layar virtual trusted hidup via Shizuku ($displayStrategy): " +
+                        "Layar virtual hidup via Shizuku ($displayStrategy): " +
                             "ID #$displayId, $width×$height @ $dpi dpi, flags=$displayFlags.",
                     )
                     onDisplayCreated(gen)
@@ -925,23 +1029,20 @@ class MainActivity : Activity() {
                             "fallback ke display buatan aplikasi.",
                     )
                     privilegedUpgradeFailed = true
-                    newSurface.release()
-                    createAppDisplay(st, gen)
+                    createAppDisplay(gen)
                 }
             }
         }
     }
 
     /** Fallback tanpa Shizuku: display buatan aplikasi biasa. */
-    private fun createAppDisplay(st: SurfaceTexture, gen: Int) {
+    private fun createAppDisplay(gen: Int) {
         if (gen != displayGeneration) return
+        val host = hostSurface ?: run { creatingDisplay = false; return }
         val (width, height) = effectiveResolution()
         val dpi = dpiOptions[selectedDpi]
         try {
-            st.setDefaultBufferSize(width, height)
-            val newSurface = Surface(st)
-            // Tanpa OWN_CONTENT_ONLY agar aplikasi lain boleh tampil;
-            // flag sentuh/rotasi tersembunyi dicoba dulu, lalu yang publik.
+            surfaceView.holder.setFixedSize(width, height)
             val flagSets = listOf(
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                     FLAG_SUPPORTS_TOUCH or FLAG_ROTATES_WITH_CONTENT or
@@ -953,7 +1054,7 @@ class MainActivity : Activity() {
             for (flags in flagSets) {
                 vd = try {
                     displayManager.createVirtualDisplay(
-                        "Virtual Display", width, height, dpi, newSurface, flags,
+                        "Virtual Display", width, height, dpi, host, flags,
                     )
                 } catch (e: SecurityException) {
                     log("Flag display $flags ditolak (${e.message}), mencoba berikutnya…")
@@ -962,7 +1063,6 @@ class MainActivity : Activity() {
                 if (vd != null) break
             }
             if (vd == null) {
-                newSurface.release()
                 creatingDisplay = false
                 wantRunning = false
                 log("Gagal: sistem mengembalikan virtual display kosong.")
@@ -970,12 +1070,12 @@ class MainActivity : Activity() {
                 refreshInfo()
                 return
             }
-            surface = newSurface
             virtualDisplay = vd
             displayId = vd.display.displayId
             displayFlags = vd.display.flags
             displayStrategy = "aplikasi (fallback)"
             privilegedDisplay = false
+            decoratedTrustedDisplay = false
             currentWidth = width
             currentHeight = height
             log(
@@ -994,49 +1094,53 @@ class MainActivity : Activity() {
 
     private fun onDisplayCreated(gen: Int) {
         creatingDisplay = false
-        // Tanpa display privileged + guard aktif, membuka aplikasi pihak
-        // ketiga berisiko crash SystemUI: mode aman otomatis.
-        safeModeAuto = !(privilegedDisplay && guardActive)
-        DrawerBridge.safeMode = effectiveSafeMode()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        updatePreviewTransform()
-        refreshInfo()
-        if (autoLaunchHome) {
-            autoLaunchHome = false
-            val openDrawer = pendingOpenDrawer
-            pendingOpenDrawer = false
-            handler.postDelayed({
-                if (gen == displayGeneration) goSecondaryHome(openDrawer)
-            }, 400)
+        val openDrawer = pendingOpenDrawer
+        pendingOpenDrawer = false
+        val shouldLaunch = autoLaunchHome
+        autoLaunchHome = false
+        if (decoratedTrustedDisplay) {
+            // Jalur sistem: freeform/desktop tidak dimatikan, mode aman mati.
+            // WindowManager seharusnya memulai SECONDARY_HOME sendiri di
+            // display decorated ini; tunggu sebentar, jangan duplikat.
+            safeModeAuto = false
+            guardStatus = "tidak dipakai (display decorated+trusted ala sistem)"
+            DrawerBridge.safeMode = effectiveSafeMode()
+            refreshInfo()
+            if (shouldLaunch) {
+                handler.postDelayed({
+                    if (gen != displayGeneration) return@postDelayed
+                    if (DrawerBridge.homeDisplayId == displayId && !openDrawer) {
+                        log("Secondary home sudah dimulai sistem di display #$displayId.")
+                        refreshInfo()
+                    } else {
+                        goSecondaryHome(openDrawer)
+                    }
+                }, 1200)
+            }
+            return
         }
-    }
-
-    /** Letterbox pratinjau bila aspek preset beda dari area atas, tanpa gepeng. */
-    private fun updatePreviewTransform() {
-        val viewW = textureView.width
-        val viewH = textureView.height
-        if (viewW == 0 || viewH == 0) return
-        val scale = minOf(
-            viewW.toFloat() / currentWidth,
-            viewH.toFloat() / currentHeight,
-        )
-        val scaledW = currentWidth * scale
-        val scaledH = currentHeight * scale
-        val matrix = Matrix()
-        matrix.setScale(scaledW / viewW, scaledH / viewH)
-        matrix.postTranslate((viewW - scaledW) / 2f, (viewH - scaledH) / 2f)
-        textureView.setTransform(matrix)
-    }
-
-    /** Rect konten layar virtual di dalam TextureView (untuk pemetaan sentuhan). */
-    private fun contentRect(view: View): FloatArray {
-        val scale = minOf(
-            view.width.toFloat() / currentWidth,
-            view.height.toFloat() / currentHeight,
-        )
-        val w = currentWidth * scale
-        val h = currentHeight * scale
-        return floatArrayOf((view.width - w) / 2f, (view.height - h) / 2f, w, h)
+        // Jalur fallback: guard dulu, baru home dibuka; tanpa Shizuku guard
+        // tidak bisa disiapkan sehingga mode aman otomatis melindungi.
+        if (ShizukuShell.isReady()) {
+            prepareGuardForFallback(gen) {
+                refreshInfo()
+                if (shouldLaunch && gen == displayGeneration) {
+                    handler.postDelayed({
+                        if (gen == displayGeneration) goSecondaryHome(openDrawer)
+                    }, 300)
+                }
+            }
+        } else {
+            safeModeAuto = true
+            DrawerBridge.safeMode = effectiveSafeMode()
+            refreshInfo()
+            if (shouldLaunch) {
+                handler.postDelayed({
+                    if (gen == displayGeneration) goSecondaryHome(openDrawer)
+                }, 400)
+            }
+        }
     }
 
     private fun releaseDisplayOnly() {
@@ -1047,18 +1151,17 @@ class MainActivity : Activity() {
         virtualDisplay = null
         displayId = -1
         privilegedDisplay = false
+        decoratedTrustedDisplay = false
         displayFlags = 0
         displayStrategy = "-"
-        surface?.release()
-        surface = null
     }
 
     private fun stopVirtualDisplay(silent: Boolean = false) {
         val wasRunning = displayId >= 0 || creatingDisplay
         wantRunning = false
         if (!silent && displayId >= 0 && ShizukuShell.isReady() && !stoppingDisplay) {
-            // Jangan lepas display selagi task bertransisi (sumber crash
-            // SystemUI): kembali ke secondary home dulu, jeda, baru lepas.
+            // Jangan lepas display selagi task bertransisi: kembali ke
+            // secondary home dulu, jeda, baru lepas + pulihkan guard.
             stoppingDisplay = true
             goSecondaryHome(openDrawer = false)
             handler.postDelayed({
@@ -1110,12 +1213,14 @@ class MainActivity : Activity() {
             infoText.text =
                 "Status: ${if (alive) "hidup" else "mati"}\n" +
                     "Display ID: ${if (alive) "#$displayId" else "—"}\n" +
-                    "Mode: ${if (privilegedDisplay) "trusted via Shizuku" else "buatan aplikasi"}" +
-                    " ($displayStrategy, flags=$displayFlags)\n" +
-                    "Resolusi: $width × $height\n" +
+                    "Strategi display: $displayStrategy (flags=$displayFlags)\n" +
+                    "Decorated+trusted ala sistem: " +
+                    "${if (decoratedTrustedDisplay) "YA" else "tidak (jalur aman fallback)"}\n" +
+                    "Resolusi: $width × $height (host SurfaceView 1:1)\n" +
                     "Kepadatan: ${dpiOptions[selectedDpi]} dpi\n" +
-                    "FPS pratinjau: $previewFps (panel maks 60Hz)\n" +
-                    "Input langsung: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}\n" +
+                    "FPS UI utama (Choreographer): $uiFps (panel maks 60Hz)\n" +
+                    "Input langsung async: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}" +
+                    " ($inputDiagnostic)\n" +
                     "Mode aman: ${if (effectiveSafeMode()) "AKTIF" else "mati"}" +
                     " (manual=$safeModeManual, otomatis=$safeModeAuto)\n" +
                     "Freeform guard: $guardStatus\n" +
@@ -1363,6 +1468,10 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------- Input & keyboard
 
+    /**
+     * Kirim keycode sebagai KeyEvent down+up async (oneway) ke display.
+     * Fallback perintah shell hanya bila injeksi langsung terbukti ditolak.
+     */
     private fun sendKeyEvent(keyCode: Int, label: String, metaState: Int = 0) {
         if (displayId < 0) {
             toast("Buat layar virtual dulu bro.")
@@ -1374,19 +1483,65 @@ class MainActivity : Activity() {
             return
         }
         val target = displayId
-        ShizukuShell.injectKey(target, keyCode, metaState) { ok ->
-            directInputOk = ok
-            if (!ok) {
-                // Fallback shell lama, hanya bila injeksi langsung ditolak.
-                val cmd = if (metaState != 0) {
-                    arrayOf(
-                        "input", "-d", target.toString(), "keycombination",
-                        "59", keyCode.toString(),
-                    )
-                } else {
-                    arrayOf("input", "-d", target.toString(), "keyevent", keyCode.toString())
+        if (directInputOk == false) {
+            shellKeyFallback(target, keyCode, label, metaState)
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        fun event(action: Int) = KeyEvent(
+            now, now, action, keyCode, 0, metaState,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+            android.view.InputDevice.SOURCE_KEYBOARD,
+        )
+        val submitted = ShizukuShell.injectKeyEvent(event(KeyEvent.ACTION_DOWN), target) &&
+            ShizukuShell.injectKeyEvent(event(KeyEvent.ACTION_UP), target)
+        if (!submitted) {
+            directInputOk = false
+            shellKeyFallback(target, keyCode, label, metaState)
+        } else {
+            scheduleInputDiagnostic()
+        }
+    }
+
+    private fun shellKeyFallback(target: Int, keyCode: Int, label: String, metaState: Int) {
+        val cmd = if (metaState != 0) {
+            arrayOf(
+                "input", "-d", target.toString(), "keycombination",
+                "59", keyCode.toString(),
+            )
+        } else {
+            arrayOf("input", "-d", target.toString(), "keyevent", keyCode.toString())
+        }
+        runPrivileged(cmd, "Keyevent $label (fallback shell)", quiet = true)
+    }
+
+    /** Cek hasil injeksi async sesekali (bukan per event) untuk fallback. */
+    private var diagnosticScheduled = false
+    private fun scheduleInputDiagnostic() {
+        if (diagnosticScheduled || directInputOk != null) return
+        diagnosticScheduled = true
+        handler.postDelayed({
+            diagnosticScheduled = false
+            refreshInputDiagnostic()
+        }, 700)
+    }
+
+    private fun refreshInputDiagnostic() {
+        if (!ShizukuShell.isReady()) return
+        ShizukuShell.inputDiagnostics { result ->
+            runOnUiThread {
+                inputDiagnostic = result
+                val ok = Regex("ok=(\\d+)").find(result)?.groupValues?.get(1)
+                    ?.toIntOrNull() ?: 0
+                val failed = Regex("gagal=(\\d+)").find(result)?.groupValues?.get(1)
+                    ?.toIntOrNull() ?: 0
+                if (ok > 0) directInputOk = true
+                else if (failed > 0) directInputOk = false
+                if (::settingsPanel.isInitialized &&
+                    settingsPanel.visibility == View.VISIBLE
+                ) {
+                    refreshInfo()
                 }
-                runPrivileged(cmd, "Keyevent $label (fallback shell)", quiet = true)
             }
         }
     }
@@ -1437,11 +1592,25 @@ class MainActivity : Activity() {
         }
         val mapped = charKeyCode(c)
         if (mapped == null) {
-            runPrivileged(
-                arrayOf("input", "-d", displayId.toString(), "text", c.toString()),
-                "Ketik '$c' via input text",
-                quiet = true,
-            )
+            // Karakter di luar peta: KeyCharacterMap membuatkan KeyEvent
+            // down/up-nya; shell `input text` hanya bila itu pun gagal.
+            val events = try {
+                KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+                    .getEvents(charArrayOf(c))
+            } catch (e: Throwable) {
+                null
+            }
+            if (!events.isNullOrEmpty() && directInputOk != false) {
+                val target = displayId
+                events.forEach { ShizukuShell.injectKeyEvent(it, target) }
+                scheduleInputDiagnostic()
+            } else {
+                runPrivileged(
+                    arrayOf("input", "-d", displayId.toString(), "text", c.toString()),
+                    "Ketik '$c' via input text (fallback shell)",
+                    quiet = true,
+                )
+            }
         } else {
             val (code, needsShift) = mapped
             sendKeyEvent(code, "Ketik '$c'", if (needsShift) META_SHIFT else 0)
@@ -1473,104 +1642,78 @@ class MainActivity : Activity() {
         }
     }
 
-    // Sentuhan pratinjau: aliran down/move/up ter-throttle ~60Hz,
-    // diinjeksi langsung; fallback tap/swipe shell bila injeksi gagal.
-    private var touchPointerId = MotionEvent.INVALID_POINTER_ID
+    // Sentuhan host: MotionEvent diteruskan apa adanya (downTime/eventTime
+    // asli, historical points, semua pointer) lewat AIDL oneway, tanpa
+    // throttle buatan dan tanpa kerja berat/IPC sinkron di thread UI.
+    // Pemetaan 1:1 pada preset otomatis; preset lain diskala proporsional.
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var touchDownAt = 0L
-    private var touchDownUptime = 0L
-    private var lastMoveSentAt = 0L
-    private var touchStreamOk = true
+    private var lastTouchToastAtMs = 0L
 
     private fun handlePreviewTouch(view: View, event: MotionEvent): Boolean {
+        if (displayId < 0) return true
+        if (!ShizukuShell.isReady()) {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                val now = System.currentTimeMillis()
+                if (now - lastTouchToastAtMs > 2500) {
+                    lastTouchToastAtMs = now
+                    toast("Sentuhan butuh Shizuku siap — cek menu Atur.")
+                }
+            }
+            return true
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (touchPointerId != MotionEvent.INVALID_POINTER_ID) return true
-                touchPointerId = event.getPointerId(0)
                 touchDownX = event.x
                 touchDownY = event.y
                 touchDownAt = System.currentTimeMillis()
-                touchDownUptime = event.eventTime
-                lastMoveSentAt = 0L
-                touchStreamOk = true
                 view.parent?.requestDisallowInterceptTouchEvent(true)
-                forwardMotion(view, MotionEvent.ACTION_DOWN, event.x, event.y, event.eventTime)
             }
-            MotionEvent.ACTION_POINTER_DOWN -> return true
-            MotionEvent.ACTION_MOVE -> {
-                val index = event.findPointerIndex(touchPointerId)
-                if (index < 0) return true
-                val now = SystemClock.uptimeMillis()
-                if (now - lastMoveSentAt >= 16L) {
-                    lastMoveSentAt = now
-                    forwardMotion(
-                        view, MotionEvent.ACTION_MOVE,
-                        event.getX(index), event.getY(index), event.eventTime,
-                    )
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                view.parent?.requestDisallowInterceptTouchEvent(false)
+        }
+        if (directInputOk == false) {
+            // Injeksi terbukti ditolak: fallback tap/swipe shell saat lepas.
+            if (event.actionMasked == MotionEvent.ACTION_UP) {
+                shellTouchFallback(view, event.x, event.y)
+            }
+            return true
+        }
+        val forwarded = MotionEvent.obtain(event)
+        try {
+            if (view.width > 0 && view.height > 0 &&
+                (view.width != currentWidth || view.height != currentHeight)
+            ) {
+                val matrix = Matrix()
+                matrix.setScale(
+                    currentWidth.toFloat() / view.width,
+                    currentHeight.toFloat() / view.height,
+                )
+                forwarded.transform(matrix)
+            }
+            forwarded.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            if (!ShizukuShell.injectMotionEvent(forwarded, displayId)) {
+                directInputOk = false
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    shellTouchFallback(view, event.x, event.y)
                 }
+            } else if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                scheduleInputDiagnostic()
             }
-            MotionEvent.ACTION_POINTER_UP -> {
-                if (event.getPointerId(event.actionIndex) == touchPointerId) {
-                    val index = event.actionIndex
-                    finishPreviewTouch(view, event.getX(index), event.getY(index), event.eventTime, cancelled = false)
-                }
-            }
-            MotionEvent.ACTION_UP -> {
-                if (event.getPointerId(0) == touchPointerId) {
-                    finishPreviewTouch(view, event.x, event.y, event.eventTime, cancelled = false)
-                }
-            }
-            MotionEvent.ACTION_CANCEL -> {
-                finishPreviewTouch(view, event.x, event.y, event.eventTime, cancelled = true)
-            }
+        } finally {
+            forwarded.recycle()
         }
         return true
     }
 
-    private fun mapTouch(view: View, x: Float, y: Float): Pair<Float, Float> {
-        val rect = contentRect(view)
-        val mx = ((x - rect[0]) / rect[2] * currentWidth).coerceIn(0f, (currentWidth - 1).toFloat())
-        val my = ((y - rect[1]) / rect[3] * currentHeight).coerceIn(0f, (currentHeight - 1).toFloat())
-        return mx to my
-    }
-
-    private fun forwardMotion(view: View, action: Int, x: Float, y: Float, eventTime: Long) {
-        if (displayId < 0 || !ShizukuShell.isReady()) return
-        val (mx, my) = mapTouch(view, x, y)
-        ShizukuShell.injectMotion(displayId, action, mx, my, touchDownUptime, eventTime) { ok ->
-            directInputOk = ok
-            if (!ok) touchStreamOk = false
-        }
-    }
-
-    private fun finishPreviewTouch(
-        view: View, x: Float, y: Float, eventTime: Long, cancelled: Boolean,
-    ) {
-        view.parent?.requestDisallowInterceptTouchEvent(false)
-        val wasActive = touchPointerId != MotionEvent.INVALID_POINTER_ID
-        touchPointerId = MotionEvent.INVALID_POINTER_ID
-        if (!wasActive || displayId < 0) return
-        if (!ShizukuShell.isReady()) {
-            val now = System.currentTimeMillis()
-            if (now - lastTouchToastAt > 2500) {
-                lastTouchToastAt = now
-                toast("Sentuhan butuh Shizuku siap — cek menu Atur.")
-            }
-            return
-        }
-        if (touchStreamOk && directInputOk != false) {
-            forwardMotion(
-                view,
-                if (cancelled) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP,
-                x, y, eventTime,
-            )
-            return
-        }
-        if (cancelled) return
-        // Fallback shell: satu tap/swipe seperti v2.1.
-        val (sx, sy) = mapTouch(view, touchDownX, touchDownY)
-        val (ex, ey) = mapTouch(view, x, y)
+    private fun shellTouchFallback(view: View, x: Float, y: Float) {
+        fun mapX(v: Float): Int =
+            (v / view.width.coerceAtLeast(1) * currentWidth).roundToInt()
+                .coerceIn(0, (currentWidth - 1).coerceAtLeast(0))
+        fun mapY(v: Float): Int =
+            (v / view.height.coerceAtLeast(1) * currentHeight).roundToInt()
+                .coerceIn(0, (currentHeight - 1).coerceAtLeast(0))
         val distance = hypot(x - touchDownX, y - touchDownY)
         val duration = System.currentTimeMillis() - touchDownAt
         val slop = dp(12).toFloat()
@@ -1578,19 +1721,19 @@ class MainActivity : Activity() {
         when {
             distance < slop && duration >= 450 -> runPrivileged(
                 arrayOf("input", "-d", target, "swipe",
-                    ex.roundToInt().toString(), ey.roundToInt().toString(),
-                    ex.roundToInt().toString(), ey.roundToInt().toString(), "600"),
+                    mapX(x).toString(), mapY(y).toString(),
+                    mapX(x).toString(), mapY(y).toString(), "600"),
                 "Tekan-lama fallback shell", quiet = true,
             )
             distance < slop -> runPrivileged(
                 arrayOf("input", "-d", target, "tap",
-                    ex.roundToInt().toString(), ey.roundToInt().toString()),
+                    mapX(x).toString(), mapY(y).toString()),
                 "Tap fallback shell", quiet = true,
             )
             else -> runPrivileged(
                 arrayOf("input", "-d", target, "swipe",
-                    sx.roundToInt().toString(), sy.roundToInt().toString(),
-                    ex.roundToInt().toString(), ey.roundToInt().toString(),
+                    mapX(touchDownX).toString(), mapY(touchDownY).toString(),
+                    mapX(x).toString(), mapY(y).toString(),
                     duration.coerceIn(80, 1200).toString()),
                 "Swipe fallback shell", quiet = true,
             )
