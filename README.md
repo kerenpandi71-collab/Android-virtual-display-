@@ -58,6 +58,29 @@ Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
 keyboard, diagnostik, tentang). Logika sesi ada di
 `SessionController`, hanya dipakai host overlay.
 
+## v2.9.6 — Pemilih home layar virtual
+
+Log Lancar Maksimal membuktikan kombinasi menang (VD 540x711@240,
+jank UI 0/6096, sentuh->submit 1,2 ms, frame VD home Taskbar fps
+aktif 59, interval >25 ms hanya 6/121), tetapi kini ada dua
+kandidat secondary home terdeteksi (Taskbar + desktop launcher)
+dan aplikasi selalu memilih yang pertama.
+
+- **Pengaturan > Pilih home layar virtual**: daftar kandidat
+  SECONDARY_HOME terdeteksi (lokal + Shizuku shell, label aplikasi
+  + komponen) sebagai pilihan radio, tersimpan persisten, tombol
+  **Deteksi ulang home**. Default **Otomatis** = perilaku lama
+  (kandidat pertama/pilihan sistem).
+- Pilihan pengguna dihormati sesi berikutnya, termasuk tombol
+  Home/Aplikasi overlay dan paket gfxinfo frame VD.
+- Home terpilih di-uninstall/tidak terdeteksi lagi: sesi itu
+  fallback jujur ke kandidat tersedia + log/banner status,
+  pilihan tersimpan tidak dihapus/diganti permanen.
+- Sistem sudah memulai home lain di VD: dicatat apa adanya,
+  pilihan pengguna tetap diluncurkan tanpa membunuh paksa aplikasi
+  lain; bila sistem memaksakan home-nya, diagnostik menyatakannya.
+- Diagnostik menampilkan home terpilih vs yang benar-benar jalan.
+
 ## v2.9.5 — Lancar Maksimal (VD 75% area tampil)
 
 Log Mode Lancar membuktikan sisi overlay bersih (jank UI 0/1091,

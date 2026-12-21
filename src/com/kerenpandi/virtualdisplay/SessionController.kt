@@ -209,6 +209,7 @@ class SessionController(
     private var homeDetectReport = "-"
     private var homeTaskStatus = "belum dicek"
     private var launchedHomeComponent = "-"
+    private var homeChoiceStatus = "otomatis (belum memilih)"
     private var fallbackOffered = false
     private lateinit var homeBanner: LinearLayout
     private lateinit var homeBannerText: TextView
@@ -1709,7 +1710,8 @@ class SessionController(
         if (systemHomeCandidates.isEmpty()) {
             systemHomeCandidates = detectSystemHomeCandidates()
         }
-        systemHomeCandidates.firstOrNull()?.let { return it.packageName }
+        orderedHomeCandidates(systemHomeCandidates)
+            .firstOrNull()?.let { return it.packageName }
         return context.packageName
     }
 
@@ -1791,7 +1793,22 @@ class SessionController(
                             // sendiri; cek task dulu, jangan duplikat.
                             checkHomeTask { found ->
                                 if (gen != displayGeneration) return@checkHomeTask
-                                if (found != null) {
+                                val chosen = HomeChoiceSettings.choice(prefs)
+                                if (found != null && chosen != null &&
+                                    !found.startsWith(chosen.packageName + "/")
+                                ) {
+                                    // Sistem memulai home lain; upayakan
+                                    // pilihan pengguna tanpa membunuh
+                                    // paksa aplikasi lain.
+                                    log(
+                                        "Sistem sudah memulai home lain di " +
+                                            "display #$displayId: $found; " +
+                                            "meluncurkan pilihan pengguna " +
+                                            "${chosen.flattenToShortString()}",
+                                    )
+                                    launchedHomeComponent = found
+                                    goSystemHome(openDrawer)
+                                } else if (found != null) {
                                     systemHomeStatus =
                                         "home bawaan dimulai sistem: $found"
                                     launchedHomeComponent = found
@@ -1991,8 +2008,9 @@ class SessionController(
                 "${systemHomeCandidates.joinToString(", ") { it.flattenToShortString() }.ifEmpty { "-" }}\n" +
                 "Deteksi (Shizuku): $homeDetectReport\n" +
                 "Home bawaan: $systemHomeStatus\n" +
+                "Home terpilih: $homeChoiceStatus\n" +
                 "Komponen home diluncurkan: $launchedHomeComponent\n" +
-                "Task home VD: $homeTaskStatus\n" +
+                "Home benar-benar jalan: $homeTaskStatus\n" +
                 "IME asli pengguna: ${imeOriginal ?: "-"}\n" +
                 "IME aktif sekarang: ${currentDefaultIme() ?: imeActiveNow}\n" +
                 "IME BlackBerry: $imeStatus\n" +
@@ -2180,6 +2198,32 @@ class SessionController(
      * hanya bila mode cadangan dipilih. Aplikasi lain dibuka dari home
      * itu, bukan diluncurkan satu-satu dari sini.
      */
+    /**
+     * Kandidat terurut menghormati pilihan pengguna (v2.9.6): pilihan
+     * yang masih terdeteksi di depan; bila pilihan sudah tidak
+     * terdeteksi (di-uninstall), fallback jujur ke kandidat tersedia
+     * untuk sesi ini saja — pilihan tersimpan tidak dihapus.
+     */
+    private fun orderedHomeCandidates(
+        candidates: List<ComponentName>,
+    ): List<ComponentName> {
+        val chosen = HomeChoiceSettings.choice(prefs)
+        if (chosen == null) {
+            homeChoiceStatus = "otomatis (kandidat pertama/sistem)"
+            return candidates
+        }
+        val (ordered, missing) = HomeChoiceSettings.order(prefs, candidates)
+        homeChoiceStatus = if (missing) {
+            "pilihan ${chosen.flattenToShortString()} tidak terdeteksi lagi; " +
+                "sesi ini fallback ke kandidat tersedia " +
+                "(pilihan tersimpan tetap, tidak diganti permanen)"
+        } else {
+            "pilihan pengguna: ${chosen.flattenToShortString()}"
+        }
+        if (missing) log("Home pilihan pengguna tidak terdeteksi: $homeChoiceStatus")
+        return ordered
+    }
+
     private fun goHome(openDrawer: Boolean) {
         if (displayId < 0) {
             autoLaunchHome = true
@@ -2370,7 +2414,7 @@ class SessionController(
         val targetDisplay = displayId
         detectSystemHomeCandidatesShell { list ->
             if (displayId != targetDisplay) return@detectSystemHomeCandidatesShell
-            systemHomeCandidates = list
+            systemHomeCandidates = orderedHomeCandidates(list)
             launchSystemHome(openDrawer, targetDisplay, 0)
         }
     }
@@ -2422,7 +2466,19 @@ class SessionController(
                 if (displayId != targetDisplay) return@postDelayed
                 checkHomeTask { found ->
                     if (found != null) {
-                        systemHomeStatus = "home bawaan aktif: $found"
+                        if (!found.startsWith(candidate.packageName + "/")) {
+                            log(
+                                "Sistem memaksakan home $found di display " +
+                                    "#$targetDisplay (pilihan/kandidat " +
+                                    "${candidate.flattenToShortString()} tidak " +
+                                    "jadi yang jalan; tidak dibunuh paksa)",
+                            )
+                            systemHomeStatus =
+                                "home aktif dipilih sistem: $found " +
+                                    "(pilihan pengguna tidak dipaksakan)"
+                        } else {
+                            systemHomeStatus = "home bawaan aktif: $found"
+                        }
                         launchedHomeComponent = found
                         fallbackOffered = false
                         if (openDrawer) {

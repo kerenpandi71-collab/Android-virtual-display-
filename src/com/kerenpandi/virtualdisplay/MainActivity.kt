@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -92,6 +93,7 @@ class MainActivity : Activity() {
     private lateinit var scrollSpeedValue: TextView
     private val displayModeChips = mutableListOf<TextView>()
     private val homeModeChips = mutableListOf<TextView>()
+    private lateinit var homeChoiceBox: LinearLayout
     private val presetChips = mutableListOf<TextView>()
     private val dpiChips = mutableListOf<TextView>()
     private val renderScaleChips = mutableListOf<TextView>()
@@ -617,6 +619,105 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------- Layar Pengaturan
 
+    /**
+     * Daftar kandidat secondary home terdeteksi (lokal + Shizuku
+     * shell yang melihat semua paket) sebagai pilihan radio.
+     * Label aplikasi dibaca bila paket terlihat lokal.
+     */
+    private fun refreshHomeChoices() {
+        if (!::homeChoiceBox.isInitialized) return
+        fun render(candidates: List<ComponentName>) {
+            homeChoiceBox.removeAllViews()
+            val chosen = HomeChoiceSettings.choice(prefs)
+            fun row(label: String, component: ComponentName?) {
+                val selected = chosen == component
+                val tv = text(
+                    (if (selected) "\u25cf " else "\u25cb ") + label,
+                    14.5f, C.text, bold = selected,
+                ).apply {
+                    background = rounded(
+                        if (selected) C.surfaceHigh else C.surface,
+                        16, if (selected) C.red else C.outline,
+                    )
+                    setPadding(dp(16), dp(13), dp(16), dp(13))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = dp(8) }
+                    setOnClickListener {
+                        HomeChoiceSettings.setChoice(prefs, component)
+                        DiagLog.append(
+                            "Home layar virtual dipilih pengguna: " +
+                                (component?.flattenToShortString()
+                                    ?: "otomatis (kandidat pertama/sistem)"),
+                        )
+                        toast("Home dipilih — berlaku sesi berikutnya bro.")
+                        render(candidates)
+                    }
+                }
+                homeChoiceBox.addView(tv)
+            }
+            row("Otomatis (kandidat pertama / pilihan sistem)", null)
+            if (candidates.isEmpty()) {
+                homeChoiceBox.addView(guideText(
+                    "Belum ada secondary home terdeteksi. Nyalakan " +
+                        "Shizuku lalu ketuk Deteksi ulang home.",
+                ))
+            }
+            candidates.forEach { comp ->
+                val label = try {
+                    val ai = packageManager.getApplicationInfo(comp.packageName, 0)
+                    packageManager.getApplicationLabel(ai).toString()
+                } catch (e: Throwable) {
+                    comp.packageName
+                }
+                row("$label\n${comp.flattenToShortString()}", comp)
+            }
+            if (chosen != null && candidates.none { it == chosen }) {
+                homeChoiceBox.addView(guideText(
+                    "Pilihan tersimpan ${chosen.flattenToShortString()} " +
+                        "sedang tidak terdeteksi (mungkin di-uninstall). " +
+                        "Sesi berikutnya fallback ke kandidat tersedia; " +
+                        "pilihanmu tetap disimpan.",
+                ))
+            }
+        }
+        val intent = Intent(Intent.ACTION_MAIN)
+            .addCategory("android.intent.category.SECONDARY_HOME")
+            .addCategory(Intent.CATEGORY_DEFAULT)
+        val local = try {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+        } catch (e: Throwable) {
+            emptyList()
+        }.mapNotNull { info ->
+            val ai = info.activityInfo ?: return@mapNotNull null
+            if (ai.packageName == packageName || !ai.enabled) null
+            else ComponentName(ai.packageName, ai.name)
+        }.distinct()
+        render(local)
+        if (ShizukuShell.isReady()) {
+            ShizukuShell.run(arrayOf(
+                "cmd", "package", "query-activities", "--components",
+                "-a", Intent.ACTION_MAIN,
+                "-c", "android.intent.category.SECONDARY_HOME",
+            )) { out ->
+                val regex = Regex(
+                    "([a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z0-9_]+)+)/([a-zA-Z0-9_.$]+)",
+                )
+                val shell = regex.findAll(out.substringAfter('\n'))
+                    .mapNotNull { m ->
+                        val pkg = m.groupValues[1]
+                        var cls = m.groupValues[2]
+                        if (cls.startsWith(".")) cls = pkg + cls
+                        if (pkg == packageName || pkg == "android") null
+                        else ComponentName(pkg, cls)
+                    }.distinct().toList()
+                runOnUiThread { render((shell + local).distinct()) }
+            }
+        }
+    }
+
     private fun buildSettingsUi(): View {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -735,6 +836,28 @@ class MainActivity : Activity() {
                 "atau home bawaan tidak ditemukan/gagal — tidak pernah " +
                 "diganti diam-diam.",
         ))
+        content.addView(text("Pilih home layar virtual", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16); bottomMargin = dp(10) }
+        })
+        homeChoiceBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        content.addView(homeChoiceBox)
+        content.addView(pillButton("Deteksi ulang home") {
+            refreshHomeChoices()
+        }.apply { layoutParams = fullWidth(48, topMarginDp = 8) })
+        content.addView(guideText(
+            "Otomatis (default): kandidat pertama/pilihan sistem, " +
+                "seperti sebelumnya. Bila ada dua secondary home " +
+                "terdeteksi (mis. Taskbar dan desktop launcher), " +
+                "pilih sendiri yang dipakai sesi berikutnya — " +
+                "termasuk tombol Home/Aplikasi dan pengukuran frame. " +
+                "Bila home pilihanmu di-uninstall, sesi itu fallback " +
+                "ke kandidat tersedia dan pilihanmu tidak dihapus.",
+        ))
+        refreshHomeChoices()
         content.addView(text("Mode Lancar (seperti native)", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
