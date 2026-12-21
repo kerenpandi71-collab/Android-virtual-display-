@@ -94,6 +94,7 @@ class MainActivity : Activity() {
     private val homeModeChips = mutableListOf<TextView>()
     private val presetChips = mutableListOf<TextView>()
     private val dpiChips = mutableListOf<TextView>()
+    private val renderScaleChips = mutableListOf<TextView>()
     private lateinit var customPanel: LinearLayout
     private lateinit var customSummary: TextView
     private lateinit var customWidthInput: EditText
@@ -764,7 +765,37 @@ class MainActivity : Activity() {
                 "\"Sesuai layar\" (default) persis mengikuti area tampilan " +
                 "dan PALING MULUS (buffer 1:1 tanpa scaling GPU); " +
                 "preset/Custom yang aspeknya beda ditampilkan letterbox " +
-                "proporsional, tidak gepeng.",
+                "proporsional, tidak gepeng.\n\n" +
+                "Rekomendasi mulus Redmi 12C: Sesuai layar (720×949 di " +
+                "mode BlackBerry) atau Custom selebar ≤720 px. Custom " +
+                "besar seperti 960×1080 tetap boleh, tapi aplikasi di " +
+                "dalamnya render lebih banyak piksel + GPU menskala, " +
+                "jadi lebih berat dan frame bisa drop.",
+        ))
+        content.addView(text("Skala render mirror", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(
+            RenderScaleSettings.OPTIONS.map { "$it%" }, renderScaleChips,
+        ) { index ->
+            val percent = RenderScaleSettings.OPTIONS[index]
+            RenderScaleSettings.save(prefs, percent)
+            DiagLog.append(
+                "Skala render mirror dipilih: " +
+                    RenderScaleSettings.summary(percent),
+            )
+            refresh()
+        })
+        content.addView(guideText(
+            "Skala buffer gambar mirror terhadap area tampil. " +
+                "100% paling tajam; 85% (default) seimbang; 70%/55% " +
+                "makin mulus tapi sedikit lebih buram, karena GPU " +
+                "mengomposisi piksel lebih sedikit tiap frame. " +
+                "Sentuhan/kursor tetap akurat (koordinat layar virtual " +
+                "tidak berubah). Preset Sesuai layar selalu 100% 1:1. " +
+                "Kalau Custom 960×1080 terasa frame drop, coba 70%.",
         ))
 
         // Keyboard
@@ -1042,6 +1073,10 @@ class MainActivity : Activity() {
             }
             val dpi = prefs.getInt("selected_dpi", 1)
             dpiChips.forEachIndexed { i, chip -> styleChip(chip, i == dpi) }
+            val renderScale = RenderScaleSettings.read(prefs)
+            renderScaleChips.forEachIndexed { i, chip ->
+                styleChip(chip, RenderScaleSettings.OPTIONS[i] == renderScale)
+            }
             val imeNow = try {
                 Settings.Secure.getString(
                     contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD,
@@ -1055,7 +1090,7 @@ class MainActivity : Activity() {
                 "Keyboard aktif sekarang: ${imeNow ?: "-"}\n" +
                     "Keyboard asli tersimpan: ${imeOriginal ?: "-"}",
             )
-            setTextIfChanged(diagnosticsText, SessionController.lastDiagnostics)
+            setTextIfChanged(diagnosticsText, diagnosticsWithGpu())
             // File log hanya dibaca bila versinya berubah, bukan tiap
             // refresh berkala.
             if (DiagLog.version != lastDiagLogVersion) {
@@ -1142,9 +1177,38 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Diagnostik SELALU memuat baris GPU + Jalur gambar, juga saat
+     * sesi mati/belum pernah jalan (dari konfigurasi terakhir atau
+     * setelan terpilih), agar status akselerasi bisa diverifikasi.
+     */
+    private fun diagnosticsWithGpu(): String {
+        val base = SessionController.lastDiagnostics
+        if (base.contains("GPU:") && base.contains("Jalur gambar:")) return base
+        val preset = prefs.getInt("selected_preset", 0)
+        val scale = RenderScaleSettings.effectivePercent(prefs, preset == 0)
+        val vdW = prefs.getInt("last_vd_width", 0)
+        val vdH = prefs.getInt("last_vd_height", 0)
+        val mirrorW = prefs.getInt("last_mirror_width", 0)
+        val mirrorH = prefs.getInt("last_mirror_height", 0)
+        val jalur = if (vdW > 0 && mirrorW > 0) {
+            "overlay display $vdW×$vdH -> mirror $mirrorW×$mirrorH " +
+                "(skala render ${prefs.getInt("last_render_scale", scale)}%, " +
+                "scaling sekali) -> SurfaceView (konfigurasi sesi terakhir)"
+        } else {
+            "overlay display -> mirror skala render $scale% " +
+                "-> SurfaceView (belum ada sesi; berlaku sesi berikutnya)"
+        }
+        return base +
+            "\nGPU: jendela overlay HW-accelerated=YA " +
+            "(manifest+flag jendela), SurfaceView opaque\n" +
+            "Jalur gambar: $jalur\n" +
+            "Skala render mirror: ${RenderScaleSettings.summary(scale)}"
+    }
+
     private fun copyDiagLog() {
         val log = DiagLog.read()
-        val text = SessionController.lastDiagnostics +
+        val text = diagnosticsWithGpu() +
             "\n\nLog diagnosis:\n" +
             log.ifEmpty { "(kosong)" }
         try {

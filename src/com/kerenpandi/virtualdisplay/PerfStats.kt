@@ -13,6 +13,10 @@ package com.kerenpandi.virtualdisplay
  *   (bukan FPS buffer virtual display; panel Redmi 12C maks 60Hz),
  *   frame jank (>2x interval 60Hz) dan frame terburuk selama sampling.
  *
+ * - frame aplikasi home di VD dari dumpsys gfxinfo framestats
+ *   (reset saat sesi mulai, dibaca sekali saat berhenti; tidak ada
+ *   polling selama sesi).
+ *
  * Pencatatan dibuat semurah mungkin agar tidak menjadi beban sendiri:
  * hanya aritmetika primitif di jalur panas, tanpa alokasi/string.
  */
@@ -30,6 +34,15 @@ object PerfStats {
     @Volatile private var worstFrameMs = 0L
     @Volatile private var sampledFrames = 0L
 
+    /**
+     * Ringkasan frame aplikasi home di VD dari dumpsys gfxinfo
+     * framestats (di-reset saat sesi mulai, dibaca saat berhenti).
+     * Ini frame yang benar-benar dirender aplikasi di VD, bukan
+     * frame UI overlay kita; idle lama tidak dihitung sebagai fps.
+     */
+    @Volatile var vdFrameSummary: String = "belum diukur sesi ini"
+        private set
+
     fun reset() {
         injectCount = 0
         injectEmaNanos = 0.0
@@ -40,6 +53,7 @@ object PerfStats {
         jankFrames = 0
         worstFrameMs = 0
         sampledFrames = 0
+        vdFrameSummary = "belum diukur sesi ini"
     }
 
     /** Catat satu submit injeksi input. Dipanggil di jalur panas. */
@@ -69,6 +83,67 @@ object PerfStats {
         if (deltaMs > 34L) jankFrames++
     }
 
+    /**
+     * Parse output `dumpsys gfxinfo <pkg> framestats`. Baris CSV
+     * framestats: kolom ke-13 (0-based) = FrameCompleted (ns).
+     * Interval antar FrameCompleted = irama frame aplikasi di VD.
+     * fps aktif dihitung dari interval <=50ms saja (diam/idle bukan
+     * frame drop); drop dihitung dari semua interval <1 detik.
+     * Bila framestats kosong, fallback ringkasan gfxinfo biasa
+     * (total/janky/persentil) dan dinyatakan apa adanya.
+     */
+    fun recordVdGfxInfo(output: String, packageName: String) {
+        val completed = ArrayList<Long>()
+        for (line in output.lineSequence()) {
+            val parts = line.trim().split(',')
+            if (parts.size < 14) continue
+            val value = parts[13].trim().toLongOrNull() ?: continue
+            if (value > 0L) completed.add(value)
+        }
+        if (completed.size >= 3) {
+            var intervals = 0
+            var activeIntervals = 0
+            var activeSumMs = 0.0
+            var over25 = 0
+            var over50 = 0
+            var worstMs = 0.0
+            for (i in 1 until completed.size) {
+                val deltaMs = (completed[i] - completed[i - 1]) / 1_000_000.0
+                if (deltaMs <= 0.0 || deltaMs >= 1000.0) continue
+                intervals++
+                if (deltaMs > worstMs) worstMs = deltaMs
+                if (deltaMs > 25.0) over25++
+                if (deltaMs > 50.0) over50++
+                if (deltaMs <= 50.0) {
+                    activeIntervals++
+                    activeSumMs += deltaMs
+                }
+            }
+            if (intervals > 0 && activeIntervals > 0) {
+                val activeFps = 1000.0 / (activeSumMs / activeIntervals)
+                vdFrameSummary =
+                    "home $packageName ${completed.size} frame, " +
+                    "fps aktif ${"%.0f".format(activeFps)}, " +
+                    "interval >25ms $over25, >50ms $over50 " +
+                    "dari $intervals, terburuk ${"%.0f".format(worstMs)} ms " +
+                    "(gfxinfo framestats)"
+                return
+            }
+        }
+        // Fallback: ringkasan gfxinfo (tanpa framestats terbaca).
+        fun grab(label: String): String? =
+            Regex("$label:\\s*([0-9]+)").find(output)?.groupValues?.get(1)
+        val total = grab("Total frames rendered")
+        val janky = grab("Janky frames")
+        val p90 = grab("90th percentile")
+        vdFrameSummary = if (total != null) {
+            "home $packageName total $total frame, janky ${janky ?: "-"}, " +
+                "p90 ${p90 ?: "-"}ms (gfxinfo ringkasan; framestats kosong)"
+        } else {
+            "tidak terukur (gfxinfo $packageName kosong/ditolak)"
+        }
+    }
+
     fun summary(): String {
         val avgMs = injectEmaNanos / 1_000_000.0
         val maxMs = injectMaxNanos / 1_000_000.0
@@ -78,6 +153,7 @@ object PerfStats {
             " maks ${"%.2f".format(maxMs)} ms" +
             "; frame UI ~$uiFps fps (sampling, panel maks 60Hz)" +
             ", jank $jankFrames/$sampledFrames frame" +
-            ", frame terburuk ${worstFrameMs} ms"
+            ", frame terburuk ${worstFrameMs} ms" +
+            "; frame VD: $vdFrameSummary"
     }
 }

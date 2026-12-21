@@ -132,9 +132,15 @@ class SessionController(
     private var pendingOpenDrawer = false
     private var currentWidth = 720
     private var currentHeight = 1040
-    /** Ukuran buffer mirror = area tampil (scaling GPU sekali). */
+    /** Ukuran buffer mirror = area tampil x skala render (v2.9.2). */
     private var mirrorWidth = 0
     private var mirrorHeight = 0
+    /** Skala render mirror sesi ini (persen); Sesuai layar selalu 100. */
+    private var renderScalePercent = 100
+    /** Cegah log "Performa sesi" dobel bila stop dipanggil dua kali. */
+    private var sessionPerfLogged = false
+    /** Paket home untuk pengukuran frame VD via gfxinfo. */
+    private var vdFramePackage: String? = null
     private var keyboardViewRef: KeyboardView? = null
     private var trackpadViewRef: TrackpadView? = null
     // Sesi ADPF (API 31+): sinyal ke scheduler bahwa thread UI+input
@@ -277,6 +283,8 @@ class SessionController(
 
     fun startSession() {
         PerfStats.reset()
+        sessionPerfLogged = false
+        vdFramePackage = null
         displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
         homeMode = prefs.getString("home_mode", "system") ?: "system"
         selectedPreset = prefs.getInt("selected_preset", 0).coerceIn(presets.indices)
@@ -1512,12 +1520,32 @@ class SessionController(
         // lagi kena scaling GPU ganda tiap frame.
         applySurfaceLayout()
         val rect = contentRect()
-        mirrorWidth = rect.width.toInt().coerceAtLeast(1)
-        mirrorHeight = rect.height.toInt().coerceAtLeast(1)
+        // Skala render mirror (Pengaturan): buffer mirror lebih kecil
+        // dari area tampil = piksel komposisi GPU lebih sedikit tiap
+        // frame (lebih mulus, sedikit lebih buram, upscale sekali ke
+        // SurfaceView). Koordinat VD tidak berubah, input tetap akurat.
+        // Sesuai layar selalu 100% (1:1).
+        renderScalePercent = RenderScaleSettings.effectivePercent(
+            prefs, presets[selectedPreset].auto,
+        )
+        mirrorWidth = (rect.width * renderScalePercent / 100f)
+            .roundToInt().coerceAtLeast(1)
+        mirrorHeight = (rect.height * renderScalePercent / 100f)
+            .roundToInt().coerceAtLeast(1)
         surfaceView.holder.setFixedSize(mirrorWidth, mirrorHeight)
+        // Ingat konfigurasi terakhir agar baris GPU/Jalur gambar tetap
+        // tampil di Pengaturan walau sesi sudah mati.
+        prefs.edit()
+            .putInt("last_vd_width", width)
+            .putInt("last_vd_height", height)
+            .putInt("last_mirror_width", mirrorWidth)
+            .putInt("last_mirror_height", mirrorHeight)
+            .putInt("last_render_scale", renderScalePercent)
+            .apply()
         log(
             "Membuat overlay display ala Dextop ($width\u00d7$height @ $dpi dpi, " +
-                "buffer mirror ${mirrorWidth}\u00d7$mirrorHeight, " +
+                "buffer mirror ${mirrorWidth}\u00d7$mirrorHeight " +
+                "skala render $renderScalePercent%, " +
                 "resolusi terpilih: ${resolutionLabel()})\u2026",
         )
         ShizukuShell.createOverlayDisplay(
@@ -1565,9 +1593,23 @@ class SessionController(
         }
     }
 
+    /** Paket home yang frame-nya diukur di VD (gfxinfo). */
+    private fun homePackageForGfxInfo(): String {
+        val launched = launchedHomeComponent.substringBefore('/')
+        if (launched.contains('.') && launched != "-") return launched
+        systemHomeCandidates.firstOrNull()?.let { return it.packageName }
+        return context.packageName
+    }
+
     private fun onDisplayCreated(gen: Int) {
         creatingDisplay = false
         startPerfHintSession()
+        // Reset statistik frame home agar pengukuran sesi ini bersih;
+        // dibaca sekali saat sesi berhenti (tanpa polling).
+        vdFramePackage = homePackageForGfxInfo()
+        ShizukuShell.run(
+            arrayOf("dumpsys", "gfxinfo", vdFramePackage!!, "reset"),
+        )
         val openDrawer = pendingOpenDrawer
         pendingOpenDrawer = false
         val shouldLaunch = autoLaunchHome
@@ -1654,6 +1696,29 @@ class SessionController(
         displayStrategy = "-"
     }
 
+    /** Baca frame VD (gfxinfo home) sekali saat berhenti, lalu log. */
+    private fun queryVdFramesAndLogPerf() {
+        val pkg = vdFramePackage ?: homePackageForGfxInfo()
+        if (!ShizukuShell.isReady()) {
+            log("Performa sesi: ${PerfStats.summary()}")
+            return
+        }
+        ShizukuShell.run(arrayOf("dumpsys", "gfxinfo", pkg, "framestats")) { result ->
+            handler.post {
+                PerfStats.recordVdGfxInfo(result, pkg)
+                log("Frame VD: ${PerfStats.vdFrameSummary}")
+                log("Performa sesi: ${PerfStats.summary()}")
+                refreshInfo()
+            }
+        }
+    }
+
+    private fun logSessionPerfOnce() {
+        if (sessionPerfLogged) return
+        sessionPerfLogged = true
+        queryVdFramesAndLogPerf()
+    }
+
     private fun stopVirtualDisplay(silent: Boolean = false) {
         val wasRunning = displayId >= 0 || creatingDisplay
         wantRunning = false
@@ -1669,7 +1734,7 @@ class SessionController(
                 handler.postDelayed({ restoreGuardAfterStop() }, 350)
                 if (wasRunning) {
                     log("Layar virtual dihentikan.")
-                    log("Performa sesi: ${PerfStats.summary()}")
+                    logSessionPerfOnce()
                 }
                 refreshInfo()
             }, 900)
@@ -1681,7 +1746,7 @@ class SessionController(
         if (!silent) handler.postDelayed({ restoreGuardAfterStop() }, 350)
         if (wasRunning && !silent) {
             log("Layar virtual dihentikan.")
-            log("Performa sesi: ${PerfStats.summary()}")
+            logSessionPerfOnce()
         }
         refreshInfo()
     }
@@ -1729,6 +1794,13 @@ class SessionController(
                     " (letterbox proporsional, tidak gepeng)\n"
                 }) +
                 "Kepadatan: ${effectiveDpi()} dpi\n" +
+                "Skala render mirror: " +
+                "${RenderScaleSettings.summary(RenderScaleSettings.effectivePercent(prefs, presets[selectedPreset].auto))}" +
+                (if (presets[selectedPreset].auto) {
+                    " (Sesuai layar selalu 100% 1:1)\n"
+                } else {
+                    "\n"
+                }) +
                 "FPS UI utama (sampling Choreographer): $uiFps (panel maks 60Hz)\n" +
                 "Performa: ${PerfStats.summary()}\n" +
                 gpuDiagnosticsLine(width, height) +
@@ -1783,22 +1855,29 @@ class SessionController(
             else -> "-"
         }
         val windowHw = rootView?.isHardwareAccelerated
-        val scale = if (mirrorWidth > 0 && vdW > 0) {
-            String.format(
-                Locale.US, "%.2fx", mirrorWidth.toFloat() / vdW,
-            )
+        // Sesi mati: pakai konfigurasi sesi terakhir yang tersimpan
+        // agar baris GPU/Jalur gambar SELALU tampil di Pengaturan.
+        val lastMirrorW = if (mirrorWidth > 0) mirrorWidth
+            else prefs.getInt("last_mirror_width", 0)
+        val lastMirrorH = if (mirrorHeight > 0) mirrorHeight
+            else prefs.getInt("last_mirror_height", 0)
+        val lastScale = if (mirrorWidth > 0) renderScalePercent
+            else prefs.getInt("last_render_scale", renderScalePercent)
+        val scale = if (lastMirrorW > 0 && vdW > 0) {
+            String.format(Locale.US, "%.2fx", lastMirrorW.toFloat() / vdW)
         } else {
             "-"
         }
+        val suffix = if (mirrorWidth > 0) "" else " (konfigurasi sesi terakhir)"
         return "GPU: jendela overlay HW-accelerated=" +
-            (when (windowHw) { true -> "YA"; false -> "TIDAK"; null -> "belum tampil" }) +
-            ", SurfaceView opaque 1:1, kursor=${layerName(cursorView)}, " +
+            (when (windowHw) { true -> "YA"; false -> "TIDAK"; null -> "YA (manifest+flag jendela)" }) +
+            ", SurfaceView opaque, kursor=${layerName(cursorView)}, " +
             "keyboard=${layerName(keyboardViewRef)}, " +
             "trackpad=${layerName(trackpadViewRef)}\n" +
             "Jalur gambar: overlay display $vdW\u00d7$vdH -> mirror " +
-            "${if (mirrorWidth > 0) "$mirrorWidth\u00d7$mirrorHeight" else "-"} " +
-            "(skala $scale, scaling sekali) -> SurfaceView; " +
-            "ADPF: $adpfStatus\n"
+            "${if (lastMirrorW > 0) "$lastMirrorW\u00d7$lastMirrorH" else "-"} " +
+            "(skala render $lastScale%, buffer/VD $scale, scaling sekali) " +
+            "-> SurfaceView$suffix; ADPF: $adpfStatus\n"
     }
 
     private fun typingToDisplay(): Boolean = displayId >= 0 && ShizukuShell.isReady()
@@ -2434,6 +2513,9 @@ class SessionController(
         // ±1 detik + proses shell. Bila metode cache gagal, tangga
         // penuh tetap dicoba sesudahnya.
         val cachedMethod = prefs.getString("ime_method_ok", null)
+        if (index == 0 && cachedMethod != null) {
+            log("IME: metode dari cache dicoba dulu: $cachedMethod")
+        }
         val orderedMethods = if (cachedMethod == null) {
             methods
         } else {
@@ -2469,8 +2551,10 @@ class SessionController(
                     imeVerifiedOurs = true
                     imeSwapInProgress = false
                     imeMethod = label
-                    // Ingat metode ini untuk sesi berikutnya.
-                    prefs.edit().putString("ime_method_ok", label).apply()
+                    // Ingat metode ini untuk sesi berikutnya. commit()
+                    // (bukan apply) agar tersimpan walau proses mati
+                    // sebelum flush async SharedPreferences.
+                    prefs.edit().putString("ime_method_ok", label).commit()
                     imeStatus = "aktif sementara via $label; IME asli " +
                         "(${imeOriginal ?: "-"}) dipulihkan saat VD berhenti"
                     log("IME BlackBerry aktif sementara via $label. " +

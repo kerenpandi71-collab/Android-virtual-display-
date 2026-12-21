@@ -58,6 +58,30 @@ Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
 keyboard, diagnostik, tentang). Logika sesi ada di
 `SessionController`, hanya dipakai host overlay.
 
+## v2.9.2 — skala render mirror + diagnostik frame VD
+
+Pengguna masih merasakan frame drop di Custom 960×1080 walau jank UI
+overlay membaik (1/966 frame) dan submit input 0,13 ms: drop-nya ada di
+render aplikasi di VD + komposisi mirror, bukan UI/input aplikasi ini.
+
+- **Skala render mirror** (Pengaturan > Virtual Display): 100% (paling
+  tajam), 85% (default, seimbang), 70%, 55% (paling ringan). Buffer
+  mirror = rect area tampil x skala; skala kecil = piksel komposisi GPU
+  lebih sedikit tiap frame = lebih mulus, sedikit lebih buram (upscale
+  sekali ke SurfaceView). Koordinat VD tidak berubah, pemetaan
+  sentuh/kursor/scroll tetap akurat. Preset Sesuai layar selalu 100%
+  1:1. Rekomendasi mulus Redmi 12C: Sesuai layar (720×949 mode
+  BlackBerry) atau Custom selebar ≤720 px; Custom besar tetap boleh
+  tapi lebih berat.
+- **Diagnostik frame VD jujur**: `dumpsys gfxinfo <home> framestats`
+  di-reset saat sesi mulai dan dibaca sekali saat berhenti (tanpa
+  polling): fps aktif, interval frame >25 ms / >50 ms, frame terburuk
+  aplikasi home di VD. Baris GPU + Jalur gambar selalu tampil di
+  Pengaturan, juga saat sesi mati (konfigurasi sesi terakhir).
+- **Cache metode IME** dicatat di log ("metode IME dari cache") dan
+  disimpan dengan commit() agar sesi berikutnya langsung memakai
+  metode yang terbukti berhasil tanpa mencoba metode yang ditolak dulu.
+
 ## Fitur
 
 - **Overlay aksesibilitas fullscreen (satu-satunya metode):** jendela
