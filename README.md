@@ -13,6 +13,21 @@ di bar navigasi overlay):
   BlackBerry/trackpad, bar navigasi tipis melayang di bawah, dan
   keyboard Android bawaan HP berjalan normal (IME tidak diganti).
 
+Home layar virtual (Pengaturan > Home layar virtual):
+
+- **Bawaan Android (default)** — secondary home pilihan pengguna
+  (mis. Taskbar), tidak pernah diganti diam-diam.
+- **Desktop Windows (v3.0.0)** — home buatan aplikasi gaya Windows:
+  wallpaper pengguna, ikon aplikasi di desktop, taskbar (Start,
+  aplikasi berjalan + indikator, jam/tanggal), menu Start (cari +
+  semua aplikasi + matikan desktop). Aplikasi dibuka sebagai jendela
+  **freeform bawaan Android** (cascade bounds lewat Shizuku) yang bisa
+  digeser/diubah ukuran; caption + minimize/maximize/close adalah
+  dekorasi sistem (WMShell), bukan gambar aplikasi. Tekan lama ikon
+  untuk menu jendela (depan/freeform/layar penuh/tutup).
+- **Cadangan aplikasi** — activity desktop yang sama sebagai fallback
+  eksplisit bila home bawaan tidak ditemukan/gagal.
+
 Mode BlackBerry:
 
 - **Atas (±60% layar):** layar virtual. Di dalamnya berjalan **secondary

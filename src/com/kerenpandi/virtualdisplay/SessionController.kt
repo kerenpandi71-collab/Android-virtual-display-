@@ -217,7 +217,8 @@ class SessionController(
     private var decoratedTrustedDisplay = false
     private var hostSurface: Surface? = null
 
-    // Mode home: "system" = bawaan Android (default), "fallback" = cadangan aplikasi
+    // Mode home: "system" = bawaan Android (default), "windows" = Desktop
+    // Windows buatan kita, "fallback" = cadangan aplikasi (activity sama)
     private var homeMode = "system"
 
     private var overlayError: String? = null
@@ -2365,7 +2366,7 @@ class SessionController(
                 "Scroll tombol arah: ${ScrollSettings.cached(prefs).summary()}\n" +
                 "Aksesibilitas: ${if (OverlayBridge.isAccessibilityEnabled(context)) "aktif" else "belum aktif"}" +
                 " (${OverlayBridge.overlayStatus})\n" +
-                "Mode home: ${if (homeMode == "system") "bawaan Android" else "cadangan aplikasi"}\n" +
+                "Mode home: ${when (homeMode) { "windows" -> "Desktop Windows buatan kita"; "fallback" -> "cadangan aplikasi"; else -> "bawaan Android" }}\n" +
                 "Kandidat home bawaan: " +
                 "${systemHomeCandidates.joinToString(", ") { it.flattenToShortString() }.ifEmpty { "-" }}\n" +
                 "Deteksi (Shizuku): $homeDetectReport\n" +
@@ -2930,7 +2931,14 @@ class SessionController(
             return
         }
         val targetDisplay = displayId
-        launchedHomeComponent = "${context.packageName}/.SecondaryHomeActivity (cadangan)"
+        launchedHomeComponent = "${context.packageName}/.SecondaryHomeActivity" +
+            if (homeMode == "windows") " (Desktop Windows)" else " (cadangan)"
+        log(
+            "Meluncurkan " +
+                (if (homeMode == "windows") "Desktop Windows buatan kita"
+                else "home cadangan") +
+                " ke display #$targetDisplay…",
+        )
         if (ShizukuShell.isReady()) {
             fun homeCommand(activityType: Boolean): Array<String> {
                 val cmd = mutableListOf(

@@ -824,19 +824,24 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(20); bottomMargin = dp(10) }
         })
         content.addView(chipRow(
-            listOf("Bawaan Android", "Cadangan aplikasi"), homeModeChips,
+            listOf("Bawaan Android", "Desktop Windows", "Cadangan aplikasi"), homeModeChips,
         ) { index ->
             prefs.edit()
-                .putString("home_mode", if (index == 0) "system" else "fallback")
+                .putString(
+                    "home_mode",
+                    when (index) { 0 -> "system"; 1 -> "windows"; else -> "fallback" },
+                )
                 .apply()
             refresh()
         })
         content.addView(guideText(
-            "Default: secondary home bawaan Android-mu (HyperOS/MIUI Home) " +
+            "Default: secondary home bawaan Android-mu (mis. Taskbar) " +
                 "yang berjalan di layar virtual; aplikasi dibuka dari sana. " +
-                "Home cadangan aplikasi hanya dipakai bila kamu memilihnya " +
-                "atau home bawaan tidak ditemukan/gagal — tidak pernah " +
-                "diganti diam-diam.",
+                "Desktop Windows: home buatan kita gaya Windows — ikon " +
+                "desktop, taskbar, menu Start, aplikasi dibuka sebagai " +
+                "jendela freeform bawaan Android yang bisa digeser/diubah " +
+                "ukuran (caption + minimize/maximize/close dari sistem). " +
+                "Pilihanmu tidak pernah diganti diam-diam.",
         ))
         content.addView(text("Pilih home layar virtual", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1341,7 +1346,12 @@ class MainActivity : Activity() {
             }
             val homeMode = prefs.getString("home_mode", "system") ?: "system"
             homeModeChips.forEachIndexed { i, chip ->
-                styleChip(chip, (i == 0) == (homeMode == "system"))
+                val selected = when (homeMode) {
+                    "windows" -> 1
+                    "fallback" -> 2
+                    else -> 0
+                }
+                styleChip(chip, i == selected)
             }
             val preset = prefs.getInt("selected_preset", 0)
             presetChips.forEachIndexed { i, chip -> styleChip(chip, i == preset) }

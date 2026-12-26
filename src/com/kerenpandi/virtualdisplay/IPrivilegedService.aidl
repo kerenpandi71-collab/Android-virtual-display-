@@ -98,4 +98,15 @@ interface IPrivilegedService {
      * Hasil "ok:<metode>" / "error:<alasan>".
      */
     String hideSoftInputPrivileged() = 16;
+
+    /**
+     * Luncurkan aplikasi sebagai jendela di display tujuan (v3.0.0
+     * desktop Windows): windowingMode 5 = freeform bawaan Android
+     * dengan launch bounds persis (cascade), 1 = fullscreen.
+     * Dijalankan dari proses shell agar setLaunchWindowingMode
+     * (hidden API) tidak ditolak. Hasil "ok" / "error:<alasan>".
+     */
+    String launchWindow(String packageName, String className,
+                        int displayId, int windowingMode,
+                        int left, int top, int right, int bottom) = 17;
 }

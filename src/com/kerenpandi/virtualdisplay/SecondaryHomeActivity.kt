@@ -1,25 +1,21 @@
 package com.kerenpandi.virtualdisplay
 
 import android.app.Activity
-import android.app.ActivityOptions
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.RectF
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.AlarmClock
-import android.provider.MediaStore
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -30,6 +26,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.GridView
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -41,40 +38,68 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Home CADANGAN aplikasi (fallback eksplisit saja sejak v2.4; default
- * secondary home adalah bawaan Android pengguna, activity ini tidak
- * lagi menyatakan kategori SECONDARY_HOME). Lapisan desktop virtual
- * display: singleTask + taskAffinity sendiri + tema wallpaper fullscreen
- * membuatnya selalu di bawah jendela aplikasi. Wallpaper sistem tembus
- * di belakang lapisan
- * Minimal OS gelap semi-transparan; jam/tanggal/agenda adalah widget
- * desktop, dock aplikasi cepat menempel di bawah area display.
+ * Desktop Windows buatan kita (v3.0.0) — home layar virtual gaya
+ * Windows: wallpaper pengguna tembus di belakang, ikon aplikasi di
+ * desktop, taskbar bawah (tombol Start, aplikasi berjalan + indikator,
+ * jam/tanggal), menu Start (cari + semua aplikasi + matikan desktop).
  *
- * Pencarian drawer adalah TextView kustom lewat [DrawerBridge] dari
- * keyboard BlackBerry — tanpa EditText, tanpa fokus IME. Ikon aplikasi
- * asli di-cache sebagai bitmap ukuran tampil; drawer grid 4 kolom.
+ * Aplikasi dibuka sebagai jendela FREEFORM bawaan Android di dalam VD
+ * (windowingMode 5 + launch bounds cascade lewat proses privileged
+ * Shizuku): jendela bisa digeser/diubah ukuran oleh sistem, dan
+ * caption bar + minimize/maximize/close adalah dekorasi sistem
+ * (WMShell), BUKAN gambar kita — batas platform dinyatakan jujur.
+ * Sejarah: caption freeform pernah crash SystemUI ROM di VD trusted
+ * lama (v2.0.1); di overlay display decorated sekarang freeform +
+ * minimize terbukti berfungsi, jadi jalur ini dipakai dengan guard
+ * yang ada dan kegagalan dicatat di log diagnosis.
+ *
+ * Pencarian menu Start memakai [DrawerBridge] dari keyboard
+ * BlackBerry (tanpa EditText/IME sistem). Ikon di-cache bitmap
+ * ukuran tampil; tidak ada blur live.
  */
 class SecondaryHomeActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var timeText: TextView
-    private lateinit var dayText: TextView
-    private lateinit var dateText: TextView
     private var ownDisplayId: Int = -1
     private var lastMinuteStamp = -1L
+    private var cascadeStep = 0
+    private var freeformMode = true
 
-    private lateinit var drawerPanel: LinearLayout
-    private lateinit var drawerSearch: TextView
-    private lateinit var drawerLoading: TextView
-    private lateinit var drawerGrid: GridView
-    private var drawerAdapter: AppAdapter? = null
-    private var drawerLoaded = false
-    private val quickIconViews = mutableMapOf<String, ImageView>()
+    private lateinit var clockText: TextView
+    private lateinit var dateText: TextView
+    private lateinit var taskbarApps: LinearLayout
+    private lateinit var startPanel: LinearLayout
+    private lateinit var startSearchText: TextView
+    private lateinit var startList: LinearLayout
+    private lateinit var startLoading: TextView
+    private lateinit var desktopGrid: GridView
+    private lateinit var desktopLoading: TextView
+    private var apps: List<AppEntry> = emptyList()
+    private var appsLoaded = false
+    private val startRows = mutableMapOf<String, View>()
+    private val running = LinkedHashMap<String, RunningApp>()
 
     companion object {
         const val EXTRA_OPEN_DRAWER = "open_drawer"
         private val iconCache = HashMap<String, Bitmap>()
+        /** Aplikasi yang dibuka dari desktop ini (bertahan antar-resume). */
+        private val launchedApps = LinkedHashMap<String, RunningApp>()
     }
+
+    private data class AppEntry(
+        val label: String,
+        val packageName: String,
+        val activityName: String,
+        val icon: Bitmap?,
+    )
+
+    private data class RunningApp(
+        val label: String,
+        val packageName: String,
+        val activityName: String,
+        val icon: Bitmap?,
+        var taskId: Int = -1,
+    )
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -88,17 +113,18 @@ class SecondaryHomeActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Lapisan desktop: wallpaper sistem tampil di belakang home ini.
         window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
         ownDisplayId = currentDisplayId()
         DrawerBridge.homeDisplayId = ownDisplayId
+        running.putAll(launchedApps)
         setContentView(buildUi())
         DrawerBridge.onQueryChanged = { q -> runOnUiThread { applyQuery(q) } }
         DrawerBridge.onEnter = { runOnUiThread { launchFirstResult() } }
         ShizukuShell.ensureBound(this)
         hideSystemIme()
-        if (intent?.getBooleanExtra(EXTRA_OPEN_DRAWER, false) == true) openDrawer()
-        loadQuickIcons()
+        loadApps()
+        if (intent?.getBooleanExtra(EXTRA_OPEN_DRAWER, false) == true) openStart()
+        refreshRunning()
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -107,17 +133,15 @@ class SecondaryHomeActivity : Activity() {
         ownDisplayId = currentDisplayId()
         DrawerBridge.homeDisplayId = ownDisplayId
         hideSystemIme()
-        if (intent?.getBooleanExtra(EXTRA_OPEN_DRAWER, false) == true) {
-            openDrawer()
-        } else {
-            closeDrawer()
-        }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_DRAWER, false) == true) openStart()
+        else closeStart()
+        refreshRunning()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (::drawerPanel.isInitialized && drawerPanel.visibility == View.VISIBLE) {
-            closeDrawer()
+        if (::startPanel.isInitialized && startPanel.visibility == View.VISIBLE) {
+            closeStart()
         }
     }
 
@@ -136,6 +160,7 @@ class SecondaryHomeActivity : Activity() {
         hideSystemIme()
         handler.removeCallbacks(ticker)
         handler.post(ticker)
+        refreshRunning()
     }
 
     override fun onPause() {
@@ -161,7 +186,7 @@ class SecondaryHomeActivity : Activity() {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
             imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
         } catch (e: Throwable) {
-            // IME tidak tampil adalah keadaan normal di home ini.
+            // IME tidak tampil adalah keadaan normal di desktop ini.
         }
     }
 
@@ -171,10 +196,12 @@ class SecondaryHomeActivity : Activity() {
         if (minuteStamp == lastMinuteStamp) return
         lastMinuteStamp = minuteStamp
         val locale = Locale("id", "ID")
-        timeText.text = SimpleDateFormat("HH:mm", locale).format(now)
-        dayText.text = SimpleDateFormat("EEEE", locale).format(now)
-            .replaceFirstChar { it.uppercase(locale) }
-        dateText.text = SimpleDateFormat("d MMMM yyyy", locale).format(now)
+        if (::clockText.isInitialized) {
+            clockText.text = SimpleDateFormat("HH:mm", locale).format(now)
+        }
+        if (::dateText.isInitialized) {
+            dateText.text = SimpleDateFormat("dd/MM/yyyy", locale).format(now)
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -201,489 +228,352 @@ class SecondaryHomeActivity : Activity() {
     // ------------------------------------------------------------------- UI
 
     private fun buildUi(): View {
-        val root = LinearLayout(this).apply {
+        // Wallpaper pengguna tembus; lapisan gelap tipis agar ikon terbaca.
+        val desktop = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // Gradasi hitam semi-transparan: wallpaper sistem tetap tembus
-            // samar di belakang widget Minimal OS (lapisan desktop).
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(
-                    Color.parseColor("#D9000000"),
-                    Color.parseColor("#F2000000"),
+                    Color.parseColor("#59000000"),
+                    Color.parseColor("#8C000000"),
                 ),
             )
-            setPadding(dp(24), dp(14), dp(24), dp(10))
-        }
-
-        val statusRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        statusRow.addView(View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#E5484D"))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7))
-        })
-        timeText = label("--:--", 13f, Color.WHITE, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { marginStart = dp(8) }
-        }
-        statusRow.addView(timeText)
-        statusRow.addView(label("  ·  Display #$ownDisplayId", 12.5f, DIM))
-        statusRow.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
-        statusRow.addView(label("VIRTUAL DISPLAY", 10.5f, DIM, bold = true).apply {
-            letterSpacing = 0.14f
-        })
-        root.addView(statusRow)
-
-        dayText = label("", 43f, Color.WHITE, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(10) }
-        }
-        root.addView(dayText)
-        dateText = label("", 16f, Color.parseColor("#C9CDD4")).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(3) }
-        }
-        root.addView(dateText)
-
-        // Garis aksen merah + titik-titik, rapat dan tidak bertabrakan.
-        val accent = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(12) }
-        }
-        accent.addView(View(this).apply {
-            background = rounded(Color.parseColor("#E5484D"), 2)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(3))
-        })
-        accent.addView(DottedDivider(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(10), 1f).apply {
-                marginStart = dp(10)
-            }
-        })
-        root.addView(accent)
-
-        root.addView(agendaCard())
-        root.addView(quickGrid())
-
-        val homeScroll = ScrollView(this).apply {
-            isFillViewport = true
-            isVerticalScrollBarEnabled = false
-            addView(root)
-        }
-        val desktop = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(homeScroll, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(dock())
-        }
-        drawerPanel = buildDrawer()
-        return FrameLayout(this).apply {
-            addView(desktop, FrameLayout.LayoutParams(-1, -1))
-            addView(drawerPanel, FrameLayout.LayoutParams(-1, -1))
-        }
-    }
-
-    /**
-     * Dock desktop menempel di bawah area display: aplikasi cepat +
-     * tombol Semua Aplikasi di tengah membuka drawer.
-     */
-    private fun dock(): View {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(Color.parseColor("#E6121418"), 22, Color.parseColor("#2A2E35"))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { setMargins(dp(16), dp(6), dp(16), dp(12)) }
-        }
-        val items = quickItems()
-        fun dockCell(item: QuickItem): View {
-            val cell = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                isClickable = true
-                setPadding(dp(2), dp(2), dp(2), dp(2))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener { launchIntentOnThisDisplay(item.intent(), item.name) }
-            }
-            val iconFrame = FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
-            }
-            iconFrame.addView(LineIconView(this, item.kind), FrameLayout.LayoutParams(-1, -1))
-            val realIcon = ImageView(this).apply {
-                visibility = View.GONE
-                scaleType = ImageView.ScaleType.FIT_CENTER
-            }
-            iconFrame.addView(realIcon, FrameLayout.LayoutParams(-1, -1))
-            quickIconViews["dock-" + item.key] = realIcon
-            cell.addView(iconFrame)
-            cell.addView(label(item.name, 10f, Color.parseColor("#E6E8EC")).apply {
-                gravity = Gravity.CENTER
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(3) }
-            })
-            return cell
-        }
-        // Telepon, Pesan | Semua Aplikasi | Kamera, Jam
-        bar.addView(dockCell(items[4]))
-        bar.addView(dockCell(items[5]))
-        val allApps = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            isClickable = true
-            setPadding(dp(2), dp(2), dp(2), dp(2))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { openDrawer() }
-        }
-        allApps.addView(label("▦", 20f, Color.WHITE, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#E5484D"))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
-        })
-        allApps.addView(label("Semua Aplikasi", 10f, Color.WHITE, bold = true).apply {
-            gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(3) }
-        })
-        bar.addView(allApps)
-        bar.addView(dockCell(items[6]))
-        bar.addView(dockCell(items[2]))
-        return bar
-    }
-
-    private fun agendaCard(): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(Color.parseColor("#101215"), 18, Color.parseColor("#23262C"))
-            setPadding(dp(16), dp(6), dp(16), dp(6))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(14) }
-        }
-        card.addView(agendaRow("Layar virtual aktif", "●", null))
-        card.addView(divider())
-        card.addView(agendaRow("Semua aplikasi di layar ini", "2") { openDrawer() })
-        card.addView(divider())
-        card.addView(agendaRow("Ketik pakai keyboard BlackBerry", "3", null))
-        return card
-    }
-
-    private fun divider(): View = View(this).apply {
-        setBackgroundColor(Color.parseColor("#1E2126"))
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(1),
-        )
-    }
-
-    private fun agendaRow(title: String, badge: String, onClick: (() -> Unit)?): View {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(7), 0, dp(7))
-            if (onClick != null) {
-                isClickable = true
-                setOnClickListener { onClick() }
-            }
-        }
-        row.addView(View(this).apply {
-            background = rounded(Color.parseColor("#E5484D"), 2)
-            layoutParams = LinearLayout.LayoutParams(dp(3), dp(18))
-        })
-        row.addView(label(title, 14.5f, Color.WHITE).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { marginStart = dp(12); marginEnd = dp(10) }
-        })
-        row.addView(label(badge, 11f, Color.WHITE, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#E5484D"))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(21), dp(21))
-        })
-        row.addView(label("  ›", 15f, DIM))
-        return row
-    }
-
-    private data class QuickItem(
-        val key: String, val name: String, val kind: LineIconView.Kind,
-        val intent: () -> Intent,
-    )
-
-    private fun quickItems(): List<QuickItem> = listOf(
-        QuickItem("note", "Catatan", LineIconView.Kind.NOTE) {
-            Intent("android.intent.action.CREATE_NOTE")
-        },
-        QuickItem("calendar", "Kalender", LineIconView.Kind.CALENDAR) {
-            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALENDAR)
-        },
-        QuickItem("clock", "Jam", LineIconView.Kind.CLOCK) {
-            Intent(AlarmClock.ACTION_SHOW_ALARMS)
-        },
-        QuickItem("tasks", "Tugas", LineIconView.Kind.TASKS) {
-            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALENDAR)
-        },
-        QuickItem("phone", "Telepon", LineIconView.Kind.PHONE) {
-            Intent(Intent.ACTION_DIAL)
-        },
-        QuickItem("message", "Pesan", LineIconView.Kind.MESSAGE) {
-            Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))
-        },
-        QuickItem("camera", "Kamera", LineIconView.Kind.CAMERA) {
-            Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-        },
-        QuickItem("memo", "Memo", LineIconView.Kind.MEMO) {
-            Intent(MediaStore.Audio.Media.RECORD_SOUND_ACTION)
-        },
-    )
-
-    private fun quickGrid(): View {
-        val grid = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(14) }
-        }
-        quickItems().chunked(4).forEachIndexed { rowIndex, rowItems ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                if (rowIndex > 0) {
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { topMargin = dp(8) }
-                }
-            }
-            rowItems.forEachIndexed { index, item ->
-                val cell = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    background = rounded(Color.parseColor("#101215"), 16, Color.parseColor("#1E2126"))
-                    setPadding(dp(4), dp(8), dp(4), dp(7))
-                    isClickable = true
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                        .apply { if (index > 0) marginStart = dp(8) }
-                    setOnClickListener { launchIntentOnThisDisplay(item.intent(), item.name) }
-                }
-                val iconFrame = FrameLayout(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
-                }
-                iconFrame.addView(LineIconView(this, item.kind), FrameLayout.LayoutParams(-1, -1))
-                val realIcon = ImageView(this).apply {
-                    visibility = View.GONE
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                }
-                iconFrame.addView(realIcon, FrameLayout.LayoutParams(-1, -1))
-                quickIconViews[item.key] = realIcon
-                cell.addView(iconFrame)
-                cell.addView(label(item.name, 11.5f, Color.parseColor("#E6E8EC")).apply {
-                    gravity = Gravity.CENTER
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { topMargin = dp(6) }
-                })
-                row.addView(cell)
-            }
-            grid.addView(row)
-        }
-        return grid
-    }
-
-    private fun loadQuickIcons() {
-        Thread {
-            val sizePx = dp(40)
-            val loaded = mutableMapOf<String, Bitmap>()
-            for (item in quickItems()) {
-                try {
-                    val resolved = packageManager.queryIntentActivities(item.intent(), 0)
-                        .firstOrNull { it.activityInfo.packageName != packageName } ?: continue
-                    val key = resolved.activityInfo.packageName + "/" + resolved.activityInfo.name
-                    val bitmap = iconBitmap(key, sizePx) {
-                        resolved.loadIcon(packageManager)
-                    } ?: continue
-                    loaded[item.key] = bitmap
-                    loaded["dock-" + item.key] = bitmap
-                } catch (e: Throwable) {
-                    // Ikon garis tetap tampil sebagai fallback.
-                }
-            }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                loaded.forEach { (key, bitmap) ->
-                    quickIconViews[key]?.apply {
-                        setImageBitmap(bitmap)
-                        visibility = View.VISIBLE
-                    }
-                }
-            }
-        }.start()
-    }
-
-    /** Decode+scale ikon sekali ke ukuran tampil, lalu cache bitmap-nya. */
-    private fun iconBitmap(cacheKey: String, sizePx: Int, loader: () -> Drawable): Bitmap? {
-        synchronized(iconCache) { iconCache[cacheKey]?.let { return it } }
-        return try {
-            val drawable = loader()
-            val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            drawable.setBounds(0, 0, sizePx, sizePx)
-            drawable.draw(canvas)
-            synchronized(iconCache) { iconCache[cacheKey] = bitmap }
-            bitmap
-        } catch (e: Throwable) {
-            null
-        }
-    }
-
-    // ------------------------------------------------------------- Drawer
-
-    private fun buildDrawer(): LinearLayout {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#050607"))
-            setPadding(dp(22), dp(18), dp(22), dp(14))
-            visibility = View.GONE
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(2))
         }
-        header.addView(label("Semua Aplikasi", 23f, Color.WHITE, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        header.addView(label("⊞  Desktop", 15f, Color.WHITE, bold = true).apply {
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
         })
-        header.addView(label("Tutup ✕", 13.5f, Color.parseColor("#E5484D"), bold = true).apply {
-            isClickable = true
-            setPadding(dp(10), dp(6), dp(4), dp(6))
-            setOnClickListener { closeDrawer() }
+        header.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
-        panel.addView(header)
+        header.addView(label("Display #$ownDisplayId", 11f, Color.parseColor("#D6DAE1")).apply {
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
+        })
+        desktop.addView(header)
 
-        // Pill pencarian kustom: TextView, bukan EditText. Tidak fokus,
-        // tidak memunculkan IME; query datang dari keyboard BlackBerry.
-        drawerSearch = label("", 14.5f, Color.WHITE).apply {
+        desktopLoading = label("Memuat aplikasi…", 13f, Color.WHITE).apply {
+            gravity = Gravity.CENTER
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
+            setPadding(0, dp(24), 0, dp(24))
+        }
+        desktop.addView(desktopLoading)
+
+        desktopGrid = GridView(this).apply {
+            numColumns = 4
+            horizontalSpacing = dp(4)
+            verticalSpacing = dp(6)
+            stretchMode = GridView.STRETCH_COLUMN_WIDTH
+            isVerticalScrollBarEnabled = false
+            visibility = View.GONE
+            setPadding(dp(10), dp(6), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            setOnItemClickListener { _, _, position, _ ->
+                val app = (adapter as? AppAdapter)?.getItem(position)
+                    ?: return@setOnItemClickListener
+                launchApp(app)
+            }
+            setOnItemLongClickListener { _, _, position, _ ->
+                val app = (adapter as? AppAdapter)?.getItem(position)
+                    ?: return@setOnItemLongClickListener false
+                showWindowMenu(
+                    RunningApp(app.label, app.packageName, app.activityName, app.icon),
+                )
+                true
+            }
+        }
+        desktop.addView(desktopGrid)
+        desktop.addView(taskbar())
+
+        startPanel = buildStartPanel()
+        return FrameLayout(this).apply {
+            addView(desktop, FrameLayout.LayoutParams(-1, -1))
+            addView(
+                startPanel,
+                FrameLayout.LayoutParams(
+                    (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+                    (resources.displayMetrics.heightPixels * 0.72f).toInt(),
+                    Gravity.BOTTOM or Gravity.START,
+                ).apply {
+                    leftMargin = dp(8)
+                    bottomMargin = dp(52)
+                },
+            )
+        }
+    }
+
+    /** Taskbar bawah ala Windows: Start, aplikasi berjalan, jam/tanggal. */
+    private fun taskbar(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#E61B1E24"))
+            setPadding(dp(6), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(46))
+        }
+        val startButton = label("⊞", 22f, Color.parseColor("#4CC2FF"), bold = true).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            background = rounded(Color.parseColor("#2A2E35"), 8)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(38))
+            setOnClickListener {
+                if (startPanel.visibility == View.VISIBLE) closeStart() else openStart()
+            }
+        }
+        bar.addView(startButton)
+
+        taskbarApps = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), 0, dp(6), 0)
+        }
+        bar.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
+            addView(taskbarApps)
+        })
+
+        val clockBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+        }
+        clockText = label("--:--", 12.5f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.END
+        }
+        dateText = label("", 10f, Color.parseColor("#B9BFC9")).apply {
+            gravity = Gravity.END
+        }
+        clockBox.addView(clockText)
+        clockBox.addView(dateText)
+        bar.addView(clockBox)
+        rebuildTaskbar()
+        return bar
+    }
+
+    private fun rebuildTaskbar() {
+        if (!::taskbarApps.isInitialized) return
+        taskbarApps.removeAllViews()
+        for (app in running.values) {
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                isClickable = true
+                background = rounded(Color.parseColor("#2A2E35"), 8)
+                setPadding(dp(8), dp(4), dp(8), dp(2))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(38),
+                ).apply { marginEnd = dp(6) }
+                setOnClickListener { bringToFront(app) }
+                setOnLongClickListener { showWindowMenu(app); true }
+            }
+            val icon = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                if (app.icon != null) setImageBitmap(app.icon)
+            }
+            cell.addView(icon)
+            // Indikator aplikasi berjalan ala Windows.
+            cell.addView(View(this).apply {
+                background = rounded(Color.parseColor("#4CC2FF"), 2)
+                layoutParams = LinearLayout.LayoutParams(dp(14), dp(3)).apply {
+                    topMargin = dp(2)
+                }
+            })
+            taskbarApps.addView(cell)
+        }
+    }
+
+    /** Menu Start: cari, semua aplikasi, mode jendela, matikan desktop. */
+    private fun buildStartPanel(): LinearLayout {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#F21E2128"), 14, Color.parseColor("#3A3F47"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            visibility = View.GONE
+        }
+        panel.addView(label("Start", 17f, Color.WHITE, bold = true))
+        startSearchText = label("", 13.5f, Color.WHITE).apply {
             isFocusable = false
             isFocusableInTouchMode = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            background = rounded(Color.parseColor("#14161A"), 999, Color.parseColor("#2A2E35"))
-            setPadding(dp(18), dp(12), dp(18), dp(12))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(14) }
+            background = rounded(Color.parseColor("#14161A"), 999, Color.parseColor("#3A3F47"))
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            layoutParams = LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = dp(10) }
         }
-        panel.addView(drawerSearch)
+        panel.addView(startSearchText)
         panel.addView(label(
-            "Ketik pakai keyboard BlackBerry di bawah · Enter membuka hasil pertama",
-            11f, DIM,
+            "Ketik pakai keyboard BlackBerry · Enter membuka hasil pertama",
+            10.5f, DIM,
         ).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = dp(6) }
         })
 
-        drawerLoading = label("Memuat aplikasi…", 14f, DIM).apply {
+        startLoading = label("Memuat aplikasi…", 13f, DIM).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(28), 0, dp(28))
+            setPadding(0, dp(20), 0, dp(20))
         }
-        panel.addView(drawerLoading)
-
-        drawerGrid = GridView(this).apply {
-            numColumns = 4
-            horizontalSpacing = dp(8)
-            verticalSpacing = dp(8)
-            stretchMode = GridView.STRETCH_COLUMN_WIDTH
+        panel.addView(startLoading)
+        startList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panel.addView(ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
-            ).apply { topMargin = dp(12) }
-            setOnItemClickListener { _, _, position, _ ->
-                val app = drawerAdapter?.getItem(position) ?: return@setOnItemClickListener
-                closeDrawer()
-                launchComponentFullscreen(
-                    ComponentName(app.packageName, app.activityName), app.label,
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply {
+                topMargin = dp(8)
+            }
+            addView(startList)
+        })
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = dp(10) }
+        }
+        val modeButton = label("", 12f, Color.WHITE, bold = true).apply {
+            isClickable = true
+            background = rounded(Color.parseColor("#2A2E35"), 8)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setOnClickListener {
+                freeformMode = !freeformMode
+                text = modeLabel()
+                toast(
+                    if (freeformMode) "Aplikasi dibuka sebagai jendela (freeform)."
+                    else "Aplikasi dibuka layar penuh.",
                 )
             }
         }
-        panel.addView(drawerGrid)
+        modeButton.text = modeLabel()
+        footer.addView(modeButton)
+        footer.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+        footer.addView(label("⏻  Matikan desktop", 12f, Color.parseColor("#FF6B6B"), bold = true).apply {
+            isClickable = true
+            background = rounded(Color.parseColor("#2A2E35"), 8)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setOnClickListener {
+                closeStart()
+                DiagLog.append("Desktop Windows: matikan desktop dari menu Start.")
+                OverlayBridge.handler?.stopOverlay()
+                finish()
+            }
+        })
+        panel.addView(footer)
         applyQuery(DrawerBridge.query)
         return panel
     }
 
+    private fun modeLabel(): String =
+        if (freeformMode) "▢ Mode jendela" else "⛶ Mode layar penuh"
+
+    private fun openStart() {
+        if (!::startPanel.isInitialized) return
+        hideSystemIme()
+        startPanel.visibility = View.VISIBLE
+        DrawerBridge.updateDrawerOpen(true)
+        applyQuery(DrawerBridge.query)
+    }
+
+    private fun closeStart() {
+        DrawerBridge.updateDrawerOpen(false)
+        if (::startPanel.isInitialized) startPanel.visibility = View.GONE
+    }
+
     private fun applyQuery(query: String) {
-        if (!::drawerSearch.isInitialized) return
-        drawerSearch.text = if (query.isEmpty()) {
-            "⌕  Cari aplikasi…"
-        } else {
-            "⌕  $query▌"
+        if (::startSearchText.isInitialized) {
+            startSearchText.text = if (query.isEmpty()) "⌕  Cari aplikasi…" else "⌕  $query▌"
+            startSearchText.setTextColor(if (query.isEmpty()) DIM else Color.WHITE)
         }
-        drawerSearch.setTextColor(if (query.isEmpty()) DIM else Color.WHITE)
-        drawerAdapter?.filter(query)
+        val q = query.trim().lowercase()
+        for (app in apps) {
+            val row = startRows[app.packageName] ?: continue
+            row.visibility = if (
+                q.isEmpty() || app.label.lowercase().contains(q) ||
+                app.packageName.lowercase().contains(q)
+            ) View.VISIBLE else View.GONE
+        }
     }
 
     private fun launchFirstResult() {
-        val app = drawerAdapter?.firstItem() ?: return
-        closeDrawer()
-        launchComponentFullscreen(ComponentName(app.packageName, app.activityName), app.label)
+        val q = DrawerBridge.query.trim().lowercase()
+        val app = apps.firstOrNull {
+            q.isEmpty() || it.label.lowercase().contains(q) ||
+                it.packageName.lowercase().contains(q)
+        } ?: return
+        closeStart()
+        launchApp(app)
     }
 
-    private fun openDrawer() {
-        if (!::drawerPanel.isInitialized) return
-        hideSystemIme()
-        drawerPanel.visibility = View.VISIBLE
-        DrawerBridge.updateDrawerOpen(true)
-        applyQuery(DrawerBridge.query)
-        if (!drawerLoaded) {
-            drawerLoaded = true
-            Thread {
-                val apps = loadLaunchableApps()
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    val adapter = AppAdapter(apps)
-                    drawerAdapter = adapter
-                    drawerGrid.adapter = adapter
-                    drawerLoading.visibility = View.GONE
-                    drawerGrid.visibility = View.VISIBLE
-                    adapter.filter(DrawerBridge.query)
+    // ------------------------------------------------------------- Aplikasi
+
+    private fun loadApps() {
+        if (appsLoaded) return
+        appsLoaded = true
+        Thread {
+            val loaded = loadLaunchableApps()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                apps = loaded
+                desktopGrid.adapter = AppAdapter(loaded)
+                desktopLoading.visibility = View.GONE
+                desktopGrid.visibility = View.VISIBLE
+                buildStartRows()
+                startLoading.visibility = View.GONE
+                applyQuery(DrawerBridge.query)
+                // Ikon aplikasi berjalan yang belum punya ikon dilengkapi.
+                var changed = false
+                for (app in running.values) {
+                    val match = loaded.firstOrNull { it.packageName == app.packageName }
+                    if (match != null && app.icon == null && match.icon != null) {
+                        running[app.packageName] = app.copy(icon = match.icon)
+                        changed = true
+                    }
                 }
-            }.start()
+                if (changed) rebuildTaskbar()
+            }
+        }.start()
+    }
+
+    private fun buildStartRows() {
+        startList.removeAllViews()
+        startRows.clear()
+        for (app in apps) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                setPadding(dp(8), dp(7), dp(8), dp(7))
+                setOnClickListener {
+                    closeStart()
+                    launchApp(app)
+                }
+                setOnLongClickListener {
+                    showWindowMenu(
+                        RunningApp(app.label, app.packageName, app.activityName, app.icon),
+                    )
+                    true
+                }
+            }
+            row.addView(ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                if (app.icon != null) setImageBitmap(app.icon)
+            })
+            row.addView(label(app.label, 13.5f, Color.parseColor("#E6E8EC")).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginStart = dp(12) }
+            })
+            startRows[app.packageName] = row
+            startList.addView(row)
         }
     }
-
-    private fun closeDrawer() {
-        DrawerBridge.updateDrawerOpen(false)
-        if (::drawerPanel.isInitialized) drawerPanel.visibility = View.GONE
-    }
-
-    private data class AppEntry(
-        val label: String,
-        val packageName: String,
-        val activityName: String,
-        val icon: Bitmap?,
-    )
 
     private fun loadLaunchableApps(): List<AppEntry> {
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -703,44 +593,47 @@ class SecondaryHomeActivity : Activity() {
             .sortedBy { it.label.lowercase() }
     }
 
-    private inner class AppAdapter(private val all: List<AppEntry>) : BaseAdapter() {
-        private var shown: List<AppEntry> = all
-
-        fun filter(query: String) {
-            val q = query.trim().lowercase()
-            shown = if (q.isEmpty()) all else all.filter {
-                it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
-            }
-            notifyDataSetChanged()
+    private fun iconBitmap(cacheKey: String, sizePx: Int, loader: () -> Drawable): Bitmap? {
+        synchronized(iconCache) { iconCache[cacheKey]?.let { return it } }
+        return try {
+            val drawable = loader()
+            val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            drawable.setBounds(0, 0, sizePx, sizePx)
+            drawable.draw(canvas)
+            synchronized(iconCache) { iconCache[cacheKey] = bitmap }
+            bitmap
+        } catch (e: Throwable) {
+            null
         }
+    }
 
-        fun firstItem(): AppEntry? = shown.firstOrNull()
-        override fun getCount(): Int = shown.size
-        override fun getItem(position: Int): AppEntry = shown[position]
+    private inner class AppAdapter(private val all: List<AppEntry>) : BaseAdapter() {
+        override fun getCount(): Int = all.size
+        override fun getItem(position: Int): AppEntry = all[position]
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val app = shown[position]
+            val app = all[position]
             val cell: LinearLayout
             val holder: Holder
             if (convertView == null) {
                 val icon = ImageView(this@SecondaryHomeActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+                    layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
                     scaleType = ImageView.ScaleType.FIT_CENTER
                 }
-                val text = label("", 11.5f, Color.parseColor("#E6E8EC")).apply {
+                val text = label("", 10.5f, Color.WHITE).apply {
                     gravity = Gravity.CENTER
-                    maxLines = 1
+                    maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { topMargin = dp(6) }
+                    setShadowLayer(4f, 0f, 1f, Color.BLACK)
+                    layoutParams = LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { topMargin = dp(4) }
                 }
                 cell = LinearLayout(this@SecondaryHomeActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
-                    background = rounded(Color.parseColor("#101215"), 16, Color.parseColor("#1E2126"))
-                    setPadding(dp(4), dp(11), dp(4), dp(9))
+                    setPadding(dp(2), dp(7), dp(2), dp(6))
                     addView(icon)
                     addView(text)
                 }
@@ -757,185 +650,213 @@ class SecondaryHomeActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------- Meluncurkan aplikasi
+    // ------------------------------------------------- Jendela aplikasi
 
-    private fun launchIntentOnThisDisplay(intent: Intent, label: String) {
-        val resolved = packageManager.queryIntentActivities(intent, 0)
-            .firstOrNull { it.activityInfo.packageName != packageName }
-        if (resolved == null) {
-            toast("Tidak ada aplikasi $label yang ditemukan di HP ini.")
-            return
-        }
-        launchComponentFullscreen(
-            ComponentName(resolved.activityInfo.packageName, resolved.activityInfo.name),
-            label,
-        )
+    /** Bounds cascade ala Windows: jendela berikutnya bergeser. */
+    private fun cascadeBounds(): Rect {
+        val metrics = resources.displayMetrics
+        val w = (metrics.widthPixels * 0.88f).toInt()
+        val h = (metrics.heightPixels * 0.66f).toInt()
+        val step = dp(22)
+        val maxLeft = (metrics.widthPixels - w).coerceAtLeast(0)
+        val maxTop = (metrics.heightPixels - dp(46) - h).coerceAtLeast(0)
+        val offset = (cascadeStep % 4) * step
+        cascadeStep++
+        val left = offset.coerceAtMost(maxLeft)
+        val top = (dp(18) + offset).coerceAtMost(maxTop)
+        return Rect(left, top, left + w, top + h)
     }
 
-    private fun launchComponentFullscreen(component: ComponentName, label: String) {
-        val displayId = ownDisplayId
+    private fun launchApp(app: AppEntry) {
+        val runningApp = RunningApp(app.label, app.packageName, app.activityName, app.icon)
+        running[app.packageName] = runningApp
+        launchedApps[app.packageName] = runningApp
+        rebuildTaskbar()
+        launchWindow(runningApp, if (freeformMode) 5 else 1)
+    }
+
+    private fun bringToFront(app: RunningApp) {
+        launchWindow(app, if (freeformMode) 5 else 1)
+    }
+
+    private fun launchWindow(app: RunningApp, windowingMode: Int) {
+        val bounds = cascadeBounds()
+        DiagLog.append(
+            "Desktop Windows: buka ${app.label} mode=" +
+                (if (windowingMode == 5) "freeform" else "fullscreen") +
+                " bounds=${bounds.left},${bounds.top}-${bounds.right},${bounds.bottom}" +
+                " display=#$ownDisplayId",
+        )
         if (!ShizukuShell.isReady()) {
             ShizukuShell.ensureBound(this) { ok ->
                 runOnUiThread {
-                    if (ok) launchComponentFullscreen(component, label)
-                    else launchDirectFullscreen(component, label)
+                    if (ok) launchWindow(app, windowingMode)
+                    else launchViaShell(app, windowingMode)
                 }
             }
             return
         }
+        ShizukuShell.launchWindow(
+            app.packageName, app.activityName, ownDisplayId, windowingMode,
+            bounds.left, bounds.top, bounds.right, bounds.bottom,
+        ) { result ->
+            runOnUiThread {
+                if (result != "ok") {
+                    DiagLog.append(
+                        "Desktop Windows: launchWindow privileged gagal " +
+                            "(${result.take(160)}), fallback am start.",
+                    )
+                    launchViaShell(app, windowingMode)
+                } else {
+                    handler.postDelayed({ refreshRunning() }, 1200)
+                }
+            }
+        }
+    }
+
+    private fun launchViaShell(app: RunningApp, windowingMode: Int) {
         ShizukuShell.run(
             arrayOf(
                 "am", "start",
-                "--display", displayId.toString(),
-                "--windowingMode", "1",
-                "--activityType", "1",
+                "--display", ownDisplayId.toString(),
+                "--windowingMode", windowingMode.toString(),
                 "-a", Intent.ACTION_MAIN,
                 "-c", Intent.CATEGORY_LAUNCHER,
                 "-f", "0x10200000",
-                "-n", "${component.packageName}/${component.className}",
+                "-n", "${app.packageName}/${app.activityName}",
             ),
         ) { result ->
             runOnUiThread {
                 if (!result.startsWith("exit=0")) {
-                    toast("Gagal membuka $label: ${result.substringAfter('\n').take(120)}")
+                    toast("Gagal membuka ${app.label} bro — beri izin Shizuku dulu.")
+                } else {
+                    handler.postDelayed({ refreshRunning() }, 1200)
                 }
             }
         }
     }
 
-    private fun launchDirectFullscreen(component: ComponentName, label: String) {
-        val intent = Intent(Intent.ACTION_MAIN)
-            .addCategory(Intent.CATEGORY_LAUNCHER)
-            .setComponent(component)
-            .addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
-            )
-        val options = ActivityOptions.makeBasic().setLaunchDisplayId(ownDisplayId)
-        try {
-            val method = ActivityOptions::class.java
-                .getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
-            method.invoke(options, 1)
-        } catch (e: Throwable) {
-            // Jalur Shizuku adalah jalur utama fullscreen.
+    /**
+     * Samakan taskbar dengan task nyata di VD (am stack list): aplikasi
+     * yang sudah ditutup hilang dari taskbar, taskId dicatat untuk
+     * menu tutup jendela. Kegagalan parse = taskbar apa adanya.
+     */
+    private fun refreshRunning() {
+        if (ownDisplayId < 0 || !ShizukuShell.isReady()) return
+        val target = ownDisplayId
+        ShizukuShell.run(arrayOf("am", "stack", "list")) { out ->
+            val found = mutableMapOf<String, Int>()
+            val blocks = out.substringAfter('\n')
+                .split(Regex("(?m)^(?=(Stack|RootTask) id=)"))
+            val taskRegex = Regex("taskId=(\\d+)")
+            val compRegex =
+                Regex("([a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z0-9_]+)+)/([a-zA-Z0-9_.$]+)")
+            for (block in blocks) {
+                val header = block.lineSequence().firstOrNull().orEmpty()
+                if (!Regex("displayId=$target\\b").containsMatchIn(header)) continue
+                val taskId = taskRegex.find(block)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+                for (m in compRegex.findAll(block)) {
+                    val pkg = m.groupValues[1]
+                    if (pkg == packageName || pkg == "android") continue
+                    if (pkg !in found) found[pkg] = taskId
+                    break
+                }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                var changed = false
+                // Tambah task nyata yang belum ada di taskbar.
+                for ((pkg, taskId) in found) {
+                    val existing = running[pkg]
+                    if (existing == null) {
+                        val match = apps.firstOrNull { it.packageName == pkg }
+                        val entry = RunningApp(
+                            match?.label ?: pkg.substringAfterLast('.'),
+                            pkg,
+                            match?.activityName ?: "",
+                            match?.icon,
+                            taskId,
+                        )
+                        running[pkg] = entry
+                        launchedApps[pkg] = entry
+                        changed = true
+                    } else if (existing.taskId != taskId) {
+                        existing.taskId = taskId
+                        changed = true
+                    }
+                }
+                // Buang yang task-nya sudah tidak ada (hanya bila daftar
+                // task terbaca, agar kegagalan parse tidak mengosongkan).
+                if (found.isNotEmpty()) {
+                    val dead = running.keys.filter { it !in found }
+                    if (dead.isNotEmpty()) {
+                        dead.forEach {
+                            running.remove(it)
+                            launchedApps.remove(it)
+                        }
+                        changed = true
+                    }
+                }
+                if (changed) rebuildTaskbar()
+            }
         }
-        try {
-            startActivity(intent, options.toBundle())
-        } catch (e: Exception) {
-            toast(
-                "Tidak bisa membuka $label tanpa Shizuku " +
-                    "(${e.javaClass.simpleName}). Beri izin Shizuku dulu bro.",
-            )
+    }
+
+    /** Menu jendela ala Windows (tekan lama ikon desktop/taskbar/Start). */
+    private fun showWindowMenu(app: RunningApp) {
+        val items = arrayOf(
+            "Bawa ke depan",
+            "Jendela (freeform)",
+            "Layar penuh (maximize)",
+            "Tutup jendela",
+        )
+        AlertDialog.Builder(this)
+            .setTitle(app.label)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> bringToFront(app)
+                    1 -> launchWindow(app, 5)
+                    2 -> launchWindow(app, 1)
+                    3 -> closeWindow(app)
+                }
+            }
+            .show()
+    }
+
+    private fun closeWindow(app: RunningApp) {
+        DiagLog.append(
+            "Desktop Windows: tutup jendela ${app.label} taskId=${app.taskId}",
+        )
+        fun done() {
+            running.remove(app.packageName)
+            launchedApps.remove(app.packageName)
+            rebuildTaskbar()
+            handler.postDelayed({ refreshRunning() }, 800)
+        }
+        if (app.taskId > 0) {
+            ShizukuShell.run(
+                arrayOf("cmd", "activity", "remove-task", app.taskId.toString()),
+            ) { result ->
+                runOnUiThread {
+                    if (!result.startsWith("exit=0")) {
+                        // Jalur lain ROM: am task remove / force-stop terakhir.
+                        ShizukuShell.run(
+                            arrayOf("am", "force-stop", app.packageName),
+                        ) { runOnUiThread { done() } }
+                    } else {
+                        done()
+                    }
+                }
+            }
+        } else {
+            ShizukuShell.run(arrayOf("am", "force-stop", app.packageName)) {
+                runOnUiThread { done() }
+            }
         }
     }
 
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-    }
-
-    private class DottedDivider(context: Context) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#3A3F47")
-        }
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val cy = height / 2f
-            val step = 13f * resources.displayMetrics.density
-            var x = step / 2
-            while (x < width) {
-                canvas.drawCircle(x, cy, 1.8f * resources.displayMetrics.density, paint)
-                x += step
-            }
-        }
-    }
-
-    /** Ikon garis fallback yang benar-benar berbeda per fungsi. */
-    private class LineIconView(context: Context, private val kind: Kind) : View(context) {
-        enum class Kind { NOTE, CALENDAR, CLOCK, TASKS, PHONE, MESSAGE, CAMERA, MEMO }
-
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeWidth = 1.8f * resources.displayMetrics.density
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val u = width / 30f
-            fun x(v: Float) = v * u
-            fun y(v: Float) = v * (height / 30f)
-            when (kind) {
-                Kind.NOTE -> {
-                    canvas.drawRoundRect(RectF(x(7f), y(4f), x(23f), y(26f)), x(2f), x(2f), paint)
-                    canvas.drawLine(x(11f), y(11f), x(19f), y(11f), paint)
-                    canvas.drawLine(x(11f), y(16f), x(19f), y(16f), paint)
-                    canvas.drawLine(x(11f), y(21f), x(16f), y(21f), paint)
-                }
-                Kind.CALENDAR -> {
-                    canvas.drawRoundRect(RectF(x(5f), y(7f), x(25f), y(25f)), x(2f), x(2f), paint)
-                    canvas.drawLine(x(5f), y(13f), x(25f), y(13f), paint)
-                    canvas.drawLine(x(10f), y(4f), x(10f), y(9f), paint)
-                    canvas.drawLine(x(20f), y(4f), x(20f), y(9f), paint)
-                    canvas.drawCircle(x(15f), y(19f), x(1.6f), fillPaint)
-                }
-                Kind.CLOCK -> {
-                    canvas.drawCircle(x(15f), y(15f), x(10f), paint)
-                    canvas.drawLine(x(15f), y(15f), x(15f), y(9f), paint)
-                    canvas.drawLine(x(15f), y(15f), x(19f), y(17f), paint)
-                }
-                Kind.TASKS -> {
-                    listOf(9f, 15f, 21f).forEach { yy ->
-                        canvas.drawLine(x(13f), y(yy), x(24f), y(yy), paint)
-                    }
-                    canvas.drawLine(x(6f), y(9f), x(8f), y(11f), paint)
-                    canvas.drawLine(x(8f), y(11f), x(11f), y(6f), paint)
-                    canvas.drawCircle(x(8f), y(15f), x(1.6f), fillPaint)
-                    canvas.drawCircle(x(8f), y(21f), x(1.6f), fillPaint)
-                }
-                Kind.PHONE -> {
-                    val path = android.graphics.Path().apply {
-                        moveTo(x(8f), y(5f))
-                        lineTo(x(12f), y(5f)); lineTo(x(14f), y(11f)); lineTo(x(11f), y(14f))
-                        quadTo(x(13f), y(19f), x(18f), y(21f))
-                        lineTo(x(21f), y(18f)); lineTo(x(25f), y(20f)); lineTo(x(25f), y(24f))
-                        quadTo(x(15f), y(26f), x(9f), y(20f))
-                        quadTo(x(5f), y(15f), x(8f), y(5f))
-                        close()
-                    }
-                    canvas.drawPath(path, paint)
-                }
-                Kind.MESSAGE -> {
-                    canvas.drawRoundRect(RectF(x(5f), y(6f), x(25f), y(21f)), x(3f), x(3f), paint)
-                    val tail = android.graphics.Path().apply {
-                        moveTo(x(10f), y(21f)); lineTo(x(10f), y(26f)); lineTo(x(16f), y(21f))
-                    }
-                    canvas.drawPath(tail, paint)
-                    canvas.drawCircle(x(11f), y(13.5f), x(1.5f), fillPaint)
-                    canvas.drawCircle(x(15f), y(13.5f), x(1.5f), fillPaint)
-                    canvas.drawCircle(x(19f), y(13.5f), x(1.5f), fillPaint)
-                }
-                Kind.CAMERA -> {
-                    canvas.drawRoundRect(RectF(x(4f), y(9f), x(26f), y(24f)), x(2f), x(2f), paint)
-                    canvas.drawLine(x(10f), y(9f), x(12f), y(5f), paint)
-                    canvas.drawLine(x(12f), y(5f), x(18f), y(5f), paint)
-                    canvas.drawLine(x(18f), y(5f), x(20f), y(9f), paint)
-                    canvas.drawCircle(x(15f), y(16.5f), x(4.5f), paint)
-                }
-                Kind.MEMO -> {
-                    canvas.drawRoundRect(RectF(x(12f), y(4f), x(18f), y(17f)), x(3f), x(3f), paint)
-                    val arc = android.graphics.Path().apply {
-                        moveTo(x(8f), y(14f))
-                        quadTo(x(8f), y(22f), x(15f), y(22f))
-                        quadTo(x(22f), y(22f), x(22f), y(14f))
-                    }
-                    canvas.drawPath(arc, paint)
-                    canvas.drawLine(x(15f), y(22f), x(15f), y(26f), paint)
-                }
-            }
-        }
     }
 }
 

@@ -1,7 +1,10 @@
 package com.kerenpandi.virtualdisplay
 
+import android.app.ActivityOptions
+import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.graphics.Rect
 import android.os.Build
 import android.view.Display
@@ -597,6 +600,56 @@ class PrivilegedService : IPrivilegedService.Stub {
             }
         }
         return "error:${errors.toString().take(240)}"
+    }
+
+    /**
+     * Luncurkan jendela aplikasi di VD (desktop Windows v3.0.0):
+     * freeform bawaan Android (mode 5) dengan bounds cascade persis,
+     * atau fullscreen (mode 1). Dari proses shell, hidden API
+     * setLaunchWindowingMode tidak diblokir greylist aplikasi.
+     * Caption/minimize/maximize/close adalah dekorasi sistem
+     * (WMShell), bukan gambar kita.
+     */
+    override fun launchWindow(
+        packageName: String, className: String,
+        displayId: Int, windowingMode: Int,
+        left: Int, top: Int, right: Int, bottom: Int,
+    ): String {
+        val context = appContext
+            ?: return "error:Context proses privileged tidak tersedia"
+        return try {
+            val intent = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setComponent(ComponentName(packageName, className))
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
+                )
+            val options = ActivityOptions.makeBasic()
+                .setLaunchDisplayId(displayId)
+            try {
+                val m = ActivityOptions::class.java.getMethod(
+                    "setLaunchWindowingMode", Int::class.javaPrimitiveType,
+                )
+                m.isAccessible = true
+                m.invoke(options, windowingMode)
+            } catch (e: Throwable) {
+                Log.w(TAG, "setLaunchWindowingMode ditolak: ${unwrap(e).message}")
+            }
+            if (windowingMode == 5 && right > left && bottom > top) {
+                options.setLaunchBounds(Rect(left, top, right, bottom))
+            }
+            context.startActivity(intent, options.toBundle())
+            Log.i(
+                TAG,
+                "launchWindow $packageName display=$displayId " +
+                    "mode=$windowingMode bounds=$left,$top-$right,$bottom",
+            )
+            "ok"
+        } catch (e: Throwable) {
+            val c = unwrap(e)
+            "error:${c.javaClass.simpleName}: ${c.message}"
+        }
     }
 
     // ---------------------------------------------------------------- Perintah

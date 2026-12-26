@@ -109,7 +109,7 @@ object ShizukuShell {
             .daemon(false)
             .processNameSuffix("privileged")
             .debuggable(false)
-            .version(4)
+            .version(5)
             .also { args = it }
         try {
             Shizuku.bindUserService(userServiceArgs, connection)
@@ -295,6 +295,26 @@ object ShizukuShell {
         if (current == null) { onResult("error:proses privileged belum terhubung"); return }
         executor.execute {
             onResult(try { current.hideSoftInputPrivileged() } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
+    /** Luncurkan jendela freeform/fullscreen di VD (desktop Windows). */
+    fun launchWindow(
+        packageName: String, className: String, displayId: Int,
+        windowingMode: Int, left: Int, top: Int, right: Int, bottom: Int,
+        onResult: (String) -> Unit = {},
+    ) {
+        val current = service
+        if (current == null) { onResult("error:proses privileged belum terhubung"); return }
+        executor.execute {
+            onResult(try {
+                current.launchWindow(
+                    packageName, className, displayId, windowingMode,
+                    left, top, right, bottom,
+                )
+            } catch (e: Exception) {
                 "error:${e.javaClass.simpleName}: ${e.message}"
             })
         }
