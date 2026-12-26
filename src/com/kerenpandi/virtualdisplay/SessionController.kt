@@ -708,16 +708,20 @@ class SessionController(
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(C.black)
         }
+        // Proporsi v2.9.9 (720x1650, nav 48dp): VD 56 / keyboard 23 /
+        // area trackpad 21. Trackpad efektif naik dari +-130px jadi
+        // +-266px (2x lipat) atas permintaan pengguna; ruangnya diambil
+        // dari VD dan keyboard yang sedikit lebih ramping.
         val top = buildTopFrame(withCursor = true)
         top.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 60f,
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 56f,
         )
         root.addView(top)
         root.addView(buildNavBar(fullscreen = false))
 
         val keyboard = KeyboardView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 27f,
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 23f,
             )
             listener = keyboardListener
             addOnLayoutChangeListener { _, _, topPx, _, bottom, _, _, _, _ ->
@@ -795,7 +799,7 @@ class SessionController(
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(C.panel)
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 13f,
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 21f,
             )
         }
         val trackpad = TrackpadView(context).apply {
@@ -810,9 +814,9 @@ class SessionController(
         val arrowRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(2), dp(10), dp(6))
+            setPadding(dp(10), dp(1), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(36),
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(30),
             )
         }
         // Scroll sentuh seperti Android; tekan lama = guliran berulang.
@@ -822,7 +826,7 @@ class SessionController(
         )
         arrows.forEachIndexed { index, (label, dx, dy) ->
             arrowRow.addView(arrowButton(label, dx, dy).apply {
-                layoutParams = LinearLayout.LayoutParams(0, dp(30), 1f).apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(25), 1f).apply {
                     if (index > 0) marginStart = dp(8)
                 }
             })

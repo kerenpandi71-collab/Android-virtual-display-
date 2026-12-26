@@ -52,9 +52,9 @@ class TrackpadView(context: Context) : View(context) {
         strokeWidth = dp(1f)
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#5B6270")
+        color = Color.parseColor("#8A93A3")
         textAlign = Paint.Align.CENTER
-        textSize = dp(11f)
+        textSize = dp(13f)
         letterSpacing = 0.35f
     }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -146,8 +146,8 @@ class TrackpadView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val inset = dp(10f)
-        padRect.set(inset, dp(6f), width - inset, height - dp(6f))
+        val inset = dp(8f)
+        padRect.set(inset, dp(4f), width - inset, height - dp(4f))
         val radius = dp(18f)
         canvas.drawRoundRect(padRect, radius, radius, bgPaint)
         canvas.drawRoundRect(padRect, radius, radius, borderPaint)

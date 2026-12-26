@@ -58,6 +58,15 @@ Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
 keyboard, diagnostik, tentang). Logika sesi ada di
 `SessionController`, hanya dipakai host overlay.
 
+## v2.9.9 — Area trackpad jauh lebih luas
+
+Atas permintaan pengguna, proporsi mode BlackBerry dirancang ulang
+(720x1650, bar navigasi 48dp tetap): bobot VD 60→56, keyboard
+27→23, area trackpad 13→21, baris tombol arah 36dp→30dp. Trackpad
+efektif naik dari +-130px jadi +-266px (2x lipat); gestur, tombol
+arah scroll, mode Fullscreen, dan seluruh arsitektur v2.9.8 tidak
+berubah.
+
 ## v2.9.8 — Perbaikan bug animasi cepat, rotasi, deteksi home
 
 Dari log uji v2.9.7 (Lancar Ekstrem aktif tapi masih berat):
