@@ -11,7 +11,11 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -38,7 +42,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Desktop Windows buatan kita (v3.0.0) — home layar virtual gaya
+ * Desktop Windows buatan kita (v3.1.0 polish) — home layar virtual gaya
  * Windows: wallpaper pengguna tembus di belakang, ikon aplikasi di
  * desktop, taskbar bawah (tombol Start, aplikasi berjalan + indikator,
  * jam/tanggal), menu Start (cari + semua aplikasi + matikan desktop).
@@ -78,6 +82,10 @@ class SecondaryHomeActivity : Activity() {
     private var appsLoaded = false
     private val startRows = mutableMapOf<String, View>()
     private val running = LinkedHashMap<String, RunningApp>()
+    private val taskbarCells = mutableMapOf<String, View>()
+    private var activePackage: String? = null
+    private var startOpen = false
+    private var startEmpty: TextView? = null
 
     companion object {
         const val EXTRA_OPEN_DRAWER = "open_drawer"
@@ -140,7 +148,7 @@ class SecondaryHomeActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (::startPanel.isInitialized && startPanel.visibility == View.VISIBLE) {
+        if (startOpen) {
             closeStart()
         }
     }
@@ -225,6 +233,23 @@ class SecondaryHomeActivity : Activity() {
             if (stroke != null) setStroke(dp(1), stroke)
         }
 
+    /** Latar tombol dengan ripple sentuh jelas (feedback tekan, anti kaku). */
+    private fun pressable(color: Int, radiusDp: Int, stroke: Int? = null): RippleDrawable =
+        RippleDrawable(
+            ColorStateList.valueOf(Color.parseColor("#59FFFFFF")),
+            rounded(color, radiusDp, stroke),
+            rounded(Color.WHITE, radiusDp),
+        )
+
+    /** Animasi tekan kecil: ikon menyusut sebentar lalu balik (60fps, GPU). */
+    private fun pressAnim(view: View?) {
+        view ?: return
+        view.animate().cancel()
+        view.scaleX = 0.92f; view.scaleY = 0.92f
+        view.animate().scaleX(1f).scaleY(1f).setDuration(160)
+            .setInterpolator(DecelerateInterpolator()).start()
+    }
+
     // ------------------------------------------------------------------- UI
 
     private fun buildUi(): View {
@@ -239,21 +264,6 @@ class SecondaryHomeActivity : Activity() {
                 ),
             )
         }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(2))
-        }
-        header.addView(label("⊞  Desktop", 15f, Color.WHITE, bold = true).apply {
-            setShadowLayer(4f, 0f, 1f, Color.BLACK)
-        })
-        header.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
-        header.addView(label("Display #$ownDisplayId", 11f, Color.parseColor("#D6DAE1")).apply {
-            setShadowLayer(4f, 0f, 1f, Color.BLACK)
-        })
-        desktop.addView(header)
 
         desktopLoading = label("Memuat aplikasi…", 13f, Color.WHITE).apply {
             gravity = Gravity.CENTER
@@ -263,15 +273,20 @@ class SecondaryHomeActivity : Activity() {
         desktop.addView(desktopLoading)
 
         desktopGrid = GridView(this).apply {
-            numColumns = 4
-            horizontalSpacing = dp(4)
-            verticalSpacing = dp(6)
+            // Kolom mengikuti lebar VD: 360dp (Lancar Ekstrem) = 4 kolom,
+            // VD lebih lebar dapat kolom lebih banyak, ikon tidak gepeng.
+            numColumns = (resources.displayMetrics.widthPixels /
+                resources.displayMetrics.density / 84).toInt().coerceIn(4, 6)
+            horizontalSpacing = dp(6)
+            verticalSpacing = dp(8)
+            clipToPadding = false
             stretchMode = GridView.STRETCH_COLUMN_WIDTH
             isVerticalScrollBarEnabled = false
             visibility = View.GONE
-            setPadding(dp(10), dp(6), dp(10), dp(8))
+            setPadding(dp(12), dp(14), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-            setOnItemClickListener { _, _, position, _ ->
+            setOnItemClickListener { _, view, position, _ ->
+                pressAnim(view)
                 val app = (adapter as? AppAdapter)?.getItem(position)
                     ?: return@setOnItemClickListener
                 launchApp(app)
@@ -310,17 +325,23 @@ class SecondaryHomeActivity : Activity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#E61B1E24"))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#F2242830"), Color.parseColor("#E61B1E24")),
+            )
+            elevation = dp(8).toFloat()
             setPadding(dp(6), dp(4), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(-1, dp(46))
         }
         val startButton = label("⊞", 22f, Color.parseColor("#4CC2FF"), bold = true).apply {
             gravity = Gravity.CENTER
             isClickable = true
-            background = rounded(Color.parseColor("#2A2E35"), 8)
+            background = pressable(Color.parseColor("#2A2E35"), 8)
+            contentDescription = "Menu Start"
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(38))
             setOnClickListener {
-                if (startPanel.visibility == View.VISIBLE) closeStart() else openStart()
+                pressAnim(it)
+                if (startOpen) closeStart() else openStart()
             }
         }
         bar.addView(startButton)
@@ -346,6 +367,15 @@ class SecondaryHomeActivity : Activity() {
         dateText = label("", 10f, Color.parseColor("#B9BFC9")).apply {
             gravity = Gravity.END
         }
+        clockBox.isClickable = true
+        clockBox.background = pressable(Color.TRANSPARENT, 8)
+        clockBox.setPadding(dp(8), dp(2), dp(4), dp(2))
+        clockBox.setOnClickListener {
+            toast(
+                SimpleDateFormat("EEEE, dd MMMM yyyy", Locale("id", "ID"))
+                    .format(Date()),
+            )
+        }
         clockBox.addView(clockText)
         clockBox.addView(dateText)
         bar.addView(clockBox)
@@ -355,34 +385,55 @@ class SecondaryHomeActivity : Activity() {
 
     private fun rebuildTaskbar() {
         if (!::taskbarApps.isInitialized) return
-        taskbarApps.removeAllViews()
+        // Diff saja: sel lama dipertahankan (tidak flicker, posisi scroll
+        // taskbar tidak reset), sel baru muncul dengan animasi kecil.
+        val dead = taskbarCells.keys.filter { it !in running }
+        for (pkg in dead) {
+            taskbarCells.remove(pkg)?.let { taskbarApps.removeView(it) }
+        }
         for (app in running.values) {
+            val existing = taskbarCells[app.packageName]
+            if (existing != null) {
+                val active = app.packageName == activePackage
+                existing.background = pressable(
+                    Color.parseColor(if (active) "#3D4656" else "#2A2E35"), 8,
+                )
+                continue
+            }
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 isClickable = true
-                background = rounded(Color.parseColor("#2A2E35"), 8)
+                contentDescription = app.label
+                background = pressable(
+                    Color.parseColor(
+                        if (app.packageName == activePackage) "#3D4656" else "#2A2E35",
+                    ), 8,
+                )
                 setPadding(dp(8), dp(4), dp(8), dp(2))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(38),
                 ).apply { marginEnd = dp(6) }
-                setOnClickListener { bringToFront(app) }
+                setOnClickListener { pressAnim(it); bringToFront(app) }
                 setOnLongClickListener { showWindowMenu(app); true }
             }
-            val icon = ImageView(this).apply {
+            cell.addView(ImageView(this).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 if (app.icon != null) setImageBitmap(app.icon)
-            }
-            cell.addView(icon)
-            // Indikator aplikasi berjalan ala Windows.
+            })
+            // Indikator berjalan ala Windows; aplikasi aktif garisnya lebar.
             cell.addView(View(this).apply {
                 background = rounded(Color.parseColor("#4CC2FF"), 2)
-                layoutParams = LinearLayout.LayoutParams(dp(14), dp(3)).apply {
-                    topMargin = dp(2)
-                }
+                layoutParams = LinearLayout.LayoutParams(
+                    dp(if (app.packageName == activePackage) 22 else 14), dp(3),
+                ).apply { topMargin = dp(2) }
             })
+            taskbarCells[app.packageName] = cell
             taskbarApps.addView(cell)
+            cell.alpha = 0f; cell.translationY = dp(10).toFloat()
+            cell.animate().alpha(1f).translationY(0f).setDuration(200)
+                .setInterpolator(DecelerateInterpolator()).start()
         }
     }
 
@@ -391,6 +442,7 @@ class SecondaryHomeActivity : Activity() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(Color.parseColor("#F21E2128"), 14, Color.parseColor("#3A3F47"))
+            elevation = dp(14).toFloat()
             setPadding(dp(14), dp(12), dp(14), dp(12))
             visibility = View.GONE
         }
@@ -420,6 +472,15 @@ class SecondaryHomeActivity : Activity() {
         }
         panel.addView(startLoading)
         startList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        startEmpty = label(
+            "Tidak ada aplikasi yang cocok.\nCoba kata lain bro.",
+            13f, DIM,
+        ).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(24), 0, dp(24))
+            visibility = View.GONE
+        }
+        panel.addView(startEmpty)
         panel.addView(ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply {
@@ -436,7 +497,7 @@ class SecondaryHomeActivity : Activity() {
         }
         val modeButton = label("", 12f, Color.WHITE, bold = true).apply {
             isClickable = true
-            background = rounded(Color.parseColor("#2A2E35"), 8)
+            background = pressable(Color.parseColor("#2A2E35"), 8)
             setPadding(dp(12), dp(9), dp(12), dp(9))
             setOnClickListener {
                 freeformMode = !freeformMode
@@ -454,7 +515,7 @@ class SecondaryHomeActivity : Activity() {
         })
         footer.addView(label("⏻  Matikan desktop", 12f, Color.parseColor("#FF6B6B"), bold = true).apply {
             isClickable = true
-            background = rounded(Color.parseColor("#2A2E35"), 8)
+            background = pressable(Color.parseColor("#2A2E35"), 8)
             setPadding(dp(12), dp(9), dp(12), dp(9))
             setOnClickListener {
                 closeStart()
@@ -472,16 +533,34 @@ class SecondaryHomeActivity : Activity() {
         if (freeformMode) "▢ Mode jendela" else "⛶ Mode layar penuh"
 
     private fun openStart() {
-        if (!::startPanel.isInitialized) return
+        if (!::startPanel.isInitialized || startOpen) return
+        startOpen = true
         hideSystemIme()
-        startPanel.visibility = View.VISIBLE
-        DrawerBridge.updateDrawerOpen(true)
         applyQuery(DrawerBridge.query)
+        startPanel.animate().cancel()
+        startPanel.visibility = View.VISIBLE
+        startPanel.alpha = 0f
+        startPanel.translationY = dp(28).toFloat()
+        startPanel.scaleX = 0.97f; startPanel.scaleY = 0.97f
+        startPanel.pivotX = 0f
+        startPanel.pivotY = startPanel.height.toFloat().coerceAtLeast(1f)
+        startPanel.animate().alpha(1f).translationY(0f)
+            .scaleX(1f).scaleY(1f).setDuration(190)
+            .setInterpolator(DecelerateInterpolator()).start()
+        DrawerBridge.updateDrawerOpen(true)
     }
 
     private fun closeStart() {
         DrawerBridge.updateDrawerOpen(false)
-        if (::startPanel.isInitialized) startPanel.visibility = View.GONE
+        if (!::startPanel.isInitialized || !startOpen) return
+        startOpen = false
+        startPanel.animate().cancel()
+        startPanel.animate().alpha(0f).translationY(dp(20).toFloat())
+            .scaleX(0.98f).scaleY(0.98f).setDuration(140)
+            .setInterpolator(AccelerateInterpolator())
+            .withEndAction {
+                if (!startOpen) startPanel.visibility = View.GONE
+            }.start()
     }
 
     private fun applyQuery(query: String) {
@@ -490,13 +569,25 @@ class SecondaryHomeActivity : Activity() {
             startSearchText.setTextColor(if (query.isEmpty()) DIM else Color.WHITE)
         }
         val q = query.trim().lowercase()
+        var visible = 0
+        var firstMarked = false
         for (app in apps) {
             val row = startRows[app.packageName] ?: continue
-            row.visibility = if (
-                q.isEmpty() || app.label.lowercase().contains(q) ||
+            val match = q.isEmpty() || app.label.lowercase().contains(q) ||
                 app.packageName.lowercase().contains(q)
-            ) View.VISIBLE else View.GONE
+            row.visibility = if (match) View.VISIBLE else View.GONE
+            if (match) {
+                visible++
+                // Hasil pertama disorot: Enter membuka yang ini.
+                val first = q.isNotEmpty() && !firstMarked
+                if (first) firstMarked = true
+                row.background = pressable(
+                    Color.parseColor(if (first) "#2E3B4D" else "#00000000"), 10,
+                )
+            }
         }
+        startEmpty?.visibility =
+            if (apps.isNotEmpty() && visible == 0) View.VISIBLE else View.GONE
     }
 
     private fun launchFirstResult() {
@@ -522,6 +613,18 @@ class SecondaryHomeActivity : Activity() {
                 desktopGrid.adapter = AppAdapter(loaded)
                 desktopLoading.visibility = View.GONE
                 desktopGrid.visibility = View.VISIBLE
+                // Ikon desktop masuk berurutan halus, bukan pop sekaligus.
+                desktopGrid.post {
+                    for (i in 0 until desktopGrid.childCount) {
+                        val child = desktopGrid.getChildAt(i) ?: continue
+                        child.alpha = 0f
+                        child.translationY = dp(14).toFloat()
+                        child.animate().alpha(1f).translationY(0f)
+                            .setStartDelay((i * 16L).coerceAtMost(240L))
+                            .setDuration(220)
+                            .setInterpolator(DecelerateInterpolator()).start()
+                    }
+                }
                 buildStartRows()
                 startLoading.visibility = View.GONE
                 applyQuery(DrawerBridge.query)
@@ -547,8 +650,10 @@ class SecondaryHomeActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 isClickable = true
+                background = pressable(Color.TRANSPARENT, 10)
                 setPadding(dp(8), dp(7), dp(8), dp(7))
                 setOnClickListener {
+                    pressAnim(it)
                     closeStart()
                     launchApp(app)
                 }
@@ -601,7 +706,10 @@ class SecondaryHomeActivity : Activity() {
             val canvas = Canvas(bitmap)
             drawable.setBounds(0, 0, sizePx, sizePx)
             drawable.draw(canvas)
-            synchronized(iconCache) { iconCache[cacheKey] = bitmap }
+            synchronized(iconCache) {
+                if (iconCache.size > 260) iconCache.clear()
+                iconCache[cacheKey] = bitmap
+            }
             bitmap
         } catch (e: Throwable) {
             null
@@ -619,10 +727,10 @@ class SecondaryHomeActivity : Activity() {
             val holder: Holder
             if (convertView == null) {
                 val icon = ImageView(this@SecondaryHomeActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                    layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
                     scaleType = ImageView.ScaleType.FIT_CENTER
                 }
-                val text = label("", 10.5f, Color.WHITE).apply {
+                val text = label("", 11f, Color.WHITE).apply {
                     gravity = Gravity.CENTER
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
@@ -633,7 +741,8 @@ class SecondaryHomeActivity : Activity() {
                 cell = LinearLayout(this@SecondaryHomeActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
-                    setPadding(dp(2), dp(7), dp(2), dp(6))
+                    background = pressable(Color.parseColor("#1AFFFFFF"), 12)
+                    setPadding(dp(4), dp(8), dp(4), dp(7))
                     addView(icon)
                     addView(text)
                 }
@@ -668,19 +777,29 @@ class SecondaryHomeActivity : Activity() {
     }
 
     private fun launchApp(app: AppEntry) {
-        val runningApp = RunningApp(app.label, app.packageName, app.activityName, app.icon)
+        val isNew = app.packageName !in running
+        val runningApp = running[app.packageName]
+            ?: RunningApp(app.label, app.packageName, app.activityName, app.icon)
         running[app.packageName] = runningApp
         launchedApps[app.packageName] = runningApp
+        activePackage = app.packageName
         rebuildTaskbar()
-        launchWindow(runningApp, if (freeformMode) 5 else 1)
+        // Cascade hanya untuk jendela baru; aplikasi yang sudah jalan
+        // dibawa ke depan tanpa digeser posisinya (anti lompat/kaku).
+        launchWindow(runningApp, if (freeformMode) 5 else 1, cascade = isNew)
     }
 
     private fun bringToFront(app: RunningApp) {
-        launchWindow(app, if (freeformMode) 5 else 1)
+        activePackage = app.packageName
+        rebuildTaskbar()
+        launchWindow(app, if (freeformMode) 5 else 1, cascade = false)
     }
 
-    private fun launchWindow(app: RunningApp, windowingMode: Int) {
-        val bounds = cascadeBounds()
+    private fun launchWindow(
+        app: RunningApp, windowingMode: Int, cascade: Boolean = true,
+    ) {
+        val bounds = if (cascade && windowingMode == 5) cascadeBounds()
+            else Rect(0, 0, 0, 0)
         DiagLog.append(
             "Desktop Windows: buka ${app.label} mode=" +
                 (if (windowingMode == 5) "freeform" else "fullscreen") +
@@ -690,7 +809,7 @@ class SecondaryHomeActivity : Activity() {
         if (!ShizukuShell.isReady()) {
             ShizukuShell.ensureBound(this) { ok ->
                 runOnUiThread {
-                    if (ok) launchWindow(app, windowingMode)
+                    if (ok) launchWindow(app, windowingMode, cascade)
                     else launchViaShell(app, windowingMode)
                 }
             }
@@ -808,6 +927,7 @@ class SecondaryHomeActivity : Activity() {
             "Bawa ke depan",
             "Jendela (freeform)",
             "Layar penuh (maximize)",
+            "Minimize (ke desktop)",
             "Tutup jendela",
         )
         AlertDialog.Builder(this)
@@ -815,12 +935,39 @@ class SecondaryHomeActivity : Activity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> bringToFront(app)
-                    1 -> launchWindow(app, 5)
-                    2 -> launchWindow(app, 1)
-                    3 -> closeWindow(app)
+                    1 -> launchWindow(app, 5, cascade = app.packageName !in running)
+                    2 -> launchWindow(app, 1, cascade = false)
+                    3 -> minimizeWindow(app)
+                    4 -> closeWindow(app)
                 }
             }
             .show()
+    }
+
+    /**
+     * Minimize ala Windows: desktop dibawa ke depan, task aplikasi tetap
+     * hidup di belakang (klik ikon taskbar membawanya kembali persis).
+     * Caption minimize sistem tetap tersedia di jendelanya sendiri.
+     */
+    private fun minimizeWindow(app: RunningApp) {
+        DiagLog.append("Desktop Windows: minimize ${app.label} ke desktop.")
+        if (activePackage == app.packageName) activePackage = null
+        rebuildTaskbar()
+        ShizukuShell.run(
+            arrayOf(
+                "am", "start",
+                "--display", ownDisplayId.toString(),
+                "--windowingMode", "1",
+                "-f", "0x10200000",
+                "-n", "$packageName/.SecondaryHomeActivity",
+            ),
+        ) { result ->
+            runOnUiThread {
+                if (!result.startsWith("exit=0")) {
+                    toast("Minimize gagal bro, coba tombol minimize di jendelanya.")
+                }
+            }
+        }
     }
 
     private fun closeWindow(app: RunningApp) {
@@ -828,6 +975,7 @@ class SecondaryHomeActivity : Activity() {
             "Desktop Windows: tutup jendela ${app.label} taskId=${app.taskId}",
         )
         fun done() {
+            if (activePackage == app.packageName) activePackage = null
             running.remove(app.packageName)
             launchedApps.remove(app.packageName)
             rebuildTaskbar()
