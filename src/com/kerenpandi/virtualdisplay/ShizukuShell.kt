@@ -125,7 +125,7 @@ object ShizukuShell {
      */
     fun createOverlayDisplay(
         surface: Surface, width: Int, height: Int, dpi: Int,
-        mirrorWidth: Int, mirrorHeight: Int,
+        mirrorWidth: Int, mirrorHeight: Int, systemDecors: Boolean = true,
         onResult: (String) -> Unit,
     ) {
         val current = service
@@ -137,6 +137,7 @@ object ShizukuShell {
             val result = try {
                 current.createOverlayDisplay(
                     surface, width, height, dpi, mirrorWidth, mirrorHeight,
+                    systemDecors,
                 )
             } catch (e: Exception) {
                 "error:${e.javaClass.simpleName}: ${e.message}"
@@ -315,6 +316,58 @@ object ShizukuShell {
                     left, top, right, bottom,
                 )
             } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
+    /** Daftar jendela freeform nyata di VD (chrome ala Deskwizer). */
+    fun listWindows(displayId: Int, onResult: (String) -> Unit) {
+        val current = service
+        if (current == null) { onResult("error:proses privileged belum terhubung"); return }
+        executor.execute {
+            onResult(try { current.listWindows(displayId) } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
+    fun setTaskBounds(
+        taskId: Int, left: Int, top: Int, right: Int, bottom: Int,
+        onResult: (String) -> Unit = {},
+    ) {
+        val current = service ?: return
+        executor.execute {
+            onResult(try {
+                current.setTaskBounds(taskId, left, top, right, bottom)
+            } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
+    fun focusTask(taskId: Int, onResult: (String) -> Unit = {}) {
+        val current = service ?: return
+        executor.execute {
+            onResult(try { current.focusTask(taskId) } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
+    fun removeTask(taskId: Int, onResult: (String) -> Unit = {}) {
+        val current = service ?: return
+        executor.execute {
+            onResult(try { current.removeTask(taskId) } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            })
+        }
+    }
+
+    fun sendTaskToBack(taskId: Int, onResult: (String) -> Unit = {}) {
+        val current = service ?: return
+        executor.execute {
+            onResult(try { current.sendTaskToBack(taskId) } catch (e: Exception) {
                 "error:${e.javaClass.simpleName}: ${e.message}"
             })
         }

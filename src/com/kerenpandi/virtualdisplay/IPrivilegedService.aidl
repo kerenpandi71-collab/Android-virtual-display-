@@ -83,8 +83,12 @@ interface IPrivilegedService {
     // ukuran buffer mirror = persis area tampil SurfaceView, agar
     // SurfaceFlinger menskala SEKALI saat mirror (bukan mirror sebesar
     // VD lalu diskala lagi ke view). Untuk preset Sesuai layar keduanya sama.
+    // systemDecors=false (mode Desktop Windows v3.2.0, ala Deskwizer):
+    // overlay display tanpa should_show_system_decorations agar caption
+    // WMShell tidak dobel dengan title bar gambar kita sendiri.
     String createOverlayDisplay(in Surface surface, int width, int height, int dpi,
-                                int mirrorWidth, int mirrorHeight) = 14;
+                                int mirrorWidth, int mirrorHeight,
+                                boolean systemDecors) = 14;
 
     /**
      * Jadikan IME [component] default lewat refleksi IInputMethodManager
@@ -109,4 +113,17 @@ interface IPrivilegedService {
     String launchWindow(String packageName, String className,
                         int displayId, int windowingMode,
                         int left, int top, int right, int bottom) = 17;
+
+    /**
+     * Kontrol task freeform ala helper Deskwizer (v3.2.0), dari proses
+     * shell via IActivityTaskManager refleksi. listWindows hasil:
+     * baris "taskId|paket|left,top,right,bottom|focused|windowingMode"
+     * (depan -> belakang), atau "error:<alasan>".
+     */
+    String listWindows(int displayId) = 18;
+    String setTaskBounds(int taskId, int left, int top, int right, int bottom) = 19;
+    String focusTask(int taskId) = 20;
+    String removeTask(int taskId) = 21;
+    /** Minimize: reorder task ke belakang (Android tidak punya state minimize). */
+    String sendTaskToBack(int taskId) = 22;
 }

@@ -86,7 +86,7 @@ class PrivilegedService : IPrivilegedService.Stub {
 
     override fun createOverlayDisplay(
         surface: Surface, width: Int, height: Int, dpi: Int,
-        mirrorWidth: Int, mirrorHeight: Int,
+        mirrorWidth: Int, mirrorHeight: Int, systemDecors: Boolean,
     ): String {
         val context = appContext
             ?: return "error:Context proses privileged tidak tersedia"
@@ -99,15 +99,22 @@ class PrivilegedService : IPrivilegedService.Stub {
         val current = getGlobal(KEY_OVERLAY)
         overlayOriginal = when {
             current == "error" -> "null"
-            current.contains(OVERLAY_MARKER) -> "null"
+            current.contains(OVERLAY_MARKER) ||
+                current.contains("own_content_only") -> "null"
             else -> current
         }
 
         // Flag own_content_only + should_show_system_decorations (Android 11+)
         // agar display tidak mencerminkan layar utama dan WindowManager
         // memulai SECONDARY_HOME bawaan di sana. Spek polos sebagai cadangan.
-        val specs = listOf(
+        // Mode Desktop Windows (v3.2.0, ala Deskwizer): TANPA system
+        // decorations agar caption WMShell tidak dobel dengan title bar
+        // gambar kita; home desktop diluncurkan eksplisit oleh kita.
+        val specs = if (systemDecors) listOf(
             "${width}x${height}/$dpi,own_content_only,$OVERLAY_MARKER",
+            "${width}x${height}/$dpi",
+        ) else listOf(
+            "${width}x${height}/$dpi,own_content_only",
             "${width}x${height}/$dpi",
         )
         var found: Display? = null
@@ -140,7 +147,11 @@ class PrivilegedService : IPrivilegedService.Stub {
             releaseVirtualDisplayInternal()
             return "error:mirror overlay gagal: ${cause.javaClass.simpleName}: ${cause.message}"
         }
-        val decorated = if (usedSpec.contains(OVERLAY_MARKER)) "decorated+trusted" else "plain"
+        val decorated = when {
+            usedSpec.contains(OVERLAY_MARKER) -> "decorated+trusted"
+            usedSpec.contains("own_content_only") -> "nodecors+trusted"
+            else -> "plain"
+        }
         // Refresh rate mode display overlay apa adanya (overlay
         // display sistem tidak menerima requestedRefreshRate dari
         // kita; vote 60Hz ada di surface host SurfaceView).
@@ -645,6 +656,228 @@ class PrivilegedService : IPrivilegedService.Stub {
                 "launchWindow $packageName display=$displayId " +
                     "mode=$windowingMode bounds=$left,$top-$right,$bottom",
             )
+            "ok"
+        } catch (e: Throwable) {
+            val c = unwrap(e)
+            "error:${c.javaClass.simpleName}: ${c.message}"
+        }
+    }
+
+    // --------------------------------- Kontrol task freeform (ala Deskwizer)
+    //
+    // Mekanisme helper Deskwizer (MIT): task freeform dikendalikan dari
+    // proses shell lewat IActivityTaskManager — resizeTask untuk
+    // pindah/resize, setFocusedTask untuk fokus, removeTask untuk
+    // tutup, WindowContainerTransaction.reorder(token,false) untuk
+    // minimize (task ke belakang; Android tidak punya state minimize).
+    // Bounds nyata dibaca dari getAllRootTaskInfosOnDisplay karena
+    // bounds di TaskInfo bisa basi sesudah aplikasi membuka halaman.
+    // Kode di sini orisinal, tanda tangan dicari per nama agar tahan
+    // beda versi Android/HyperOS.
+
+    private fun taskManager(): Any? {
+        val sm = Class.forName("android.os.ServiceManager")
+        val binder = sm.getMethod("getService", String::class.java)
+            .invoke(null, "activity_task") as? IBinder ?: return null
+        val stub = Class.forName("android.app.IActivityTaskManager\$Stub")
+        return stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+    }
+
+    private fun callTask(name: String, vararg args: Any?): Any? {
+        val tm = taskManager() ?: throw IllegalStateException("activity_task tidak ada")
+        val method = tm.javaClass.methods.firstOrNull {
+            it.name == name && it.parameterTypes.size == args.size
+        } ?: tm.javaClass.methods.firstOrNull { it.name == name }
+            ?: throw UnsupportedOperationException("tidak ada $name")
+        method.isAccessible = true
+        return try {
+            method.invoke(tm, *args)
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            throw e.targetException
+        }
+    }
+
+    /** Task di display: RunningTaskInfo list (depan -> belakang). */
+    private fun tasksOnDisplay(displayId: Int): List<Any> {
+        val tm = taskManager() ?: return emptyList()
+        val method = tm.javaClass.methods.firstOrNull { it.name == "getTasks" }
+            ?: return emptyList()
+        method.isAccessible = true
+        val args: Array<Any?> = when (method.parameterTypes.size) {
+            1 -> arrayOf(100)
+            3 -> arrayOf(100, false, false)
+            else -> arrayOf(100, false, false, displayId)
+        }
+        val result = try {
+            method.invoke(tm, *args)
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            throw e.targetException
+        }
+        return (result as? List<*>)?.filterNotNull()?.filter { task ->
+            try {
+                task.javaClass.getField("displayId").getInt(task) == displayId
+            } catch (e: Throwable) {
+                false
+            }
+        } ?: emptyList()
+    }
+
+    /** Bounds nyata per taskId dari root task infos display. */
+    private fun taskPlaces(displayId: Int): Map<Int, Rect> {
+        val places = HashMap<Int, Rect>()
+        try {
+            val tm = taskManager() ?: return places
+            val method = tm.javaClass.methods.firstOrNull {
+                it.name == "getAllRootTaskInfosOnDisplay"
+            } ?: tm.javaClass.methods.firstOrNull {
+                it.name == "getAllStackInfosOnDisplay"
+            } ?: return places
+            method.isAccessible = true
+            val roots = method.invoke(tm, displayId) as? List<*> ?: return places
+            for (root in roots.filterNotNull()) {
+                val type = root.javaClass
+                val idsField = type.fields.firstOrNull { it.name == "childTaskIds" }
+                    ?: type.fields.firstOrNull { it.name == "taskIds" } ?: continue
+                val boundsField = type.fields.firstOrNull { it.name == "childTaskBounds" }
+                    ?: type.fields.firstOrNull { it.name == "taskBounds" } ?: continue
+                val ids = idsField.get(root) as? IntArray ?: continue
+                val bounds = boundsField.get(root) as? Array<*> ?: continue
+                for (i in ids.indices) {
+                    (bounds.getOrNull(i) as? Rect)?.let { places[ids[i]] = Rect(it) }
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "taskPlaces gagal: ${unwrap(e).message}")
+        }
+        return places
+    }
+
+    override fun listWindows(displayId: Int): String {
+        return try {
+            val places = taskPlaces(displayId)
+            val lines = StringBuilder()
+            for (task in tasksOnDisplay(displayId)) {
+                val type = task.javaClass
+                val taskId = try {
+                    type.getField("taskId").getInt(task)
+                } catch (e: Throwable) {
+                    continue
+                }
+                val base = try {
+                    type.getField("baseActivity").get(task) as? ComponentName
+                } catch (e: Throwable) {
+                    null
+                } ?: continue
+                val config = try {
+                    type.getField("configuration").get(task)
+                } catch (e: Throwable) {
+                    null
+                }
+                val windowConfig = config?.let {
+                    try {
+                        it.javaClass.getField("windowConfiguration").get(it)
+                    } catch (e: Throwable) {
+                        null
+                    }
+                }
+                val windowingMode = windowConfig?.let {
+                    try {
+                        it.javaClass.getMethod("getWindowingMode").invoke(it) as Int
+                    } catch (e: Throwable) {
+                        0
+                    }
+                } ?: 0
+                val bounds = places[taskId] ?: windowConfig?.let {
+                    try {
+                        it.javaClass.getMethod("getBounds").invoke(it) as? Rect
+                    } catch (e: Throwable) {
+                        null
+                    }
+                } ?: continue
+                val focused = try {
+                    type.getField("isFocused").getBoolean(task)
+                } catch (e: Throwable) {
+                    false
+                }
+                if (lines.isNotEmpty()) lines.append('\n')
+                lines.append(taskId).append('|').append(base.packageName)
+                    .append('|').append(bounds.left).append(',').append(bounds.top)
+                    .append(',').append(bounds.right).append(',').append(bounds.bottom)
+                    .append('|').append(if (focused) 1 else 0)
+                    .append('|').append(windowingMode)
+            }
+            lines.toString()
+        } catch (e: Throwable) {
+            val c = unwrap(e)
+            "error:${c.javaClass.simpleName}: ${c.message}"
+        }
+    }
+
+    override fun setTaskBounds(
+        taskId: Int, left: Int, top: Int, right: Int, bottom: Int,
+    ): String = try {
+        // RESIZE_USER = 1, seperti helper Deskwizer.
+        callTask("resizeTask", taskId, Rect(left, top, right, bottom), 1)
+        "ok"
+    } catch (e: Throwable) {
+        val c = unwrap(e)
+        "error:${c.javaClass.simpleName}: ${c.message}"
+    }
+
+    override fun focusTask(taskId: Int): String = try {
+        callTask("setFocusedTask", taskId)
+        "ok"
+    } catch (e: Throwable) {
+        val c = unwrap(e)
+        "error:${c.javaClass.simpleName}: ${c.message}"
+    }
+
+    override fun removeTask(taskId: Int): String = try {
+        callTask("removeTask", taskId)
+        "ok"
+    } catch (e: Throwable) {
+        val c = unwrap(e)
+        "error:${c.javaClass.simpleName}: ${c.message}"
+    }
+
+    override fun sendTaskToBack(taskId: Int): String {
+        return try {
+            // Token task dicari dari daftar task semua display.
+            var token: IBinder? = null
+            for (displayId in listOf(overlayDisplayId, 0)) {
+                if (displayId < 0) continue
+                for (task in tasksOnDisplay(displayId)) {
+                    val id = try {
+                        task.javaClass.getField("taskId").getInt(task)
+                    } catch (e: Throwable) {
+                        -1
+                    }
+                    if (id == taskId) {
+                        token = task.javaClass.getField("token").get(task) as? IBinder
+                        break
+                    }
+                }
+                if (token != null) break
+            }
+            val taskToken = token ?: return "error:task $taskId tidak ditemukan"
+            val transactionType = Class.forName("android.window.WindowContainerTransaction")
+            val transaction = transactionType.getConstructor().newInstance()
+            val reorder = transactionType.methods.first {
+                it.name == "reorder" && it.parameterTypes.size == 2
+            }
+            reorder.isAccessible = true
+            reorder.invoke(transaction, taskToken, false)
+            val organizer = callTask("getWindowOrganizerController")
+                ?: return "error:WindowOrganizerController tidak ada"
+            val apply = organizer.javaClass.methods.first {
+                it.name == "applyTransaction" && it.parameterTypes.size == 1
+            }
+            apply.isAccessible = true
+            try {
+                apply.invoke(organizer, transaction)
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                throw e.targetException
+            }
             "ok"
         } catch (e: Throwable) {
             val c = unwrap(e)

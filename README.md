@@ -21,10 +21,19 @@ Home layar virtual (Pengaturan > Home layar virtual):
   wallpaper pengguna, ikon aplikasi di desktop, taskbar (Start,
   aplikasi berjalan + indikator, jam/tanggal), menu Start (cari +
   semua aplikasi + matikan desktop). Aplikasi dibuka sebagai jendela
-  **freeform bawaan Android** (cascade bounds lewat Shizuku) yang bisa
-  digeser/diubah ukuran; caption + minimize/maximize/close adalah
-  dekorasi sistem (WMShell), bukan gambar aplikasi. Tekan lama ikon
-  untuk menu jendela (depan/freeform/layar penuh/tutup).
+  **freeform bawaan Android** (cascade bounds lewat Shizuku).
+  Sejak v3.2.0 bungkus jendelanya meniru mekanisme Deskwizer
+  (XploitWizer/deskwizer, MIT): title bar + frame + bayangan + sudut
+  membulat + tombol minimize/maximize/close **digambar aplikasi
+  sendiri** di overlay host di atas mirror VD, display dibuat tanpa
+  system decorations agar caption WMShell tidak dobel, dan task
+  dikendalikan proses shell Shizuku (resizeTask/setFocusedTask/
+  removeTask/reorder ke belakang untuk minimize). Drag title bar
+  memindah jendela, drag tepi/sudut resize (diterapkan saat lepas),
+  snap tepi kiri/kanan = separuh layar, atas = maximize, ketuk dua
+  kali title bar = maximize/restore, minimize menyusut ke taskbar.
+  Kode chrome di sini orisinal; atribusi lisensi MIT Deskwizer ada di
+  docs/THIRD-PARTY.md. Tekan lama ikon untuk menu jendela.
 - **Cadangan aplikasi** — activity desktop yang sama sebagai fallback
   eksplisit bila home bawaan tidak ditemukan/gagal.
 

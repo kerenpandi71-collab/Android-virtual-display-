@@ -49,13 +49,12 @@ import java.util.Locale
  *
  * Aplikasi dibuka sebagai jendela FREEFORM bawaan Android di dalam VD
  * (windowingMode 5 + launch bounds cascade lewat proses privileged
- * Shizuku): jendela bisa digeser/diubah ukuran oleh sistem, dan
- * caption bar + minimize/maximize/close adalah dekorasi sistem
- * (WMShell), BUKAN gambar kita — batas platform dinyatakan jujur.
- * Sejarah: caption freeform pernah crash SystemUI ROM di VD trusted
- * lama (v2.0.1); di overlay display decorated sekarang freeform +
- * minimize terbukti berfungsi, jadi jalur ini dipakai dengan guard
- * yang ada dan kegagalan dicatat di log diagnosis.
+ * Shizuku). Sejak v3.2.0 bungkus jendelanya meniru Deskwizer (MIT):
+ * title bar + frame + tombol minimize/maximize/close DIGAMBAR KITA
+ * sendiri (WindowChromeView di overlay host), display dibuat tanpa
+ * system decorations agar caption WMShell tidak dobel, dan task
+ * dikendalikan proses shell (resize/focus/remove/reorder). Bounds
+ * cascade menyisakan ruang title bar 32dp di atas jendela.
  *
  * Pencarian menu Start memakai [DrawerBridge] dari keyboard
  * BlackBerry (tanpa EditText/IME sistem). Ikon di-cache bitmap
@@ -161,8 +160,17 @@ class SecondaryHomeActivity : Activity() {
             windowManager.defaultDisplay.displayId
         }
 
+    private val runningPoll = object : Runnable {
+        override fun run() {
+            refreshRunning()
+            handler.postDelayed(this, 2000)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        handler.removeCallbacks(runningPoll)
+        handler.postDelayed(runningPoll, 2000)
         ownDisplayId = currentDisplayId()
         DrawerBridge.homeDisplayId = ownDisplayId
         hideSystemIme()
@@ -172,6 +180,7 @@ class SecondaryHomeActivity : Activity() {
     }
 
     override fun onPause() {
+        handler.removeCallbacks(runningPoll)
         handler.removeCallbacks(ticker)
         super.onPause()
     }
@@ -414,7 +423,16 @@ class SecondaryHomeActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(38),
                 ).apply { marginEnd = dp(6) }
-                setOnClickListener { pressAnim(it); bringToFront(app) }
+                setOnClickListener {
+                    pressAnim(it)
+                    // Klik taskbar aplikasi aktif = minimize ala Windows;
+                    // klik lagi membawanya kembali.
+                    if (app.packageName == activePackage && app.taskId > 0) {
+                        minimizeWindow(app)
+                    } else {
+                        bringToFront(app)
+                    }
+                }
                 setOnLongClickListener { showWindowMenu(app); true }
             }
             cell.addView(ImageView(this).apply {
@@ -768,11 +786,13 @@ class SecondaryHomeActivity : Activity() {
         val h = (metrics.heightPixels * 0.66f).toInt()
         val step = dp(22)
         val maxLeft = (metrics.widthPixels - w).coerceAtLeast(0)
-        val maxTop = (metrics.heightPixels - dp(46) - h).coerceAtLeast(0)
+        val maxTop = (metrics.heightPixels - dp(46) - h).coerceAtLeast(dp(32))
         val offset = (cascadeStep % 4) * step
         cascadeStep++
         val left = offset.coerceAtMost(maxLeft)
-        val top = (dp(18) + offset).coerceAtMost(maxTop)
+        // Ruang title bar chrome 32dp di atas jendela (ala Deskwizer:
+        // frame = bounds jendela + bar di atasnya).
+        val top = (dp(32) + dp(10) + offset).coerceAtMost(maxTop)
         return Rect(left, top, left + w, top + h)
     }
 
@@ -953,6 +973,20 @@ class SecondaryHomeActivity : Activity() {
         DiagLog.append("Desktop Windows: minimize ${app.label} ke desktop.")
         if (activePackage == app.packageName) activePackage = null
         rebuildTaskbar()
+        if (app.taskId > 0 && ShizukuShell.isReady()) {
+            // Ala Deskwizer: reorder task ke belakang (minimize sejati).
+            ShizukuShell.sendTaskToBack(app.taskId) { result ->
+                if (result != "ok") {
+                    DiagLog.append("Minimize reorder gagal: $result")
+                    runOnUiThread { bringDesktopFront() }
+                }
+            }
+            return
+        }
+        bringDesktopFront()
+    }
+
+    private fun bringDesktopFront() {
         ShizukuShell.run(
             arrayOf(
                 "am", "start",
@@ -981,7 +1015,19 @@ class SecondaryHomeActivity : Activity() {
             rebuildTaskbar()
             handler.postDelayed({ refreshRunning() }, 800)
         }
-        if (app.taskId > 0) {
+        if (app.taskId > 0 && ShizukuShell.isReady()) {
+            ShizukuShell.removeTask(app.taskId) { result ->
+                runOnUiThread {
+                    if (result != "ok") {
+                        ShizukuShell.run(
+                            arrayOf("am", "force-stop", app.packageName),
+                        ) { runOnUiThread { done() } }
+                    } else {
+                        done()
+                    }
+                }
+            }
+        } else if (app.taskId > 0) {
             ShizukuShell.run(
                 arrayOf("cmd", "activity", "remove-task", app.taskId.toString()),
             ) { result ->

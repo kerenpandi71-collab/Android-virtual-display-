@@ -232,6 +232,14 @@ class SessionController(
     private lateinit var homeBanner: LinearLayout
     private lateinit var homeBannerText: TextView
     private var cursorView: CursorOverlayView? = null
+    // Chrome jendela ala Deskwizer (v3.2.0): title bar gambar kita di
+    // overlay host di atas mirror VD, hanya mode Desktop Windows.
+    private var chromeView: WindowChromeView? = null
+    private var nodecorsDisplay = false
+    private var chromeDragging = false
+    private var chromePolling = false
+    private var lastBoundsSentAt = 0L
+    private var pendingBounds: Triple<Int, android.graphics.Rect, Boolean>? = null
     private var cursorX = -1f
     private var cursorY = -1f
     private var dragDownTime = 0L
@@ -664,6 +672,17 @@ class SessionController(
         }
         surfaceView.holder.addCallback(surfaceCallback)
         topFrame.addView(surfaceView)
+        val chrome = WindowChromeView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            isClickable = false
+            isFocusable = false
+            actions = chromeActions
+        }
+        chromeView = chrome
+        topFrame.addView(chrome)
         // Area tampilan berubah ukuran (mis. inset keyboard bawaan di
         // mode Fullscreen): rect letterbox dihitung ulang agar aspek
         // custom/preset tetap proporsional dan pemetaan input akurat.
@@ -1719,8 +1738,11 @@ class SessionController(
                 }) +
                 ", resolusi terpilih: ${resolutionLabel()})\u2026",
         )
+        // Desktop Windows ala Deskwizer: display tanpa system
+        // decorations agar caption WMShell tidak dobel title bar kita.
+        val systemDecors = homeMode != "windows"
         ShizukuShell.createOverlayDisplay(
-            host, width, height, dpi, mirrorWidth, mirrorHeight,
+            host, width, height, dpi, mirrorWidth, mirrorHeight, systemDecors,
         ) { result ->
             handler.post {
                 if (result.startsWith("ok:")) overlayError = null
@@ -1746,6 +1768,7 @@ class SessionController(
             decoratedTrustedDisplay =
                 displayStrategy.contains("decorated") &&
                     displayStrategy.contains("trusted")
+            nodecorsDisplay = displayStrategy.contains("nodecors")
             currentWidth = width
             currentHeight = height
             if (isOverlayStrategy()) prefs.edit().putBoolean("overlay_display_active", true).apply()
@@ -1842,8 +1865,9 @@ class SessionController(
             // sementara agar keyboard Android tidak muncul.
             activateBlackBerryIme()
         }
-        if (decoratedTrustedDisplay) {
-            // Jalur sistem: freeform/desktop tidak dimatikan.
+        if (decoratedTrustedDisplay || nodecorsDisplay) {
+            // Jalur sistem/nodecors: freeform/desktop tidak dimatikan.
+            if (nodecorsDisplay) startChromePolling()
             // WindowManager seharusnya memulai SECONDARY_HOME sendiri di
             // display decorated ini; tunggu sebentar, jangan duplikat.
             guardStatus = "tidak dipakai (display decorated+trusted ala sistem)"
@@ -1922,6 +1946,7 @@ class SessionController(
     }
 
     private fun releaseDisplayOnly() {
+        stopChromePolling()
         stopPerfHintSession()
         displayGeneration++
         creatingDisplay = false
@@ -1930,6 +1955,7 @@ class SessionController(
         displayId = -1
         privilegedDisplay = false
         decoratedTrustedDisplay = false
+        nodecorsDisplay = false
         displayFlags = 0
         displayStrategy = "-"
     }
@@ -3839,6 +3865,22 @@ class SessionController(
             return
         }
         val now = SystemClock.uptimeMillis()
+        // Klik trackpad di title bar/tombol chrome: chrome yang tangani.
+        if (button == MotionEvent.BUTTON_PRIMARY && chromeActive()) {
+            updateCursorDisplayPos()
+            if (chromeView?.onTouchVd(
+                    MotionEvent.ACTION_DOWN, cursorDispX, cursorDispY,
+                ) == true
+            ) {
+                handler.postDelayed({
+                    chromeView?.onTouchVd(
+                        MotionEvent.ACTION_UP, cursorDispX, cursorDispY,
+                    )
+                    scheduleChromePoll(250)
+                }, 70)
+                return
+            }
+        }
         injectMouse(MotionEvent.ACTION_HOVER_MOVE, downTime = now)
         injectMouse(MotionEvent.ACTION_DOWN, buttonState = button, downTime = now)
         handler.postDelayed({
@@ -3937,6 +3979,16 @@ class SessionController(
         override fun onDragStart() {
             if (displayId < 0 || !ShizukuShell.isReady()) return
             flushMousePending()
+            if (chromeActive()) {
+                updateCursorDisplayPos()
+                if (chromeView?.onTouchVd(
+                        MotionEvent.ACTION_DOWN, cursorDispX, cursorDispY,
+                    ) == true
+                ) {
+                    chromeDragging = true
+                    return
+                }
+            }
             dragDownTime = SystemClock.uptimeMillis()
             injectMouse(
                 MotionEvent.ACTION_DOWN,
@@ -3947,11 +3999,27 @@ class SessionController(
 
         override fun onDragMove(dx: Float, dy: Float) {
             moveCursor(dx, dy)
+            if (chromeDragging) {
+                updateCursorDisplayPos()
+                chromeView?.onTouchVd(
+                    MotionEvent.ACTION_MOVE, cursorDispX, cursorDispY,
+                )
+                return
+            }
             pendingDragMove = true
             scheduleMouseFlush()
         }
 
         override fun onDragEnd() {
+            if (chromeDragging) {
+                chromeDragging = false
+                updateCursorDisplayPos()
+                chromeView?.onTouchVd(
+                    MotionEvent.ACTION_UP, cursorDispX, cursorDispY,
+                )
+                scheduleChromePoll(250)
+                return
+            }
             flushMousePending()
             injectMouse(
                 MotionEvent.ACTION_UP,
@@ -4059,6 +4127,20 @@ class SessionController(
             }
             return true
         }
+        // Sentuh langsung di title bar/tepi chrome: chrome tangani,
+        // jangan injeksi ke aplikasi (isi jendela tetap milik aplikasi).
+        if (chromeActive() && event.pointerCount == 1 &&
+            view.width > 0 && view.height > 0
+        ) {
+            val vdX = event.x / view.width * currentWidth
+            val vdY = event.y / view.height * currentHeight
+            if (chromeView?.onTouchVd(event.actionMasked, vdX, vdY) == true) {
+                if (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL
+                ) scheduleChromePoll(250)
+                return true
+            }
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 touchDownX = event.x
@@ -4159,6 +4241,129 @@ class SessionController(
             forwarded.recycle()
         }
         return true
+    }
+
+    // ------------------------------------------------- Chrome ala Deskwizer
+
+    private fun chromeActive(): Boolean =
+        homeMode == "windows" && displayId >= 0 && chromeView != null
+
+    private val chromeActions = object : WindowChromeView.Actions {
+        override fun onFocus(taskId: Int) {
+            ShizukuShell.focusTask(taskId) { result ->
+                if (result != "ok") log("Chrome: fokus task $taskId gagal: $result")
+            }
+            scheduleChromePoll(300)
+        }
+
+        override fun onBounds(taskId: Int, bounds: android.graphics.Rect, commit: Boolean) {
+            // Drag: kirim bounds terbaru maks tiap 32ms (ala applyMoves
+            // Deskwizer; Android mengantre resize dan menampilkan
+            // semuanya, lebih cepat dari itu jendela tertinggal).
+            val now = SystemClock.uptimeMillis()
+            if (!commit && now - lastBoundsSentAt < 32) {
+                pendingBounds = Triple(taskId, android.graphics.Rect(bounds), commit)
+                handler.postDelayed({
+                    pendingBounds?.let { (id, rect, c) ->
+                        pendingBounds = null
+                        onBounds(id, rect, c)
+                    }
+                }, 34)
+                return
+            }
+            lastBoundsSentAt = now
+            ShizukuShell.setTaskBounds(
+                taskId, bounds.left, bounds.top, bounds.right, bounds.bottom,
+            ) { result ->
+                if (result != "ok") log("Chrome: resize task $taskId gagal: $result")
+            }
+            if (commit) scheduleChromePoll(350)
+        }
+
+        override fun onMinimize(taskId: Int, packageName: String) {
+            log("Chrome: minimize $packageName (task $taskId) ke taskbar.")
+            ShizukuShell.sendTaskToBack(taskId) { result ->
+                if (result != "ok") {
+                    log("Chrome: minimize gagal ($result), desktop ke depan.")
+                    handler.post { goHome(openDrawer = false) }
+                }
+                scheduleChromePoll(300)
+            }
+        }
+
+        override fun onClose(taskId: Int, packageName: String) {
+            log("Chrome: tutup $packageName (task $taskId).")
+            ShizukuShell.removeTask(taskId) { result ->
+                if (result != "ok") log("Chrome: tutup gagal: $result")
+                scheduleChromePoll(300)
+            }
+        }
+    }
+
+    private val chromePoll = object : Runnable {
+        override fun run() {
+            if (!chromePolling) return
+            pollChromeWindows()
+            handler.postDelayed(this, 800)
+        }
+    }
+
+    private fun startChromePolling() {
+        if (chromePolling) return
+        chromePolling = true
+        log("Chrome jendela ala Deskwizer aktif (title bar gambar kita).")
+        handler.post(chromePoll)
+    }
+
+    private fun stopChromePolling() {
+        chromePolling = false
+        handler.removeCallbacks(chromePoll)
+        chromeDragging = false
+        chromeView?.clear()
+    }
+
+    private fun scheduleChromePoll(delayMs: Long) {
+        if (!chromePolling) return
+        handler.postDelayed({ if (chromePolling) pollChromeWindows() }, delayMs)
+    }
+
+    private fun pollChromeWindows() {
+        if (!chromeActive() || !ShizukuShell.isReady()) return
+        val targetDisplay = displayId
+        ShizukuShell.listWindows(targetDisplay) { result ->
+            handler.post {
+                if (displayId != targetDisplay || !chromePolling) return@post
+                if (result.startsWith("error:")) {
+                    log("Chrome: daftar jendela gagal: ${result.take(140)}")
+                    return@post
+                }
+                val wins = result.lines().mapNotNull { line ->
+                    val parts = line.split('|')
+                    if (parts.size < 5) return@mapNotNull null
+                    val pkg = parts[1]
+                    val mode = parts[4].toIntOrNull() ?: 0
+                    // Hanya jendela freeform aplikasi; home kita sendiri
+                    // dan SystemUI tidak dibungkus chrome.
+                    if (mode != 5 || pkg == context.packageName ||
+                        pkg == "com.android.systemui"
+                    ) return@mapNotNull null
+                    val b = parts[2].split(',').mapNotNull { it.toIntOrNull() }
+                    if (b.size != 4) return@mapNotNull null
+                    WindowChromeView.Win(
+                        taskId = parts[0].toIntOrNull() ?: return@mapNotNull null,
+                        packageName = pkg,
+                        bounds = android.graphics.Rect(b[0], b[1], b[2], b[3]),
+                        focused = parts[3] == "1",
+                    )
+                }
+                val rect = contentRect()
+                chromeView?.configure(
+                    currentWidth, currentHeight, effectiveDpi(),
+                    rect.left, rect.top, rect.width,
+                )
+                chromeView?.setWindows(wins)
+            }
+        }
     }
 
     private fun shellTouchFallback(view: View, x: Float, y: Float) {
