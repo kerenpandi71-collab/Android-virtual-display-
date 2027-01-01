@@ -74,6 +74,31 @@ class PrivilegedService : IPrivilegedService.Stub {
         System.exit(0)
     }
 
+    /**
+     * Context yang packageName-nya cocok dengan uid proses ini.
+     * appContext adalah package aplikasi kita, tetapi proses
+     * privileged berjalan sebagai shell (uid 2000): ROM menolak
+     * createVirtualDisplay/startActivity dari context itu dengan
+     * "packageName must match the calling uid" /
+     * "package=... does not belong to uid=2000" (log pengguna
+     * 2027-01-01). Context com.android.shell milik uid 2000.
+     */
+    private fun callerContexts(): List<Pair<String, Context>> {
+        val base = appContext ?: return emptyList()
+        val out = mutableListOf<Pair<String, Context>>()
+        for (pkg in listOf("com.android.shell", "android")) {
+            try {
+                out += pkg to base.createPackageContext(
+                    pkg, Context.CONTEXT_IGNORE_SECURITY,
+                )
+            } catch (e: Throwable) {
+                Log.w(TAG, "createPackageContext $pkg gagal: ${e.message}")
+            }
+        }
+        out += base.packageName to base
+        return out
+    }
+
     private fun displayManagerFor(context: Context): DisplayManager {
         try {
             val constructor = DisplayManager::class.java
@@ -186,10 +211,10 @@ class PrivilegedService : IPrivilegedService.Stub {
         surface: Surface, width: Int, height: Int, dpi: Int,
         systemDecors: Boolean,
     ): String {
-        val context = appContext
-            ?: return "error:Context proses privileged tidak tersedia"
+        if (appContext == null) {
+            return "error:Context proses privileged tidak tersedia"
+        }
         releaseVirtualDisplayInternal()
-        val dm = displayManagerFor(context)
         val decors = if (systemDecors) FLAG_SHOW_SYSTEM_DECORATIONS else 0
         val base = FLAG_OWN_CONTENT_ONLY or FLAG_SUPPORTS_TOUCH or
             FLAG_DESTROY_CONTENT_ON_REMOVAL
@@ -209,32 +234,42 @@ class PrivilegedService : IPrivilegedService.Stub {
             base to "floating+plain",
         )
         var lastError: Throwable? = null
-        for ((flags, strategy) in attempts) {
-            try {
-                val vd = dm.createVirtualDisplay(
-                    "$NAME HP Mengambang", width, height, dpi, surface, flags,
-                ) ?: throw IllegalStateException("VirtualDisplay null")
-                floatingDisplay = vd
-                floatingDisplayId = vd.display.displayId
-                val refresh = try { vd.display.refreshRate } catch (e: Throwable) { 0f }
-                Log.i(
-                    TAG,
-                    "HP mengambang display #$floatingDisplayId " +
-                        "${width}x$height@$dpi flags=$flags strategi=$strategy",
-                )
-                return "ok:$floatingDisplayId:$flags:" +
-                    "$strategy+refresh${refresh}Hz"
-            } catch (e: Throwable) {
-                lastError = unwrap(e)
-                Log.w(
-                    TAG,
-                    "createFloatingDisplay flags=$flags ditolak: " +
-                        "${lastError.javaClass.simpleName}: ${lastError.message}",
-                )
+        // Tangga context pemanggil dulu (shell cocok uid 2000), lalu
+        // tangga flag di tiap context. Berhenti di yang pertama hidup.
+        for ((callerPkg, callerContext) in callerContexts()) {
+            val dm = displayManagerFor(callerContext)
+            for ((flags, strategy) in attempts) {
+                try {
+                    val vd = dm.createVirtualDisplay(
+                        "$NAME HP Mengambang", width, height, dpi, surface, flags,
+                    ) ?: throw IllegalStateException("VirtualDisplay null")
+                    floatingDisplay = vd
+                    floatingDisplayId = vd.display.displayId
+                    val refresh = try { vd.display.refreshRate } catch (e: Throwable) { 0f }
+                    Log.i(
+                        TAG,
+                        "HP mengambang display #$floatingDisplayId " +
+                            "${width}x$height@$dpi flags=$flags " +
+                            "strategi=$strategy pemanggil=$callerPkg " +
+                            "uid=${android.os.Process.myUid()}",
+                    )
+                    return "ok:$floatingDisplayId:$flags:" +
+                        "$strategy+caller-$callerPkg+refresh${refresh}Hz"
+                } catch (e: Throwable) {
+                    lastError = unwrap(e)
+                    Log.w(
+                        TAG,
+                        "createFloatingDisplay pemanggil=$callerPkg " +
+                            "flags=$flags ditolak: " +
+                            "${lastError.javaClass.simpleName}: ${lastError.message}",
+                    )
+                }
             }
         }
-        return "error:VirtualDisplay HP mengambang ditolak ROM: " +
-            "${lastError?.javaClass?.simpleName}: ${lastError?.message}"
+        return "error:HP Mengambang gagal dibuat bro, ROM menolak " +
+            "layar virtualnya (${lastError?.javaClass?.simpleName}: " +
+            "${lastError?.message}). Cek Shizuku jalan lalu tekan " +
+            "Buat HP Mengambang sekali lagi."
     }
 
     private fun waitForOverlayDisplay(dm: DisplayManager, before: Set<Int>, timeoutMs: Long): Display? {
@@ -716,9 +751,11 @@ class PrivilegedService : IPrivilegedService.Stub {
         displayId: Int, windowingMode: Int,
         left: Int, top: Int, right: Int, bottom: Int,
     ): String {
-        val context = appContext
-            ?: return "error:Context proses privileged tidak tersedia"
-        return try {
+        if (appContext == null) {
+            return "error:Context proses privileged tidak tersedia"
+        }
+        var lastError: Throwable? = null
+        for ((callerPkg, context) in callerContexts()) try {
             val intent = Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(ComponentName(packageName, className))
@@ -744,13 +781,19 @@ class PrivilegedService : IPrivilegedService.Stub {
             Log.i(
                 TAG,
                 "launchWindow $packageName display=$displayId " +
-                    "mode=$windowingMode bounds=$left,$top-$right,$bottom",
+                    "mode=$windowingMode bounds=$left,$top-$right,$bottom " +
+                    "pemanggil=$callerPkg",
             )
-            "ok"
+            return "ok"
         } catch (e: Throwable) {
-            val c = unwrap(e)
-            "error:${c.javaClass.simpleName}: ${c.message}"
+            lastError = unwrap(e)
+            Log.w(
+                TAG,
+                "launchWindow pemanggil=$callerPkg ditolak: " +
+                    "${lastError.javaClass.simpleName}: ${lastError.message}",
+            )
         }
+        return "error:${lastError?.javaClass?.simpleName}: ${lastError?.message}"
     }
 
     // --------------------------------- Kontrol task freeform (ala Deskwizer)

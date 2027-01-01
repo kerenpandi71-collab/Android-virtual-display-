@@ -147,6 +147,10 @@ class SessionController(
     private var displayFlags: Int = 0
     private var displayStrategy: String = "-"
     private var creatingDisplay = false
+    /** Kunci anti-retry-spam: sesudah gagal, hanya start eksplisit
+     *  pengguna yang boleh mencoba lagi (log 2027-01-01 belasan
+     *  percobaan otomatis). */
+    private var displayCreateFailed = false
     private var stoppingDisplay = false
     /** Token generasi: membatalkan callback pembuatan/peluncuran basi. */
     private var displayGeneration = 0
@@ -1942,7 +1946,9 @@ class SessionController(
         override fun surfaceCreated(holder: SurfaceHolder) {
             hostSurface = holder.surface
             voteHostFrameRate(holder.surface)
-            if (wantRunning && displayId < 0 && !creatingDisplay) {
+            if (wantRunning && displayId < 0 && !creatingDisplay &&
+                !displayCreateFailed
+            ) {
                 createVirtualDisplay()
             }
         }
@@ -2197,6 +2203,7 @@ class SessionController(
     }
 
     private fun startVirtualDisplay() {
+        displayCreateFailed = false
         wantRunning = true
         if (hostSurface == null) {
             refreshInfo()
@@ -2486,9 +2493,11 @@ class SessionController(
         } else {
             creatingDisplay = false
             wantRunning = false
-            overlayError = result.removePrefix("error:").take(160)
-            log("Overlay display gagal: ${result.take(220)}")
-            toast("Overlay display gagal dibuat bro \u2014 cek Pengaturan > Diagnostik.")
+            displayCreateFailed = true
+            overlayError = result.removePrefix("error:").take(200)
+            log("Layar virtual gagal dibuat (tidak diulang otomatis): " +
+                result.take(260))
+            toast(overlayError ?: "Layar virtual gagal dibuat bro.")
             refreshInfo()
         }
     }
@@ -3324,7 +3333,7 @@ class SessionController(
             ShizukuShell.ensureBound(context) { handler.post { refreshShizuku(); refreshMode() } }
         }
         if (state == ShizukuState.READY && wantRunning && displayId < 0 &&
-            !creatingDisplay && !stoppingDisplay
+            !creatingDisplay && !stoppingDisplay && !displayCreateFailed
         ) {
             createVirtualDisplay()
         }
