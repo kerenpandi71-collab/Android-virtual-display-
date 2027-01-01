@@ -270,6 +270,15 @@ class SessionController(
     // v3.3.3: generasi resize VD; callback resize basi (commit lebih
     // lama yang selesai belakangan) tidak boleh menimpa geometri baru.
     private var floatingResizeGen = 0
+    // v4.3.2: drag header HANYA pindah posisi. Selama drag, ukuran
+    // jendela/konten/VD/orientasi dikunci total; layout feedback,
+    // resize, dan putar tidak boleh ikut campur.
+    private var floatingDragActive = false
+    private var floatingResizeActive = false
+    private var dragLockWindowW = 0
+    private var dragLockWindowH = 0
+    private var dragLockContentW = 0
+    private var dragLockContentH = 0
 
     /** Geometri awal jendela HP mengambang untuk host overlay. */
     fun floatingGeometry(): IntArray =
@@ -847,7 +856,7 @@ class SessionController(
 
     private val floatingMarginDp = 8
     private val floatingBezelDp = 5
-    private val floatingHeaderDp = 42
+    private val floatingHeaderDp = 74
     private val floatingNavDp = 40
     // Keyboard BlackBerry proporsional lebar konten (v3.3.2): dulu
     // tetap 168dp, di jendela Mini keyboard mendominasi layar.
@@ -939,6 +948,22 @@ class SessionController(
      * drag/resize mengikuti jari 1:1.
      */
     private fun scheduleFloatingGeometry() {
+        if (floatingDragActive) {
+            // Drag header: HANYA x/y berubah, ukuran terkunci persis
+            // seperti sebelum drag (tidak dihitung ulang dari layout).
+            floatingWindowW = dragLockWindowW
+            floatingWindowH = dragLockWindowH
+            floatingContentW = dragLockContentW
+            floatingContentH = dragLockContentH
+            val m = context.resources.displayMetrics
+            val h = if (floatingMinimized) {
+                dp(floatingMarginDp * 2 + floatingBezelDp * 2 + floatingHeaderDp)
+            } else dragLockWindowH
+            floatingX = floatingX.coerceIn(0, (m.widthPixels - dragLockWindowW).coerceAtLeast(0))
+            floatingY = floatingY.coerceIn(0, (m.heightPixels - h).coerceAtLeast(0))
+            host.onFloatingGeometry(floatingX, floatingY, dragLockWindowW, h)
+            return
+        }
         applyFloatingWindowSize()
         val h = if (floatingMinimized) {
             dp(floatingMarginDp * 2 + floatingBezelDp * 2 + floatingHeaderDp)
@@ -1000,6 +1025,7 @@ class SessionController(
     private fun setFloatingContentSize(
         newWidthPx: Int, newHeightPx: Int, commit: Boolean,
     ) {
+        if (floatingDragActive) return // drag header bukan resize
         val (w, h) = clampFloatingContent(newWidthPx, newHeightPx)
         if (w == floatingContentW && h == floatingContentH && !commit) return
         floatingContentW = w
@@ -1051,6 +1077,9 @@ class SessionController(
 
     /** Layout konten berubah (resize/putar): commit debounce. */
     private fun onFloatingContentLayoutSize(w: Int, h: Int) {
+        // Layout feedback tidak pernah mengubah ukuran saat drag
+        // header/resize eksplisit; ukuran hanya dari pegangan resize.
+        if (floatingDragActive || floatingResizeActive) return
         if (w <= 0 || h <= 0) return
         if (w == floatingContentW && h == floatingContentH) return
         setFloatingContentSize(w, h, commit = false)
@@ -1092,7 +1121,7 @@ class SessionController(
         isClickable = true
         isFocusable = true
         contentDescription = description
-        layoutParams = LinearLayout.LayoutParams(dp(38), dp(floatingHeaderDp))
+        layoutParams = LinearLayout.LayoutParams(dp(38), dp(36))
         setOnClickListener { onClick() }
     }
 
@@ -1170,19 +1199,35 @@ class SessionController(
         }
         floatingFrameView = frame
 
-        // Header = pegangan geser/cubit. Tombol anak mengonsumsi
-        // sentuhnya sendiri, area lain header menggeser jendela.
+        // Header dua baris (v4.3.2): HP mini sempit, satu baris
+        // tombol meluber sehingga niat geser malah kena tombol
+        // putar/resize. Baris 1: HP/FPS/STOP/X. Baris 2: Remote/
+        // reset/putar/minimize. Seluruh header = pegangan geser;
+        // tombol hanya jalan bila ketuk tanpa geser.
         val header = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), 0, dp(2), 0)
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(2), dp(2), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(floatingHeaderDp),
             )
             contentDescription =
-                "Header HP mengambang: geser dari sini, resize dari tepi frame"
+                "Header HP mengambang: geser dari sini untuk pindah posisi, resize dari tepi frame"
         }
-        header.addView(text("HP", 13f, C.red, bold = true))
+        val headerRow1 = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36),
+            )
+        }
+        val headerRow2 = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(34),
+            )
+        }
+        headerRow1.addView(text("HP", 13f, C.red, bold = true))
         floatingFpsText = text(
             if (FloatingSettings.fpsOverlay(prefs)) "– fps" else "",
             11f, C.textDim, bold = true,
@@ -1199,26 +1244,11 @@ class SessionController(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { marginStart = dp(8) }
         }
-        header.addView(floatingFpsText)
-        header.addView(View(context).apply {
+        headerRow1.addView(floatingFpsText)
+        headerRow1.addView(View(context).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
-        header.addView(text("Remote", 12f, Color.parseColor("#4FC3F7"), bold = true).apply {
-            gravity = Gravity.CENTER; isClickable = true; isFocusable = true
-            contentDescription = "Panel Remote AI"
-            layoutParams = LinearLayout.LayoutParams(dp(58), dp(floatingHeaderDp))
-            setOnClickListener { toggleFloatingRemote() }
-        })
-        header.addView(floatingHeaderButton(
-            "⌖", description = "Reset ukuran dan posisi HP mini",
-        ) { resetFloatingMini() })
-        header.addView(floatingHeaderButton(
-            "⟳", description = "Putar HP mengambang portrait landscape",
-        ) { rotateFloating() })
-        header.addView(floatingHeaderButton(
-            "–", description = "Minimize HP mengambang jadi pill",
-        ) { setFloatingMinimized(true) })
-        header.addView(text("STOP", 12f, Color.WHITE, bold = true).apply {
+        headerRow1.addView(text("STOP", 12f, Color.WHITE, bold = true).apply {
             gravity = Gravity.CENTER
             isClickable = true
             isFocusable = true
@@ -1233,45 +1263,124 @@ class SessionController(
                 exitSession()
             }
         })
-        header.addView(floatingHeaderButton(
+        headerRow1.addView(floatingHeaderButton(
             "✕", color = C.red, description = "Tutup HP mengambang",
         ) { exitSession() })
+        headerRow2.addView(text("Remote", 12f, Color.parseColor("#4FC3F7"), bold = true).apply {
+            gravity = Gravity.CENTER; isClickable = true; isFocusable = true
+            contentDescription = "Panel Remote AI"
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(34))
+            setOnClickListener { toggleFloatingRemote() }
+        })
+        headerRow2.addView(floatingHeaderButton(
+            "⌖", description = "Reset ukuran dan posisi HP mini",
+        ) { resetFloatingMini() })
+        headerRow2.addView(floatingHeaderButton(
+            "⟳", description = "Putar HP mengambang portrait landscape",
+        ) { rotateFloating() })
+        headerRow2.addView(floatingHeaderButton(
+            "–", description = "Minimize HP mengambang jadi pill",
+        ) { setFloatingMinimized(true) })
+        headerRow2.addView(text("geser header = pindah", 10f, C.textDim).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(6) }
+        })
+        header.addView(headerRow1)
+        header.addView(headerRow2)
         frame.addView(header)
         run {
-            // Header = pegangan geser jendela overlay bentuk HP.
-            // bentuk HP. Tombol anak mengonsumsi sentuhnya sendiri.
+            // Drag header HANYA pindah posisi (v4.3.2). Ukuran
+            // jendela/konten/VD/orientasi dikunci saat drag mulai;
+            // tombol header tidak terpicu bila jari bergeser.
             var dragStartRawX = 0f
             var dragStartRawY = 0f
             var dragStartX = 0
             var dragStartY = 0
-            header.setOnTouchListener { _, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        dragStartRawX = event.rawX
-                        dragStartRawY = event.rawY
-                        dragStartX = floatingX
-                        dragStartY = floatingY
-                        true
+            var dragMoved = false
+            fun attachDrag(view: View) {
+                view.setOnTouchListener { v, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            dragStartRawX = event.rawX
+                            dragStartRawY = event.rawY
+                            dragStartX = floatingX
+                            dragStartY = floatingY
+                            dragMoved = false
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = event.rawX - dragStartRawX
+                            val dy = event.rawY - dragStartRawY
+                            if (!dragMoved &&
+                                kotlin.math.hypot(dx, dy) > dp(6)
+                            ) {
+                                dragMoved = true
+                                floatingDragActive = true
+                                dragLockWindowW = floatingWindowW
+                                dragLockWindowH = floatingWindowH
+                                dragLockContentW = floatingContentW
+                                dragLockContentH = floatingContentH
+                                systemSizeCommit?.let {
+                                    handler.removeCallbacks(it)
+                                }
+                                systemSizeCommit = null
+                            }
+                            if (dragMoved) {
+                                floatingX = dragStartX + dx.roundToInt()
+                                floatingY = dragStartY + dy.roundToInt()
+                                scheduleFloatingGeometry()
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            if (dragMoved) {
+                                floatingWindowW = dragLockWindowW
+                                floatingWindowH = dragLockWindowH
+                                floatingContentW = dragLockContentW
+                                floatingContentH = dragLockContentH
+                                floatingDragActive = false
+                                scheduleFloatingGeometry()
+                                saveFloatingGeometry()
+                                log(
+                                    "HP mengambang dipindah ke " +
+                                        "($floatingX,$floatingY), ukuran " +
+                                        "tetap ${dragLockWindowW}x" +
+                                        "$dragLockWindowH px (sebelum=" +
+                                        "sesudah drag, tanpa resize).",
+                                )
+                            } else {
+                                v.performClick()
+                            }
+                            dragMoved = false
+                            true
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            if (dragMoved) {
+                                floatingWindowW = dragLockWindowW
+                                floatingWindowH = dragLockWindowH
+                                floatingContentW = dragLockContentW
+                                floatingContentH = dragLockContentH
+                                floatingDragActive = false
+                                scheduleFloatingGeometry()
+                            }
+                            dragMoved = false
+                            true
+                        }
+                        else -> false
                     }
-                    MotionEvent.ACTION_MOVE -> {
-                        floatingX = dragStartX +
-                            (event.rawX - dragStartRawX).roundToInt()
-                        floatingY = dragStartY +
-                            (event.rawY - dragStartRawY).roundToInt()
-                        scheduleFloatingGeometry()
-                        true
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        saveFloatingGeometry()
-                        log(
-                            "HP mengambang dipindah ke " +
-                                "($floatingX,$floatingY).",
-                        )
-                        true
-                    }
-                    else -> false
                 }
             }
+            fun attachAll(view: View) {
+                attachDrag(view)
+                if (view is ViewGroup) {
+                    for (i in 0 until view.childCount) {
+                        attachAll(view.getChildAt(i))
+                    }
+                }
+            }
+            attachAll(header)
         }
 
         // Area layar HP: SurfaceView + chrome/banner + bezel overlay.
@@ -1407,6 +1516,8 @@ class SessionController(
                         val metrics = context.resources.displayMetrics
                         when (event.actionMasked) {
                             MotionEvent.ACTION_DOWN -> {
+                                if (floatingDragActive) return@setOnTouchListener false
+                                floatingResizeActive = true
                                 startRaw = if (horizontal) event.rawX else event.rawY
                                 startContentW = floatingContentW
                                 startContentH = floatingContentH
@@ -1443,6 +1554,7 @@ class SessionController(
                             }
                             MotionEvent.ACTION_UP,
                             MotionEvent.ACTION_CANCEL -> {
+                                floatingResizeActive = false
                                 setFloatingContentSize(
                                     floatingContentW, floatingContentH,
                                     commit = true,
@@ -1462,20 +1574,28 @@ class SessionController(
                     }
                 }
             }
+            // Pegangan resize TIDAK menutupi header/keyboard:
+            // strip samping mulai di bawah header dan hanya selebar
+            // zona margin+bezel frame; strip bawah hanya zona margin.
+            val sideTop = dp(floatingMarginDp + floatingBezelDp + floatingHeaderDp)
             root.addView(edgeHandle(
-                Gravity.START or Gravity.CENTER_VERTICAL, 22, -1,
+                Gravity.START or Gravity.TOP, 14, -1,
                 horizontal = true, fromLeft = true,
-            ))
+            ).apply {
+                (layoutParams as FrameLayout.LayoutParams).topMargin = sideTop
+            })
             root.addView(edgeHandle(
-                Gravity.END or Gravity.CENTER_VERTICAL, 22, -1,
+                Gravity.END or Gravity.TOP, 14, -1,
                 horizontal = true, fromLeft = false,
-            ))
+            ).apply {
+                (layoutParams as FrameLayout.LayoutParams).topMargin = sideTop
+            })
             root.addView(edgeHandle(
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, -1, 22,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, -1, 14,
                 horizontal = false, fromLeft = false,
             ))
             root.addView(edgeHandle(
-                Gravity.BOTTOM or Gravity.END, 44, 44,
+                Gravity.BOTTOM or Gravity.END, 36, 36,
                 horizontal = true, fromLeft = false,
             ))
         }
@@ -1611,6 +1731,7 @@ class SessionController(
      * menyesuaikan lebar baru, resize tepi tetap jalan.
      */
     private fun rotateFloating() {
+        if (floatingDragActive || floatingResizeActive) return
         val landscape = floatingContentW > floatingContentH
         val metrics = context.resources.displayMetrics
         val (newContentW, newContentH) =
