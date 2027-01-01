@@ -109,7 +109,9 @@ object ShizukuShell {
             .daemon(false)
             .processNameSuffix("privileged")
             .debuggable(false)
-            .version(5)
+            // Naik tiap AIDL berubah agar proses privileged lama
+            // (tanpa metode baru) diganti Shizuku, bukan dipakai ulang.
+            .version(6)
             .also { args = it }
         try {
             Shizuku.bindUserService(userServiceArgs, connection)
@@ -138,6 +140,33 @@ object ShizukuShell {
                 current.createOverlayDisplay(
                     surface, width, height, dpi, mirrorWidth, mirrorHeight,
                     systemDecors,
+                )
+            } catch (e: Exception) {
+                "error:${e.javaClass.simpleName}: ${e.message}"
+            }
+            onResult(result)
+        }
+    }
+
+    /**
+     * Mode HP Mengambang: VirtualDisplay langsung privileged ke
+     * Surface jendela bentuk HP (tanpa jendela Overlay sistem di
+     * layar utama). Hasil "ok:<id>:<flags>:floating+<strategi>".
+     */
+    fun createFloatingDisplay(
+        surface: Surface, width: Int, height: Int, dpi: Int,
+        systemDecors: Boolean = true,
+        onResult: (String) -> Unit,
+    ) {
+        val current = service
+        if (current == null) {
+            onResult("error:Proses privileged Shizuku belum terhubung.")
+            return
+        }
+        executor.execute {
+            val result = try {
+                current.createFloatingDisplay(
+                    surface, width, height, dpi, systemDecors,
                 )
             } catch (e: Exception) {
                 "error:${e.javaClass.simpleName}: ${e.message}"

@@ -5,7 +5,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Matrix
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -24,6 +26,9 @@ import android.view.Gravity
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PixelCopy
+import android.view.ScaleGestureDetector
+import android.view.ViewOutlineProvider
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -83,6 +88,12 @@ class SessionController(
         fun onOpenSettings() {}
         /** Ganti mode tampilan: host memulai ulang sesi overlay. */
         fun onRestartSession() {}
+        /**
+         * HP mengambang: terapkan geometri jendela overlay (px layar
+         * utama). Dipanggil terkoalesensi per frame saat drag/resize/
+         * cubit dan sekali saat minimize/restore/commit.
+         */
+        fun onFloatingGeometry(x: Int, y: Int, width: Int, height: Int) {}
     }
 
 
@@ -204,9 +215,40 @@ class SessionController(
     private var guardActive = false
     private var guardStatus = "belum disiapkan"
     private var settingsDiagnostic = "belum dibaca"
-    /** Mode tampilan: "blackberry" (default) atau "fullscreen". */
+    /** Mode tampilan: "blackberry" (default), "fullscreen", "floating". */
     private var displayMode = "blackberry"
     private fun isFullscreen(): Boolean = displayMode == "fullscreen"
+    private fun isFloating(): Boolean = displayMode == "floating"
+    /** Keyboard BlackBerry dipakai: mode BlackBerry, atau HP mengambang berkeyboard BlackBerry. */
+    private fun usesBlackBerryKeyboard(): Boolean =
+        displayMode == "blackberry" ||
+            (isFloating() && FloatingSettings.keyboard(prefs) == "blackberry")
+    /** Keyboard Android bawaan normal: Fullscreen, atau HP mengambang berkeyboard normal. */
+    private fun usesNormalKeyboard(): Boolean = !usesBlackBerryKeyboard()
+    private fun modeLabel(): String = when {
+        isFloating() -> "HP Mengambang"
+        isFullscreen() -> "Fullscreen"
+        else -> "BlackBerry"
+    }
+
+    // Geometri jendela HP mengambang (px layar utama, termasuk margin
+    // bayangan). Konten = area SurfaceView di dalam bezel.
+    private var floatingX = 0
+    private var floatingY = 0
+    private var floatingWindowW = 0
+    private var floatingWindowH = 0
+    private var floatingContentW = 0
+    private var floatingContentH = 0
+    private var floatingMinimized = false
+    private var floatingFrameView: View? = null
+    private var floatingPillView: View? = null
+    private var floatingFpsText: TextView? = null
+    private var floatingJankWindow = 0
+    private var floatingGeometryPosted = false
+
+    /** Geometri awal jendela HP mengambang untuk host overlay. */
+    fun floatingGeometry(): IntArray =
+        intArrayOf(floatingX, floatingY, floatingWindowW, floatingWindowH)
     /** FPS UI utama dari Choreographer (jujur: bukan FPS buffer display). */
     private var uiFps = 0
     private var frameCount = 0
@@ -340,15 +382,24 @@ class SessionController(
         // frame VD sesi ini.
         launchedHomeComponent = "-"
         resetTouchPrediction()
-        touchPredictionEnabled = SmoothModeSettings.touchPrediction(prefs)
+        touchPredictionEnabled = SmoothModeSettings.touchPrediction(prefs) || isFloating()
         touchPredictionFrames = SmoothModeSettings.predictionFrames(prefs)
         trackpadHoverEnabled = SmoothModeSettings.trackpadHover(prefs)
         displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
         homeMode = prefs.getString("home_mode", "system") ?: "system"
         selectedPreset = prefs.getInt("selected_preset", 0).coerceIn(presets.indices)
         selectedDpi = prefs.getInt("selected_dpi", 1).coerceIn(dpiOptions.indices)
-        log("Sesi dimulai — mode tampilan: " +
-            (if (isFullscreen()) "Fullscreen" else "BlackBerry") +
+        if (isFloating()) RemoteControl.attach(remoteTarget)
+        log("Sesi dimulai — mode tampilan: " + modeLabel() +
+            (if (isFloating()) {
+                " (${FloatingSettings.size(prefs).summary()}, keyboard " +
+                    FloatingSettings.keyboard(prefs) + ", home " + homeMode +
+                    ", FPS overlay " +
+                    (if (FloatingSettings.fpsOverlay(prefs)) "aktif" else "mati") +
+                    ", remote internal siap tanpa server)"
+            } else {
+                ""
+            }) +
             ", resolusi terpilih: ${resolutionLabel()}" +
             ", prediksi sentuh: " +
             (if (touchPredictionEnabled) {
@@ -381,14 +432,26 @@ class SessionController(
     fun exitSession() {
         val wasActive = displayId >= 0
         stopVirtualDisplay()
-        handler.postDelayed({ host.onExitSession() }, if (wasActive) 1100 else 0)
+        // HP mengambang menutup task aplikasi dulu sebelum display
+        // dicabut; jendela overlay jangan pergi sebelum itu selesai.
+        val delay = when {
+            !wasActive -> 0L
+            isFloating() -> 1900L
+            else -> 1100L
+        }
+        handler.postDelayed({ host.onExitSession() }, delay)
     }
 
     /** Pengaturan satu sumber di MainActivity: akhiri sesi, host membuka layar Pengaturan. */
     private fun openSettings() {
         val wasActive = displayId >= 0
         stopVirtualDisplay()
-        handler.postDelayed({ host.onOpenSettings() }, if (wasActive) 1100 else 0)
+        val delay = when {
+            !wasActive -> 0L
+            isFloating() -> 1900L
+            else -> 1100L
+        }
+        handler.postDelayed({ host.onOpenSettings() }, delay)
     }
 
     /**
@@ -469,6 +532,7 @@ class SessionController(
             if (lastFrameTimeNanos != 0L) {
                 val deltaMs = (frameTimeNanos - lastFrameTimeNanos) / 1_000_000L
                 PerfStats.recordFrame(deltaMs)
+                if (deltaMs > 34L) floatingJankWindow++
                 // Momen nyendat dari sisi kita: frame UI >50ms dicatat
                 // dengan timestamp sesi (maks 10 baris, jeda 1 detik)
                 // agar bisa dicocokkan dengan rasa nyendat pengguna.
@@ -499,9 +563,20 @@ class SessionController(
             if (now - frameWindowStart >= 1000L) {
                 uiFps = (frameCount * 1000L / (now - frameWindowStart)).toInt()
                 PerfStats.uiFps = uiFps
+                if (isFloating() && FloatingSettings.fpsOverlay(prefs)) {
+                    floatingFpsText?.text = "$uiFps fps · j$floatingJankWindow"
+                }
+                floatingJankWindow = 0
                 frameCount = 0
                 frameWindowStart = 0L
                 lastFrameTimeNanos = 0L
+                if (isFloating() && FloatingSettings.fpsOverlay(prefs)) {
+                    // Overlay FPS di frame butuh angka segar tiap detik;
+                    // callback hanya menghitung (tanpa alokasi/string
+                    // selain label 1x/detik), panel maks 60Hz.
+                    Choreographer.getInstance().postFrameCallback(this)
+                    return
+                }
                 // Tidur 9 detik: sampling sendiri tidak boleh jadi
                 // sumber nyendat berkala selama sesi (audit v2.9.7:
                 // callback vsync 1 dari 10 detik cukup untuk FPS/
@@ -535,7 +610,7 @@ class SessionController(
 
     private fun hideSystemIme() {
         // Mode Fullscreen: keyboard Android bawaan berjalan normal.
-        if (isFullscreen()) return
+        if (usesNormalKeyboard()) return
         // Dipanggil per ketikan: jangan query Settings.Secure tiap
         // tombol. Bila IME kita terverifikasi aktif, tidak ada yang
         // perlu disembunyikan; penjaga IME memperbarui cache ini.
@@ -568,6 +643,7 @@ class SessionController(
             // Display listener mungkin belum terdaftar.
         }
         onHostPause()
+        RemoteControl.detach(remoteTarget)
         stopVirtualDisplay(silent = true)
         if (activeController === this) activeController = null
     }
@@ -608,7 +684,11 @@ class SessionController(
 
     fun buildUi(): View {
         displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
-        val root = if (isFullscreen()) buildFullscreenUi() else buildBlackBerryUi()
+        val root = when {
+            isFloating() -> buildFloatingUi()
+            isFullscreen() -> buildFullscreenUi()
+            else -> buildBlackBerryUi()
+        }
         // View.isHardwareAccelerated HANYA valid saat view ter-attach
         // ke jendela (mAttachInfo); view lepas selalu false. Status
         // lama dibaca setelah overlay dihapus sehingga selalu
@@ -793,6 +873,561 @@ class SessionController(
         }
         rootView = root
         return root
+    }
+
+    // ------------------------------------------------- HP Mengambang
+
+    private val floatingMarginDp = 8
+    private val floatingBezelDp = 5
+    private val floatingHeaderDp = 42
+    private val floatingNavDp = 40
+    private val floatingKeyboardDp = 168
+
+    private fun floatingChromeHeightPx(): Int = dp(
+        floatingMarginDp * 2 + floatingBezelDp * 2 + floatingHeaderDp +
+            floatingNavDp +
+            if (usesBlackBerryKeyboard()) floatingKeyboardDp else 0,
+    )
+
+    private fun floatingChromeWidthPx(): Int =
+        dp(floatingMarginDp * 2 + floatingBezelDp * 2)
+
+    /**
+     * Hitung ukuran konten awal: persis ukuran VD preset (buffer 1:1
+     * ukuran tampil), diperkecil proporsional hanya bila jendela
+     * tidak muat tinggi/lebar layar utama (mis. keyboard BlackBerry).
+     */
+    private fun floatingInitialContent(): Pair<Int, Int> {
+        val size = FloatingSettings.size(prefs)
+        val metrics = context.resources.displayMetrics
+        val maxContentW = metrics.widthPixels - floatingChromeWidthPx() - dp(8)
+        val maxContentH = metrics.heightPixels - floatingChromeHeightPx() - dp(24)
+        var w = size.vdWidth.coerceAtMost(maxContentW)
+        var h = (w.toFloat() * size.vdHeight / size.vdWidth).roundToInt()
+        if (h > maxContentH) {
+            h = maxContentH
+            w = (h.toFloat() * size.vdWidth / size.vdHeight).roundToInt()
+        }
+        return w.coerceAtLeast(dp(150)) to h.coerceAtLeast(dp(300))
+    }
+
+    private fun applyFloatingWindowSize() {
+        floatingWindowW = floatingContentW + floatingChromeWidthPx()
+        floatingWindowH = floatingContentH + floatingChromeHeightPx()
+        val metrics = context.resources.displayMetrics
+        val clampW = if (floatingMinimized) dp(212) else floatingWindowW
+        floatingX = floatingX.coerceIn(
+            -clampW + dp(72),
+            (metrics.widthPixels - dp(72)).coerceAtLeast(0),
+        )
+        floatingY = floatingY.coerceIn(
+            0, (metrics.heightPixels - dp(56)).coerceAtLeast(0),
+        )
+    }
+
+    /** Terapkan geometri ke host, terkoalesensi ke frame berikutnya. */
+    private fun scheduleFloatingGeometry() {
+        if (floatingGeometryPosted) return
+        floatingGeometryPosted = true
+        Choreographer.getInstance().postFrameCallback {
+            floatingGeometryPosted = false
+            if (floatingMinimized) {
+                host.onFloatingGeometry(
+                    floatingX, floatingY, dp(212), dp(64),
+                )
+            } else {
+                host.onFloatingGeometry(
+                    floatingX, floatingY, floatingWindowW, floatingWindowH,
+                )
+            }
+        }
+    }
+
+    /**
+     * Ubah lebar konten (resize sudut/cubit), rasio portrait VD
+     * dipertahankan. Selama drag buffer SurfaceView tetap ukuran
+     * lama dan SurfaceFlinger menskala (transform GPU, mulus);
+     * saat commit buffer dibuat persis ukuran tampil baru (1:1)
+     * dan surface diikat ulang ke display mengambang.
+     */
+    private fun setFloatingContentWidth(newWidthPx: Int, commit: Boolean) {
+        val size = FloatingSettings.size(prefs)
+        val metrics = context.resources.displayMetrics
+        val maxByWidth = metrics.widthPixels - floatingChromeWidthPx() - dp(4)
+        val maxByHeight = ((metrics.heightPixels - floatingChromeHeightPx() -
+            dp(8)).toFloat() * size.vdWidth / size.vdHeight).roundToInt()
+        val w = newWidthPx.coerceIn(
+            dp(150), minOf(maxByWidth, maxByHeight).coerceAtLeast(dp(150)),
+        )
+        val h = (w.toFloat() * size.vdHeight / size.vdWidth).roundToInt()
+        if (w == floatingContentW && h == floatingContentH && !commit) return
+        floatingContentW = w
+        floatingContentH = h
+        applyFloatingWindowSize()
+        floatingFrameView?.layoutParams = FrameLayout.LayoutParams(
+            floatingWindowW - dp(floatingMarginDp * 2),
+            floatingWindowH - dp(floatingMarginDp * 2),
+        )
+        scheduleFloatingGeometry()
+        if (commit) {
+            FloatingSettings.savePosition(prefs, floatingX, floatingY)
+            if (::surfaceView.isInitialized) {
+                surfaceView.holder.setFixedSize(floatingContentW, floatingContentH)
+                mirrorWidth = floatingContentW
+                mirrorHeight = floatingContentH
+                hostSurface?.let { ShizukuShell.setDisplaySurface(it) }
+            }
+            log(
+                "HP mengambang resize: konten ${floatingContentW}×" +
+                    "$floatingContentH px, buffer SurfaceView 1:1 ukuran tampil.",
+            )
+        }
+    }
+
+    private fun setFloatingMinimized(minimized: Boolean) {
+        if (floatingMinimized == minimized) return
+        floatingMinimized = minimized
+        val frame = floatingFrameView
+        val pill = floatingPillView
+        if (minimized) {
+            // Frame TIDAK di-GONE-kan: SurfaceView harus tetap hidup
+            // agar display mengambang tidak dilepas. Ia menyusut
+            // transform GPU + transparan di dalam jendela pill kecil.
+            frame?.animate()?.alpha(0f)?.scaleX(0.05f)?.scaleY(0.05f)
+                ?.setDuration(160)?.start()
+            pill?.visibility = View.VISIBLE
+            pill?.alpha = 0f
+            pill?.animate()?.alpha(1f)?.setDuration(160)?.start()
+            log("HP mengambang diminimalkan jadi pill (display tetap hidup).")
+        } else {
+            pill?.visibility = View.GONE
+            frame?.animate()?.alpha(1f)?.scaleX(1f)?.scaleY(1f)
+                ?.setDuration(180)?.start()
+            log("HP mengambang dipulihkan dari pill.")
+        }
+        scheduleFloatingGeometry()
+    }
+
+    private fun floatingHeaderButton(
+        label: String,
+        color: Int = C.text,
+        description: String,
+        onClick: () -> Unit,
+    ): TextView = text(label, 15f, color, bold = true).apply {
+        gravity = Gravity.CENTER
+        isClickable = true
+        isFocusable = true
+        contentDescription = description
+        layoutParams = LinearLayout.LayoutParams(dp(38), dp(floatingHeaderDp))
+        setOnClickListener { onClick() }
+    }
+
+    /**
+     * Mode HP Mengambang: jendela overlay hanya sebesar frame bentuk
+     * HP (membulat, bezel tipis, punch-hole, bayangan) melayang di
+     * atas layar utama. Geser dari header, resize drag sudut kanan
+     * bawah atau cubit header, minimize jadi pill, STOP darurat dan
+     * tutup selalu terlihat di header maupun pill. Di dalamnya
+     * virtual display portrait + home pilihan pengguna; sentuhan
+     * langsung akurat, keyboard sesuai setelan HP mengambang.
+     */
+    private fun buildFloatingUi(): View {
+        val (contentW, contentH) = floatingInitialContent()
+        floatingContentW = contentW
+        floatingContentH = contentH
+        val metrics = context.resources.displayMetrics
+        applyFloatingWindowSize()
+        val (savedX, savedY) = FloatingSettings.savedPosition(prefs)
+        floatingX = if (savedX >= 0) {
+            savedX
+        } else {
+            (metrics.widthPixels - floatingWindowW - dp(10)).coerceAtLeast(0)
+        }
+        floatingY = if (savedY >= 0) savedY else dp(36)
+        applyFloatingWindowSize()
+        floatingMinimized = false
+
+        val root = FrameLayout(context).apply {
+            setPadding(
+                dp(floatingMarginDp), dp(floatingMarginDp),
+                dp(floatingMarginDp), dp(floatingMarginDp),
+            )
+        }
+        val frame = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#101216"), 30, C.outline)
+            setPadding(
+                dp(floatingBezelDp), dp(floatingBezelDp),
+                dp(floatingBezelDp), dp(floatingBezelDp),
+            )
+            elevation = dp(14).toFloat()
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(
+                        0, 0, view.width, view.height, dp(30).toFloat(),
+                    )
+                }
+            }
+            clipToOutline = true
+            layoutParams = FrameLayout.LayoutParams(
+                floatingWindowW - dp(floatingMarginDp * 2),
+                floatingWindowH - dp(floatingMarginDp * 2),
+            )
+            pivotX = 0f
+            pivotY = 0f
+        }
+        floatingFrameView = frame
+
+        // Header = pegangan geser/cubit. Tombol anak mengonsumsi
+        // sentuhnya sendiri, area lain header menggeser jendela.
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), 0, dp(2), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(floatingHeaderDp),
+            )
+            contentDescription =
+                "Pegangan HP mengambang: geser untuk memindah, cubit untuk mengubah ukuran"
+        }
+        header.addView(text("HP", 13f, C.red, bold = true))
+        floatingFpsText = text(
+            if (FloatingSettings.fpsOverlay(prefs)) "– fps" else "",
+            11f, C.textDim, bold = true,
+        ).apply {
+            visibility = if (FloatingSettings.fpsOverlay(prefs)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            contentDescription =
+                "FPS frame UI dan jank per detik, panel maksimum 60Hz"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(8) }
+        }
+        header.addView(floatingFpsText)
+        header.addView(View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+        header.addView(floatingHeaderButton(
+            "–", description = "Minimize HP mengambang jadi pill",
+        ) { setFloatingMinimized(true) })
+        header.addView(text("STOP", 12f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            background = rounded(C.red, 999)
+            contentDescription = "STOP darurat HP mengambang"
+            layoutParams = LinearLayout.LayoutParams(dp(54), dp(30)).apply {
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            }
+            setOnClickListener {
+                log("STOP darurat dari header HP mengambang.")
+                exitSession()
+            }
+        })
+        header.addView(floatingHeaderButton(
+            "✕", color = C.red, description = "Tutup HP mengambang",
+        ) { exitSession() })
+        attachFloatingDrag(header)
+        frame.addView(header)
+
+        // Area layar HP: SurfaceView + chrome/banner + bezel overlay.
+        val screenWrap = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            )
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(
+                        0, 0, view.width, view.height, dp(24).toFloat(),
+                    )
+                }
+            }
+            clipToOutline = true
+            setBackgroundColor(C.black)
+        }
+        val top = buildTopFrame(withCursor = false)
+        top.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        screenWrap.addView(top)
+        screenWrap.addView(FloatingFrameOverlayView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            isClickable = false
+            isFocusable = false
+        })
+        // Pegangan resize sudut kanan bawah, di atas bezel.
+        val resizeHandle = View(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                dp(42), dp(42), Gravity.BOTTOM or Gravity.END,
+            )
+            contentDescription =
+                "Ubah ukuran HP mengambang: seret sudut kanan bawah"
+            isClickable = true
+        }
+        attachFloatingResize(resizeHandle)
+        screenWrap.addView(resizeHandle)
+        frame.addView(screenWrap)
+
+        // Navigasi ringkas di dalam frame.
+        val nav = LinearLayout(context).apply {
+            navBarRef = this
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#101216"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(floatingNavDp),
+            )
+        }
+        fun navButton(label: String, description: String, onClick: () -> Unit) {
+            nav.addView(text(label, 16f, C.text, bold = true).apply {
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                contentDescription = description
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f,
+                )
+                setOnClickListener { onClick() }
+            })
+        }
+        navButton("‹", "Back") { sendKeyEvent(4, "Back") }
+        navButton("○", "Home") { goHome(openDrawer = false) }
+        navButton("▢", "Recents") { sendKeyEvent(187, "Recents") }
+        nav.addView(text("Aplikasi", 12.5f, C.text, bold = true).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Aplikasi di HP mengambang"
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.4f,
+            )
+            setOnClickListener { goHome(openDrawer = true) }
+        })
+        navButton("⚙", "Pengaturan") { openSettings() }
+        frame.addView(nav)
+
+        if (usesBlackBerryKeyboard()) {
+            val keyboard = KeyboardView(context).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(floatingKeyboardDp),
+                )
+                listener = keyboardListener
+                addOnLayoutChangeListener { _, _, topPx, _, bottom, _, _, _, _ ->
+                    if (bottom - topPx > 0) ImeBridge.panelHeightPx = bottom - topPx
+                }
+            }
+            keyboardViewRef = keyboard
+            frame.addView(keyboard)
+        } else {
+            keyboardViewRef = null
+        }
+        root.addView(frame)
+
+        // Pill minimize: STOP + tutup tetap terlihat, ketuk badan
+        // pill memulihkan, seret memindah pill.
+        val pill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.parseColor("#16181C"), 999, C.outline)
+            elevation = dp(12).toFloat()
+            setPadding(dp(14), 0, dp(6), 0)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(196), dp(48))
+            contentDescription = "HP mengambang diminimalkan, ketuk untuk membuka"
+        }
+        pill.addView(text("HP ●", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        pill.addView(text("STOP", 12f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            background = rounded(C.red, 999)
+            contentDescription = "STOP darurat HP mengambang"
+            layoutParams = LinearLayout.LayoutParams(dp(54), dp(32))
+            setOnClickListener {
+                log("STOP darurat dari pill HP mengambang.")
+                exitSession()
+            }
+        })
+        pill.addView(text("✕", 15f, C.red, bold = true).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            contentDescription = "Tutup HP mengambang"
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(48))
+            setOnClickListener { exitSession() }
+        })
+        attachFloatingPillDrag(pill)
+        floatingPillView = pill
+        root.addView(pill)
+
+        // Muncul dengan transform GPU ringan.
+        frame.alpha = 0f
+        frame.scaleX = 0.94f
+        frame.scaleY = 0.94f
+        frame.post {
+            frame.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(180).start()
+        }
+        rootView = root
+        log(
+            "Jendela HP mengambang ${floatingWindowW}×$floatingWindowH px " +
+                "di ($floatingX,$floatingY), konten " +
+                "${floatingContentW}×$floatingContentH px " +
+                "(${FloatingSettings.size(prefs).summary()}).",
+        )
+        return root
+    }
+
+    /** Geser jendela dari header (1 jari) + cubit ubah ukuran (2 jari). */
+    private fun attachFloatingDrag(header: View) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var startContentW = 0
+        var scaling = false
+        val scaleDetector = ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    scaling = true
+                    startContentW = floatingContentW
+                    return true
+                }
+
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    setFloatingContentWidth(
+                        (floatingContentW * detector.scaleFactor).roundToInt(),
+                        commit = false,
+                    )
+                    return true
+                }
+
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    scaling = false
+                    setFloatingContentWidth(floatingContentW, commit = true)
+                }
+            },
+        )
+        header.setOnTouchListener { view, event ->
+            scaleDetector.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = floatingX
+                    startY = floatingY
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!scaling && event.pointerCount == 1) {
+                        floatingX = startX + (event.rawX - downRawX).roundToInt()
+                        floatingY = startY + (event.rawY - downRawY).roundToInt()
+                        applyFloatingWindowSize()
+                        scheduleFloatingGeometry()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                    if (!scaling) {
+                        FloatingSettings.savePosition(prefs, floatingX, floatingY)
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
+    }
+
+    /** Resize drag sudut kanan bawah frame HP. */
+    private fun attachFloatingResize(handle: View) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startContentW = 0
+        handle.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startContentW = floatingContentW
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    // Gerakan diagonal dirata-rata ke perubahan lebar
+                    // agar rasio portrait tetap dan rasa drag natural.
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    val size = FloatingSettings.size(prefs)
+                    val widthFromDy = dy * size.vdWidth / size.vdHeight
+                    setFloatingContentWidth(
+                        startContentW + ((dx + widthFromDy) / 2f).roundToInt(),
+                        commit = false,
+                    )
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                    setFloatingContentWidth(floatingContentW, commit = true)
+                    true
+                }
+                else -> true
+            }
+        }
+    }
+
+    /** Pill: ketuk memulihkan, seret memindah. */
+    private fun attachFloatingPillDrag(pill: View) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        pill.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = floatingX
+                    startY = floatingY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (hypot(dx, dy) > dp(8)) moved = true
+                    if (moved) {
+                        floatingX = startX + dx.roundToInt()
+                        floatingY = startY + dy.roundToInt()
+                        applyFloatingWindowSize()
+                        scheduleFloatingGeometry()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        setFloatingMinimized(false)
+                    } else {
+                        FloatingSettings.savePosition(prefs, floatingX, floatingY)
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
     }
 
     /** Ganti mode tampilan dari bar navigasi overlay (sesi dimulai ulang). */
@@ -1039,7 +1674,7 @@ class SessionController(
         val overlay = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(C.black)
-            setPadding(dp(26), dp(28), dp(26), dp(24))
+            if (isFloating()) setPadding(dp(16), dp(18), dp(16), dp(16)) else setPadding(dp(26), dp(28), dp(26), dp(24))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
             )
@@ -1048,7 +1683,7 @@ class SessionController(
         overlay.addView(text(
             SimpleDateFormat("EEEE", locale).format(now)
                 .replaceFirstChar { it.uppercase(locale) },
-            42f, C.text, bold = true,
+            if (isFloating()) 27f else 42f, C.text, bold = true,
         ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1084,7 +1719,10 @@ class SessionController(
         overlay.addView(text(
             "1. Nyalakan Shizuku via Wireless debugging\n" +
                 "2. Beri izin Shizuku ke aplikasi ini\n" +
-                if (isFullscreen()) {
+                if (isFloating()) {
+                "3. HP mengambang hidup di jendela ini; layar utama di " +
+                    "luarnya tetap bisa kamu pakai, STOP merah untuk berhenti"
+            } else if (isFullscreen()) {
                 "3. Layar virtual hidup sepenuh layar; keyboard Android " +
                     "bawaanmu berjalan normal"
             } else {
@@ -1099,19 +1737,39 @@ class SessionController(
             ).apply { topMargin = dp(20) }
         })
         val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
+            // Jendela HP mengambang sempit: tombol ditumpuk vertikal.
+            orientation = if (isFloating()) {
+                LinearLayout.VERTICAL
+            } else {
+                LinearLayout.HORIZONTAL
+            }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(26) }
+            ).apply { topMargin = if (isFloating()) dp(16) else dp(26) }
         }
-        row.addView(pillButton("Buat Layar Virtual", primary = true) {
+        row.addView(pillButton(
+            if (isFloating()) "Buat HP Mengambang" else "Buat Layar Virtual",
+            primary = true,
+        ) {
             autoLaunchHome = true
             startVirtualDisplay()
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(6) }
+            layoutParams = if (isFloating()) {
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(50),
+                )
+            } else {
+                LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(6) }
+            }
         })
         row.addView(pillButton("Pengaturan") { openSettings() }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginStart = dp(6) }
+            layoutParams = if (isFloating()) {
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(50),
+                ).apply { topMargin = dp(8) }
+            } else {
+                LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginStart = dp(6) }
+            }
         })
         overlay.addView(row)
         overlay.addView(View(context).apply {
@@ -1120,7 +1778,11 @@ class SessionController(
             )
         })
         overlay.addView(text(
-            if (isFullscreen()) {
+            if (isFloating()) {
+                "Mode HP Mengambang: geser header untuk memindah, " +
+                    "seret sudut kanan bawah/cubit untuk mengubah ukuran, " +
+                    "– untuk minimize jadi pill."
+            } else if (isFullscreen()) {
                 "Mode Fullscreen: tanpa keyboard BlackBerry; ganti mode " +
                     "di Pengaturan atau tombol BB di bar bawah."
             } else {
@@ -1288,6 +1950,15 @@ class SessionController(
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
             hostSurface = holder.surface
             voteHostFrameRate(holder.surface)
+            if (isFloating()) {
+                // Buffer mengikuti ukuran tampil jendela (1:1 sesudah
+                // resize commit): ikat ulang surface yang sama, display
+                // mengambang TIDAK dibuat ulang dan task tidak pindah.
+                mirrorWidth = w
+                mirrorHeight = h
+                if (displayId >= 0) ShizukuShell.setDisplaySurface(holder.surface)
+                return
+            }
             if (displayId >= 0 && (w != currentWidth || h != currentHeight) &&
                 presets[selectedPreset].auto
             ) {
@@ -1384,6 +2055,10 @@ class SessionController(
      * ([ResolutionSettings], sudah tervalidasi saat disimpan).
      */
     private fun effectiveResolution(): Pair<Int, Int> {
+        if (isFloating()) {
+            val size = FloatingSettings.size(prefs)
+            return size.vdWidth to size.vdHeight
+        }
         val preset = presets[selectedPreset]
         if (preset.custom) {
             val custom = ResolutionSettings.read(prefs)
@@ -1419,6 +2094,7 @@ class SessionController(
      * tetap sama, preset lain chip DPI.
      */
     private fun effectiveDpi(): Int = when {
+        isFloating() -> FloatingSettings.size(prefs).dpi
         presets[selectedPreset].custom -> ResolutionSettings.read(prefs).dpi
         presets[selectedPreset].smoothPercent ==
             SmoothModeSettings.EXTREME_SCALE_PERCENT ->
@@ -1430,6 +2106,9 @@ class SessionController(
 
     /** Label resolusi terpilih untuk diagnostik/log, mis. "Custom 1440 × 810 @ 280 dpi". */
     private fun resolutionLabel(): String {
+        if (isFloating()) {
+            return "HP Mengambang " + FloatingSettings.size(prefs).summary()
+        }
         val preset = presets[selectedPreset]
         val (w, h) = effectiveResolution()
         return if (preset.custom) {
@@ -1464,7 +2143,7 @@ class SessionController(
         val hostW = if (::topFrame.isInitialized) topFrame.width else 0
         val hostH = if (::topFrame.isInitialized) topFrame.height else 0
         if (hostW <= 0 || hostH <= 0) return ContentRect(0f, 0f, 720f, 1042f)
-        if (presets[selectedPreset].auto) {
+        if (isFloating() || presets[selectedPreset].auto) {
             return ContentRect(0f, 0f, hostW.toFloat(), hostH.toFloat())
         }
         val (vdW, vdH) = if (displayId >= 0) {
@@ -1494,7 +2173,7 @@ class SessionController(
         if (topFrame.width <= 0 || topFrame.height <= 0) return
         val params = surfaceView.layoutParams as? FrameLayout.LayoutParams
             ?: return
-        if (presets[selectedPreset].auto) {
+        if (isFloating() || presets[selectedPreset].auto) {
             if (params.width != ViewGroup.LayoutParams.MATCH_PARENT ||
                 params.height != ViewGroup.LayoutParams.MATCH_PARENT
             ) {
@@ -1702,15 +2381,28 @@ class SessionController(
         // frame (lebih mulus, sedikit lebih buram, upscale sekali ke
         // SurfaceView). Koordinat VD tidak berubah, input tetap akurat.
         // Sesuai layar selalu 100% (1:1).
-        renderScalePercent = RenderScaleSettings.effectivePercent(
-            prefs,
-            presets[selectedPreset].auto ||
-                presets[selectedPreset].smoothPercent > 0,
-        )
-        mirrorWidth = (rect.width * renderScalePercent / 100f)
-            .roundToInt().coerceAtLeast(1)
-        mirrorHeight = (rect.height * renderScalePercent / 100f)
-            .roundToInt().coerceAtLeast(1)
+        renderScalePercent = if (isFloating()) {
+            // HP mengambang: buffer persis ukuran tampil jendela (1:1).
+            100
+        } else {
+            RenderScaleSettings.effectivePercent(
+                prefs,
+                presets[selectedPreset].auto ||
+                    presets[selectedPreset].smoothPercent > 0,
+            )
+        }
+        mirrorWidth = if (isFloating()) {
+            floatingContentW.coerceAtLeast(1)
+        } else {
+            (rect.width * renderScalePercent / 100f)
+                .roundToInt().coerceAtLeast(1)
+        }
+        mirrorHeight = if (isFloating()) {
+            floatingContentH.coerceAtLeast(1)
+        } else {
+            (rect.height * renderScalePercent / 100f)
+                .roundToInt().coerceAtLeast(1)
+        }
         surfaceView.holder.setFixedSize(mirrorWidth, mirrorHeight)
         // Ingat konfigurasi terakhir agar baris GPU/Jalur gambar tetap
         // tampil di Pengaturan walau sesi sudah mati.
@@ -1724,7 +2416,12 @@ class SessionController(
             .putInt("last_host_height", rect.height.roundToInt())
             .apply()
         log(
-            "Membuat overlay display ala Dextop ($width\u00d7$height @ $dpi dpi, " +
+            (if (isFloating()) {
+                "Membuat HP mengambang VirtualDisplay langsung privileged " +
+                    "(tanpa jendela Overlay sistem di layar utama) "
+            } else {
+                "Membuat overlay display ala Dextop "
+            }) + "($width\u00d7$height @ $dpi dpi, " +
                 "buffer mirror ${mirrorWidth}\u00d7$mirrorHeight " +
                 "skala render $renderScalePercent%, " +
                 "area tampil ${rect.width.roundToInt()}\u00d7" +
@@ -1741,13 +2438,21 @@ class SessionController(
         // Desktop Windows ala Deskwizer: display tanpa system
         // decorations agar caption WMShell tidak dobel title bar kita.
         val systemDecors = homeMode != "windows"
-        ShizukuShell.createOverlayDisplay(
-            host, width, height, dpi, mirrorWidth, mirrorHeight, systemDecors,
-        ) { result ->
+        val onResult: (String) -> Unit = { result ->
             handler.post {
                 if (result.startsWith("ok:")) overlayError = null
                 handlePrivilegedResult(gen, result, width, height, dpi)
             }
+        }
+        if (isFloating()) {
+            ShizukuShell.createFloatingDisplay(
+                host, width, height, dpi, systemDecors, onResult,
+            )
+        } else {
+            ShizukuShell.createOverlayDisplay(
+                host, width, height, dpi, mirrorWidth, mirrorHeight,
+                systemDecors, onResult,
+            )
         }
     }
 
@@ -1768,7 +2473,8 @@ class SessionController(
             decoratedTrustedDisplay =
                 displayStrategy.contains("decorated") &&
                     displayStrategy.contains("trusted")
-            nodecorsDisplay = displayStrategy.contains("nodecors")
+            nodecorsDisplay = displayStrategy.contains("nodecors") ||
+                (isFloating() && homeMode == "windows")
             currentWidth = width
             currentHeight = height
             if (isOverlayStrategy()) prefs.edit().putBoolean("overlay_display_active", true).apply()
@@ -1855,11 +2561,11 @@ class SessionController(
         pendingOpenDrawer = false
         val shouldLaunch = autoLaunchHome
         autoLaunchHome = false
-        if (isFullscreen()) {
-            // Mode Fullscreen: keyboard Android bawaan normal — IME tidak
-            // diganti dan tidak ditekan sama sekali.
-            imeStatus = "mode Fullscreen: keyboard bawaan normal, IME tidak diganti"
-            log("Mode Fullscreen: IME bawaan dibiarkan normal.")
+        if (usesNormalKeyboard()) {
+            // Keyboard normal (Fullscreen / HP mengambang normal):
+            // IME tidak diganti dan tidak ditekan sama sekali.
+            imeStatus = "mode ${modeLabel()}: keyboard bawaan normal, IME tidak diganti"
+            log("Mode ${modeLabel()}: IME bawaan dibiarkan normal.")
         } else {
             // Mode BlackBerry: selama VD aktif IME BlackBerry jadi aktif
             // sementara agar keyboard Android tidak muncul.
@@ -1984,7 +2690,7 @@ class SessionController(
         // mana pun menyalakannya, dan ia tetap jalan walau pengguna
         // mengubah toggle lain (hover/prediksi/skala) sesudahnya.
         // Mati hanya bila pengguna sendiri mematikan toggle ini.
-        if (!SmoothModeSettings.fastAnimation(prefs)) {
+        if (!SmoothModeSettings.fastAnimation(prefs) && !isFloating()) {
             animScaleStatus =
                 "tidak dipakai (toggle Animasi cepat mati di Pengaturan)"
             log("Animasi cepat: toggle mati, skala animasi tidak diubah.")
@@ -2300,19 +3006,66 @@ class SessionController(
         if (!silent && displayId >= 0 && ShizukuShell.isReady() && !stoppingDisplay) {
             // Jangan lepas display selagi task bertransisi: kembali ke
             // secondary home dulu, jeda, baru lepas + pulihkan guard.
+            // HP mengambang: task aplikasi ditutup eksplisit dulu
+            // (bukan home kita/SystemUI) agar tidak ada task freeform
+            // menempel saat display dicabut (bug WMShell ROM).
             stoppingDisplay = true
-            goHome(openDrawer = false)
-            restoreImeAfterStop()
-            handler.postDelayed({
-                stoppingDisplay = false
-                releaseDisplayOnly()
-                handler.postDelayed({ restoreGuardAfterStop() }, 350)
-                if (wasRunning) {
-                    log("Layar virtual dihentikan.")
-                    logSessionPerfOnce()
+            val targetDisplay = displayId
+            fun proceedStop() {
+                goHome(openDrawer = false)
+                restoreImeAfterStop()
+                handler.postDelayed({
+                    stoppingDisplay = false
+                    releaseDisplayOnly()
+                    handler.postDelayed({ restoreGuardAfterStop() }, 350)
+                    if (wasRunning) {
+                        log("Layar virtual dihentikan.")
+                        logSessionPerfOnce()
+                    }
+                    refreshInfo()
+                }, 900)
+            }
+            if (isFloating()) {
+                ShizukuShell.listWindows(targetDisplay) { result ->
+                    handler.post {
+                        var closed = 0
+                        // Home (Taskbar/MIUI/desktop kita) tidak
+                        // ditutup: ia difokuskan sesudah ini, dan
+                        // membunuh task home bisa mengganggu launcher
+                        // layar utama bila paketnya sama.
+                        val homePkgs = (systemHomeCandidates.map {
+                            it.packageName
+                        } + listOfNotNull(
+                            HomeChoiceSettings.choice(prefs)?.packageName,
+                            launchedHomeComponent.substringBefore('/')
+                                .takeIf { it.contains('.') },
+                        )).toSet()
+                        if (!result.startsWith("error:")) {
+                            result.lines().forEach { line ->
+                                val parts = line.split('|')
+                                val taskId = parts.getOrNull(0)?.toIntOrNull()
+                                val pkg = parts.getOrNull(1).orEmpty()
+                                if (taskId != null &&
+                                    pkg != context.packageName &&
+                                    pkg != "com.android.systemui" &&
+                                    pkg !in homePkgs &&
+                                    pkg.isNotEmpty()
+                                ) {
+                                    ShizukuShell.removeTask(taskId)
+                                    closed++
+                                }
+                            }
+                        }
+                        log(
+                            "HP mengambang berhenti: $closed task aplikasi " +
+                                "ditutup sebelum display dicabut.",
+                        )
+                        handler.postDelayed({ proceedStop() }, 350)
+                    }
                 }
-                refreshInfo()
-            }, 900)
+            } else {
+                proceedStop()
+            }
             refreshInfo()
             return
         }
@@ -2332,7 +3085,7 @@ class SessionController(
             setupOverlay.visibility = if (alive) View.GONE else View.VISIBLE
         }
         cursorView?.let { cursor ->
-            cursor.cursorVisible = alive && !isFullscreen()
+            cursor.cursorVisible = alive && displayMode == "blackberry"
             if (alive) ensureCursor()
         }
         val (width, height) = if (alive) currentWidth to currentHeight else effectiveResolution()
@@ -2359,8 +3112,29 @@ class SessionController(
                 "Strategi display: $displayStrategy (flags=$displayFlags)\n" +
                 "Decorated+trusted ala sistem: " +
                 "${if (decoratedTrustedDisplay) "YA" else "tidak (jalur guard)"}\n" +
-                "Mode tampilan: " +
-                "${if (isFullscreen()) "Fullscreen (keyboard bawaan normal)" else "BlackBerry (keyboard Android ditekan)"}\n" +
+                "Mode tampilan: " + modeLabel() +
+                (if (usesNormalKeyboard()) {
+                    " (keyboard bawaan normal)"
+                } else {
+                    " (keyboard Android ditekan)"
+                }) + "\n" +
+                (if (isFloating()) {
+                    "Jendela HP mengambang: ${floatingWindowW}×" +
+                        "$floatingWindowH px di ($floatingX,$floatingY), " +
+                        "konten ${floatingContentW}×$floatingContentH px, " +
+                        "buffer 1:1 ukuran tampil, " +
+                        (if (floatingMinimized) "diminimalkan (pill), " else "") +
+                        "FPS overlay " +
+                        (if (FloatingSettings.fpsOverlay(prefs)) "aktif" else "mati") +
+                        ", remote internal " +
+                        (if (RemoteControl.isAttached) {
+                            "siap (tanpa server, tanpa shell bebas)"
+                        } else {
+                            "tidak terpasang"
+                        }) + "\n"
+                } else {
+                    ""
+                }) +
                 "Resolusi terpilih: ${resolutionLabel()}\n" +
                 "Resolusi VD aktual: $width \u00d7 $height" +
                 (when {
@@ -3264,7 +4038,7 @@ class SessionController(
         override fun run() {
             if (!imeGuardRunning) return
             var intervalMs = 5000L
-            if (!isFullscreen() && displayId >= 0 && ShizukuShell.isReady()) {
+            if (usesBlackBerryKeyboard() && displayId >= 0 && ShizukuShell.isReady()) {
                 if (currentDefaultIme() == ourImeComponent()) {
                     // IME kita terverifikasi aktif: polling dilonggarkan
                     // ke 5 detik (audit nyendat v2.9.7; query Settings
@@ -3296,7 +4070,7 @@ class SessionController(
     }
 
     private fun startImeGuard() {
-        if (imeGuardRunning || isFullscreen()) return
+        if (imeGuardRunning || usesNormalKeyboard()) return
         imeGuardRunning = true
         imeHideLogged = false
         handler.postDelayed(imeGuardRunnable, 700)
@@ -4396,6 +5170,214 @@ class SessionController(
                     duration.coerceIn(80, 1200).toString()),
                 "Swipe fallback shell", quiet = true,
             )
+        }
+    }
+
+    // ------------------------------------------- Remote internal AI
+
+    /**
+     * Target [RemoteControl] sesi HP mengambang ini. Semua perintah
+     * hanya ke display mengambang aktif, ter-validasi/di-clamp, dan
+     * dicatat RemoteControl. Tidak ada server dan tidak ada shell
+     * bebas: launchApp hanya paket tervalidasi yang diluncurkan
+     * fullscreen ke display ini.
+     */
+    private val remoteTarget = object : RemoteControl.Target {
+        override fun remoteLaunchApp(packageName: String): Boolean {
+            if (!isFloating() || displayId < 0 || !ShizukuShell.isReady()) {
+                return false
+            }
+            val targetDisplay = displayId
+            val component = try {
+                context.packageManager
+                    .getLaunchIntentForPackage(packageName)?.component
+            } catch (e: Throwable) {
+                null
+            }
+            if (component != null) {
+                ShizukuShell.launchWindow(
+                    packageName, component.className, targetDisplay, 1,
+                    0, 0, currentWidth, currentHeight,
+                ) { result ->
+                    handler.post {
+                        log("Remote launchApp $packageName -> $result")
+                    }
+                }
+            } else {
+                // Paket tidak terlihat lokal (package visibility):
+                // perintah tetap terstruktur tetap, argumen array,
+                // nama paket sudah tervalidasi RemoteControl.
+                runPrivileged(
+                    arrayOf(
+                        "am", "start", "--display", targetDisplay.toString(),
+                        "--windowingMode", "1",
+                        "-a", Intent.ACTION_MAIN,
+                        "-c", Intent.CATEGORY_LAUNCHER,
+                        "-p", packageName,
+                    ),
+                    "Remote launchApp $packageName",
+                )
+            }
+            return true
+        }
+
+        override fun remoteTap(x: Float, y: Float): Boolean {
+            if (!isFloating() || displayId < 0 || !ShizukuShell.isReady()) {
+                return false
+            }
+            val cx = x.coerceIn(0f, (currentWidth - 1).coerceAtLeast(0).toFloat())
+            val cy = y.coerceIn(0f, (currentHeight - 1).coerceAtLeast(0).toFloat())
+            val now = SystemClock.uptimeMillis()
+            injectRemoteTouch(MotionEvent.ACTION_DOWN, cx, cy, now, now)
+            handler.postDelayed({
+                injectRemoteTouch(
+                    MotionEvent.ACTION_UP, cx, cy, now,
+                    SystemClock.uptimeMillis(),
+                )
+            }, 70)
+            return true
+        }
+
+        override fun remoteSwipe(
+            x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long,
+        ): Boolean {
+            if (!isFloating() || displayId < 0 || !ShizukuShell.isReady()) {
+                return false
+            }
+            val maxX = (currentWidth - 1).coerceAtLeast(0).toFloat()
+            val maxY = (currentHeight - 1).coerceAtLeast(0).toFloat()
+            val sx = x1.coerceIn(0f, maxX)
+            val sy = y1.coerceIn(0f, maxY)
+            val ex = x2.coerceIn(0f, maxX)
+            val ey = y2.coerceIn(0f, maxY)
+            val downTime = SystemClock.uptimeMillis()
+            val steps = (durationMs / 16L).toInt().coerceIn(4, 60)
+            val stepMs = durationMs / steps
+            injectRemoteTouch(MotionEvent.ACTION_DOWN, sx, sy, downTime, downTime)
+            var step = 0
+            val stepper = object : Runnable {
+                override fun run() {
+                    step++
+                    val t = step.toFloat() / steps
+                    val x = sx + (ex - sx) * t
+                    val y = sy + (ey - sy) * t
+                    if (step >= steps) {
+                        injectRemoteTouch(
+                            MotionEvent.ACTION_UP, x, y, downTime,
+                            SystemClock.uptimeMillis(),
+                        )
+                    } else {
+                        injectRemoteTouch(
+                            MotionEvent.ACTION_MOVE, x, y, downTime,
+                            SystemClock.uptimeMillis(),
+                        )
+                        handler.postDelayed(this, stepMs)
+                    }
+                }
+            }
+            handler.postDelayed(stepper, stepMs)
+            return true
+        }
+
+        override fun remoteText(text: String): Boolean {
+            if (!isFloating() || !typingToDisplay()) return false
+            text.forEach { c ->
+                when (c) {
+                    '\n' -> keyboardListener.onEnter()
+                    ' ' -> keyboardListener.onSpace()
+                    '\b' -> keyboardListener.onBackspace()
+                    else -> keyboardListener.onChar(c)
+                }
+            }
+            return true
+        }
+
+        override fun remoteKey(keyCode: Int): Boolean {
+            if (!isFloating() || displayId < 0 || !ShizukuShell.isReady()) {
+                return false
+            }
+            sendKeyEvent(keyCode, "Remote key $keyCode")
+            return true
+        }
+
+        override fun remoteStatus(): RemoteControl.Status =
+            RemoteControl.Status(
+                running = isFloating() && displayId >= 0,
+                displayId = displayId,
+                vdWidth = currentWidth,
+                vdHeight = currentHeight,
+                windowWidthPx = floatingWindowW,
+                windowHeightPx = floatingWindowH,
+                minimized = floatingMinimized,
+                homeMode = homeMode,
+                keyboardMode = FloatingSettings.keyboard(prefs),
+                uiFps = uiFps,
+                strategy = displayStrategy,
+            )
+
+        override fun remoteScreenshot(callback: (Bitmap?) -> Unit) {
+            if (!isFloating() || displayId < 0 ||
+                !::surfaceView.isInitialized ||
+                surfaceView.width <= 0 || surfaceView.height <= 0
+            ) {
+                callback(null)
+                return
+            }
+            // Sebatas aman: PixelCopy hanya isi SurfaceView HP
+            // mengambang kita, tidak pernah layar utama.
+            val bitmap = Bitmap.createBitmap(
+                surfaceView.width, surfaceView.height,
+                Bitmap.Config.ARGB_8888,
+            )
+            try {
+                PixelCopy.request(
+                    surfaceView, bitmap,
+                    { result ->
+                        callback(
+                            if (result == PixelCopy.SUCCESS) bitmap else null,
+                        )
+                    },
+                    handler,
+                )
+            } catch (e: Throwable) {
+                callback(null)
+            }
+        }
+
+        override fun remoteStop() {
+            log("STOP darurat dari remote internal.")
+            exitSession()
+        }
+    }
+
+    private val remoteTouchProps = arrayOf(MotionEvent.PointerProperties().apply {
+        id = 0
+        toolType = MotionEvent.TOOL_TYPE_FINGER
+    })
+    private val remoteTouchCoords = arrayOf(MotionEvent.PointerCoords())
+
+    private fun injectRemoteTouch(
+        action: Int, x: Float, y: Float, downTime: Long, eventTime: Long,
+    ) {
+        if (displayId < 0) return
+        remoteTouchCoords[0].apply {
+            this.x = x
+            this.y = y
+            pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
+            size = 1f
+        }
+        val event = MotionEvent.obtain(
+            downTime, eventTime, action, 1,
+            remoteTouchProps, remoteTouchCoords,
+            0, 0, 1f, 1f, 0, 0,
+            android.view.InputDevice.SOURCE_TOUCHSCREEN, 0,
+        )
+        try {
+            if (!ShizukuShell.injectMotionEvent(event, displayId)) {
+                directInputOk = false
+            }
+        } finally {
+            event.recycle()
         }
     }
 

@@ -92,6 +92,9 @@ class MainActivity : Activity() {
     private lateinit var scrollSpeedSlider: SeekBar
     private lateinit var scrollSpeedValue: TextView
     private val displayModeChips = mutableListOf<TextView>()
+    private val floatingSizeChips = mutableListOf<TextView>()
+    private val floatingFpsChips = mutableListOf<TextView>()
+    private val floatingKeyboardChips = mutableListOf<TextView>()
     private val homeModeChips = mutableListOf<TextView>()
     private lateinit var homeChoiceBox: LinearLayout
     private val presetChips = mutableListOf<TextView>()
@@ -569,7 +572,9 @@ class MainActivity : Activity() {
         })
         content.addView(guideText(
             "Atas layar virtual dengan home bawaan Android-mu, bawah " +
-                "keyboard BlackBerry — menutupi seluruh layar.",
+                "keyboard BlackBerry — menutupi seluruh layar. Atau " +
+                "HP Mengambang: jendela bentuk HP melayang di atas " +
+                "layar utama, di luarnya HP-mu tetap bisa dipakai.",
         ))
 
         val (shizukuRow, shizukuValue) = statusRow("Shizuku")
@@ -591,6 +596,12 @@ class MainActivity : Activity() {
             layoutParams = fullWidth(64, topMarginDp = 32)
         }
         content.addView(startButton)
+        content.addView(pillButton("Mulai HP Mengambang") {
+            onStartFloatingButton()
+        }.apply {
+            textSize = 16f
+            layoutParams = fullWidth(56, topMarginDp = 12)
+        })
         content.addView(pillButton("Pengaturan") {
             showScreen(settings = true)
         }.apply {
@@ -797,13 +808,22 @@ class MainActivity : Activity() {
             ).apply { bottomMargin = dp(10) }
         })
         content.addView(chipRow(
-            listOf("BlackBerry", "Fullscreen"), displayModeChips,
+            listOf("BlackBerry", "Fullscreen", "HP Mengambang"),
+            displayModeChips,
         ) { index ->
-            val mode = if (index == 0) "blackberry" else "fullscreen"
+            val mode = when (index) {
+                0 -> "blackberry"
+                1 -> "fullscreen"
+                else -> "floating"
+            }
             prefs.edit().putString("display_mode", mode).apply()
             DiagLog.append(
                 "Mode tampilan dipilih di Pengaturan: " +
-                    if (mode == "fullscreen") "Fullscreen" else "BlackBerry",
+                    when (mode) {
+                        "fullscreen" -> "Fullscreen"
+                        "floating" -> "HP Mengambang"
+                        else -> "BlackBerry"
+                    },
             )
             refresh()
         })
@@ -816,7 +836,85 @@ class MainActivity : Activity() {
                 "Fullscreen: layar virtual memenuhi seluruh layar tanpa " +
                 "keyboard BlackBerry; keyboard Android bawaan HP berjalan " +
                 "normal seperti biasa. Mode juga bisa diganti cepat dari " +
-                "bar navigasi overlay (tombol \u2922 Full / \u2328 BB).",
+                "bar navigasi overlay (tombol \u2922 Full / \u2328 BB).\n\n" +
+                "HP Mengambang: jendela bentuk HP (frame membulat, " +
+                "punch-hole, bezel tipis) melayang di atas layar utama; " +
+                "di luar jendela layar utama tidak diambil alih. Geser " +
+                "header untuk memindah, seret sudut kanan bawah/cubit " +
+                "untuk mengubah ukuran, – minimize jadi pill, STOP " +
+                "merah selalu terlihat. Di dalamnya home pilihanmu " +
+                "(Bawaan Android/Taskbar atau Desktop Windows).",
+        ))
+        // HP Mengambang
+        content.addView(text("HP Mengambang", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
+        })
+        content.addView(pillButton("Mulai HP Mengambang", primary = true) {
+            onStartFloatingButton()
+        }.apply { layoutParams = fullWidth(52) })
+        content.addView(text("Ukuran awal HP mengambang", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(
+            FloatingSettings.SIZES.map { it.summary() }, floatingSizeChips,
+        ) { index ->
+            FloatingSettings.setSizeIndex(prefs, index)
+            DiagLog.append(
+                "Ukuran awal HP mengambang dipilih: " +
+                    FloatingSettings.SIZES[index].summary(),
+            )
+            refresh()
+        })
+        content.addView(guideText(
+            "Ukuran awal sekaligus resolusi layar virtual portrait " +
+                "rasio HP-mu (Kecil = Lancar Ekstrem 432×990, Sedang = " +
+                "Lancar Maksimal 540×1238). Buffer gambar persis ukuran " +
+                "tampil jendela (1:1) untuk target 60fps stabil di panel " +
+                "maks 60Hz; sesudah resize buffer mengikuti ukuran baru.",
+        ))
+        content.addView(text("FPS overlay di frame", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(listOf("Aktif", "Mati"), floatingFpsChips) { index ->
+            FloatingSettings.setFpsOverlay(prefs, index == 0)
+            DiagLog.append(
+                "FPS overlay HP mengambang dipilih: " +
+                    if (index == 0) "aktif" else "mati",
+            )
+            refresh()
+        })
+        content.addView(text("Keyboard HP mengambang", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(
+            listOf("Normal (bawaan)", "BlackBerry"), floatingKeyboardChips,
+        ) { index ->
+            FloatingSettings.setKeyboard(
+                prefs, if (index == 0) "normal" else "blackberry",
+            )
+            DiagLog.append(
+                "Keyboard HP mengambang dipilih: " +
+                    if (index == 0) "normal" else "BlackBerry",
+            )
+            refresh()
+        })
+        content.addView(guideText(
+            "Normal: keyboard Android bawaanmu berjalan seperti biasa, " +
+                "tidak diganti. BlackBerry: panel keyboard BlackBerry " +
+                "di dalam jendela HP dan keyboard Android tidak muncul; " +
+                "keyboard aslimu dipulihkan persis saat HP mengambang " +
+                "berhenti. Fondasi remote control AI internal sudah ada " +
+                "di dalam aplikasi (launchApp/tap/swipe/text/key/status/" +
+                "screenshot/STOP) tanpa server dan tanpa shell bebas; " +
+                "rencana tahap berikut ada di docs/REMOTE-CONTROL.md.",
         ))
         content.addView(text("Home layar virtual", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1342,7 +1440,24 @@ class MainActivity : Activity() {
             val displayMode = prefs.getString("display_mode", "blackberry")
                 ?: "blackberry"
             displayModeChips.forEachIndexed { i, chip ->
-                styleChip(chip, (i == 0) == (displayMode != "fullscreen"))
+                val selected = when (displayMode) {
+                    "fullscreen" -> 1
+                    "floating" -> 2
+                    else -> 0
+                }
+                styleChip(chip, i == selected)
+            }
+            floatingSizeChips.forEachIndexed { i, chip ->
+                styleChip(chip, i == FloatingSettings.sizeIndex(prefs))
+            }
+            floatingFpsChips.forEachIndexed { i, chip ->
+                styleChip(chip, (i == 0) == FloatingSettings.fpsOverlay(prefs))
+            }
+            floatingKeyboardChips.forEachIndexed { i, chip ->
+                styleChip(
+                    chip,
+                    (i == 0) == (FloatingSettings.keyboard(prefs) == "normal"),
+                )
             }
             val homeMode = prefs.getString("home_mode", "system") ?: "system"
             homeModeChips.forEachIndexed { i, chip ->
@@ -1460,6 +1575,21 @@ class MainActivity : Activity() {
             toast("Virtual Display sudah jalan bro.")
         }
         handler.postDelayed({ refresh() }, 400)
+    }
+
+    /** Mulai HP Mengambang: set mode floating lalu jalur mulai yang sama. */
+    private fun onStartFloatingButton() {
+        if (OverlayBridge.overlayRunning) {
+            toast("Sesi sudah jalan bro — hentikan dulu untuk ganti mode.")
+            return
+        }
+        prefs.edit().putString("display_mode", "floating").apply()
+        DiagLog.append(
+            "Mulai HP Mengambang dari Pengaturan/layar utama " +
+                "(${FloatingSettings.size(prefs).summary()}, keyboard " +
+                FloatingSettings.keyboard(prefs) + ").",
+        )
+        onStartButton()
     }
 
     private fun onShizukuButton() {

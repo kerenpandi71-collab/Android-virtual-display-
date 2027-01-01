@@ -16,7 +16,16 @@ pengguna di Pengaturan sistem.
   Proses itu membuat overlay display sistem lewat setting global
   `overlay_display_devices` (own_content_only +
   should_show_system_decorations; spek polos cadangan bila ROM
-  menolak) dan mirror isinya ke Surface host SurfaceView lewat AIDL,
+  menolak) dan mirror isinya ke Surface host SurfaceView lewat AIDL
+  untuk mode BlackBerry/Fullscreen; khusus Mode HP Mengambang
+  (v3.3.0) proses yang sama membuat VirtualDisplay langsung
+  (own_content_only+trusted+system_decorations bertangga) ke
+  Surface jendela bentuk HP agar tidak ada jendela "Overlay #N"
+  sistem yang bocor ke layar utama di luar frame. Fondasi remote
+  control internal (`RemoteControl`) tidak menambah izin apa pun:
+  tanpa server/jaringan dan tanpa shell bebas, hanya API internal
+  proses yang sama ke display mengambang aktif (lihat
+  `docs/REMOTE-CONTROL.md`),
   memulihkan setting itu persis saat berhenti, menjalankan
   `am start --display <id> --windowingMode 1 ...` (home bawaan Android
   sebagai activity type HOME, selalu fullscreen), injeksi InputEvent

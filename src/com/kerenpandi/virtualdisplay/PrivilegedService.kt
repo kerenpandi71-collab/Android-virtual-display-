@@ -53,6 +53,10 @@ class PrivilegedService : IPrivilegedService.Stub {
     private var mirrorDisplay: VirtualDisplay? = null
     private var mirrorToken: IBinder? = null
 
+    /** Mode HP Mengambang: VirtualDisplay langsung ke jendela bentuk HP. */
+    private var floatingDisplay: VirtualDisplay? = null
+    private var floatingDisplayId: Int = -1
+
     constructor() {
         Log.i(TAG, "PrivilegedService dibuat (uid=${android.os.Process.myUid()})")
     }
@@ -158,6 +162,79 @@ class PrivilegedService : IPrivilegedService.Stub {
         val refresh = try { found.refreshRate } catch (e: Throwable) { 0f }
         return "ok:${found.displayId}:${found.flags}:" +
             "overlaydisplay+$decorated+$mirror+refresh${refresh}Hz"
+    }
+
+    /**
+     * Mode HP Mengambang (v3.3.0): VirtualDisplay langsung dari proses
+     * privileged (uid shell) ke Surface jendela bentuk HP. Tidak ada
+     * jendela "Overlay #N" sistem di layar utama pada jalur ini, jadi
+     * overlay aksesibilitas cukup sebesar jendela HP dan layar utama
+     * di luarnya tetap milik pengguna.
+     *
+     * Flag bertangga, berhenti di yang pertama diterima ROM:
+     * 1. own_content_only + trusted + (system_decorations bila home
+     *    bukan Desktop Windows) + supports_touch +
+     *    destroy_content_on_removal — display dikenal sistem seperti
+     *    secondary display sungguhan, SECONDARY_HOME pilihan pengguna
+     *    bisa jalan, task dibersihkan saat display dicabut.
+     * 2. sama tanpa trusted (ROM menolak trusted untuk shell).
+     * 3. own_content_only + supports_touch saja.
+     * Strategi yang benar-benar dipakai dilaporkan apa adanya agar
+     * diagnostik tidak mengklaim trusted/decorated yang tidak ada.
+     */
+    override fun createFloatingDisplay(
+        surface: Surface, width: Int, height: Int, dpi: Int,
+        systemDecors: Boolean,
+    ): String {
+        val context = appContext
+            ?: return "error:Context proses privileged tidak tersedia"
+        releaseVirtualDisplayInternal()
+        val dm = displayManagerFor(context)
+        val decors = if (systemDecors) FLAG_SHOW_SYSTEM_DECORATIONS else 0
+        val base = FLAG_OWN_CONTENT_ONLY or FLAG_SUPPORTS_TOUCH or
+            FLAG_DESTROY_CONTENT_ON_REMOVAL
+        val attempts = listOf(
+            (base or FLAG_TRUSTED or decors) to
+                ("floating+" + if (systemDecors) {
+                    "decorated+trusted"
+                } else {
+                    "nodecors+trusted"
+                }),
+            (base or decors) to
+                ("floating+" + if (systemDecors) {
+                    "decorated"
+                } else {
+                    "nodecors"
+                }),
+            base to "floating+plain",
+        )
+        var lastError: Throwable? = null
+        for ((flags, strategy) in attempts) {
+            try {
+                val vd = dm.createVirtualDisplay(
+                    "$NAME HP Mengambang", width, height, dpi, surface, flags,
+                ) ?: throw IllegalStateException("VirtualDisplay null")
+                floatingDisplay = vd
+                floatingDisplayId = vd.display.displayId
+                val refresh = try { vd.display.refreshRate } catch (e: Throwable) { 0f }
+                Log.i(
+                    TAG,
+                    "HP mengambang display #$floatingDisplayId " +
+                        "${width}x$height@$dpi flags=$flags strategi=$strategy",
+                )
+                return "ok:$floatingDisplayId:$flags:" +
+                    "$strategy+refresh${refresh}Hz"
+            } catch (e: Throwable) {
+                lastError = unwrap(e)
+                Log.w(
+                    TAG,
+                    "createFloatingDisplay flags=$flags ditolak: " +
+                        "${lastError.javaClass.simpleName}: ${lastError.message}",
+                )
+            }
+        }
+        return "error:VirtualDisplay HP mengambang ditolak ROM: " +
+            "${lastError?.javaClass?.simpleName}: ${lastError?.message}"
     }
 
     private fun waitForOverlayDisplay(dm: DisplayManager, before: Set<Int>, timeoutMs: Long): Display? {
@@ -314,6 +391,13 @@ class PrivilegedService : IPrivilegedService.Stub {
     }
 
     private fun releaseVirtualDisplayInternal() {
+        // HP mengambang: lepas VirtualDisplay langsungnya. Pemanggil
+        // (SessionController) sudah memindahkan/menutup task ke home
+        // dan memberi jeda sebelum ini, agar pencabutan display tidak
+        // menabrak transisi task (bug WMShell ROM).
+        try { floatingDisplay?.release() } catch (e: Throwable) { }
+        floatingDisplay = null
+        floatingDisplayId = -1
         releaseOverlayInternal()
     }
 
@@ -323,6 +407,12 @@ class PrivilegedService : IPrivilegedService.Stub {
     }
 
     override fun setDisplaySurface(surface: Surface): Boolean {
+        // HP mengambang: ikat ulang surface yang sama sesudah buffer
+        // SurfaceView mengikuti ukuran tampil baru (resize jendela),
+        // atau surface baru sesudah minimize/restore.
+        floatingDisplay?.let { vd ->
+            return try { vd.surface = surface; true } catch (e: Throwable) { false }
+        }
         if (overlayDisplayId < 0) return false
         return setMirrorSurface(surface)
     }

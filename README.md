@@ -4,7 +4,7 @@ Aplikasi Android native (Kotlin, tanpa Flutter, tanpa root) yang membuat
 **layar virtual** (`VirtualDisplay`) langsung di dalam HP, dengan desain dua
 bagian terinspirasi Minimal OS + keyboard fisik BlackBerry:
 
-Dua mode tampilan (Pengaturan > Mode tampilan, atau tombol Full / BB
+Tiga mode tampilan (Pengaturan > Mode tampilan, atau tombol Full / BB
 di bar navigasi overlay):
 
 - **BlackBerry (default)** — susunan dua bagian di bawah ini, lengkap
@@ -12,6 +12,28 @@ di bar navigasi overlay):
 - **Fullscreen** — layar virtual memenuhi seluruh layar tanpa keyboard
   BlackBerry/trackpad, bar navigasi tipis melayang di bawah, dan
   keyboard Android bawaan HP berjalan normal (IME tidak diganti).
+- **HP Mengambang (v3.3.0)** — jendela overlay hanya sebesar frame
+  bentuk HP (membulat, punch-hole, bezel tipis, bayangan) melayang
+  di atas layar utama; di luar jendela layar utama tidak diambil
+  alih. Geser header untuk memindah, seret sudut kanan bawah/cubit
+  untuk mengubah ukuran, minimize jadi pill kecil, STOP darurat
+  merah selalu terlihat di header maupun pill. Di dalamnya virtual
+  display portrait rasio HP (Mini 360×826 / Kecil 432×990 Lancar
+  Ekstrem / Sedang 540×1238 Lancar Maksimal) dengan home pilihan
+  pengguna (Bawaan Android/Taskbar atau Desktop Windows), sentuhan
+  langsung akurat, keyboard Normal (bawaan) atau BlackBerry sesuai
+  Pengaturan. Buffer SurfaceView persis ukuran tampil jendela (1:1,
+  mengikuti resize saat drag dilepas), unbuffered dispatch +
+  prediksi sentuh, animasi transform GPU, FPS/jank kecil di frame
+  bisa dimatikan; panel maksimum 60Hz. Display mengambang dibuat
+  VirtualDisplay langsung dari proses privileged Shizuku (flag
+  own_content_only+trusted+system_decorations bertangga) karena
+  overlay display sistem membuat jendela "Overlay #N" sendiri di
+  layar utama yang akan bocor di luar frame HP. Fondasi remote
+  control AI internal (`RemoteControl`: launchApp/tap/swipe/text/
+  key/status/screenshot isi jendela saja/STOP, log tindakan) sudah
+  ada tanpa server tanpa autentikasi dan tanpa shell bebas;
+  rencana tahap berikut di `docs/REMOTE-CONTROL.md`.
 
 Home layar virtual (Pengaturan > Home layar virtual):
 
@@ -75,12 +97,24 @@ dari layanan aksesibilitas (`OverlayDisplayService`) berisi susunan
 BlackBerry, tanpa izin `SYSTEM_ALERT_WINDOW`. Setting
 `overlay_display_devices` dipulihkan persis saat sesi berhenti.
 
-Sejak v2.7 ini **satu-satunya metode** virtual display: metode
-VirtualDisplay langsung dan mode activity sudah dihapus. UI utama
-hanya dua fitur: **Mulai Virtual Display** (status ringkas Shizuku /
-Aksesibilitas / Sesi) dan **Pengaturan** (koneksi, virtual display,
-keyboard, diagnostik, tentang). Logika sesi ada di
-`SessionController`, hanya dipakai host overlay.
+Sejak v2.7 metode overlay display adalah satu-satunya metode untuk
+mode fullscreen (BlackBerry/Fullscreen). Sejak v3.3.0 mode HP
+Mengambang memakai VirtualDisplay langsung privileged khusus agar
+tidak ada jendela Overlay sistem yang bocor ke layar utama. UI utama:
+**Mulai Virtual Display**, **Mulai HP Mengambang**, dan
+**Pengaturan**. Logika sesi ada di `SessionController`, hanya
+dipakai host overlay.
+
+## v3.3.0 — Mode HP Mengambang
+
+Jendela bentuk HP melayang di atas layar utama (geser/resize/cubit/
+minimize pill/STOP darurat), virtual display portrait preset Lancar
+di dalamnya dengan home pilihan pengguna, buffer 1:1 ukuran tampil,
+FPS/jank di frame bisa dimatikan, Pengaturan ukuran awal + keyboard
+Normal/BlackBerry, dan fondasi remote control AI internal tanpa
+server/shell bebas (`docs/REMOTE-CONTROL.md`). Saat berhenti task
+aplikasi ditutup dan home difokuskan sebelum display dicabut;
+IME/animasi dipulihkan persis seperti mode lain.
 
 ## v2.9.9 — Area trackpad jauh lebih luas
 

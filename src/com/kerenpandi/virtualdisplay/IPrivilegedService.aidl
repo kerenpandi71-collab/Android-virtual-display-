@@ -126,4 +126,21 @@ interface IPrivilegedService {
     String removeTask(int taskId) = 21;
     /** Minimize: reorder task ke belakang (Android tidak punya state minimize). */
     String sendTaskToBack(int taskId) = 22;
+
+    /**
+     * Mode HP Mengambang (v3.3.0): VirtualDisplay langsung dari proses
+     * privileged ke Surface jendela bentuk HP. Berbeda dari overlay
+     * display sistem, metode ini TIDAK membuat jendela "Overlay #N"
+     * di layar utama, jadi di luar jendela HP mengambang layar utama
+     * tidak tertutup/tidak diambil alih. Flag dicoba bertangga
+     * (own_content_only+trusted+system_decorations bila
+     * [systemDecors], lalu tanpa trusted, lalu polos) karena ROM
+     * bisa menolak flag trusted untuk uid shell. systemDecors=false
+     * untuk home Desktop Windows agar caption tidak dobel chrome kita.
+     * Hasil "ok:<id>:<flags>:floating+<strategi>" / "error:<pesan>".
+     * Dilepas lewat releaseVirtualDisplay; surface diikat ulang lewat
+     * setDisplaySurface (mis. buffer mengikuti resize jendela).
+     */
+    String createFloatingDisplay(in Surface surface, int width, int height,
+                                 int dpi, boolean systemDecors) = 23;
 }
