@@ -245,7 +245,7 @@ object RemoteControl {
     @Volatile private var agentTokenHash: String? = null
     @Volatile private var appContext: Context? = null
 
-    /** Panggil dari MainActivity/FloatingWindowActivity/overlay. */
+    /** Panggil dari MainActivity/overlay HP mengambang. */
     fun init(context: Context) {
         if (appContext != null) return
         val ctx = context.applicationContext

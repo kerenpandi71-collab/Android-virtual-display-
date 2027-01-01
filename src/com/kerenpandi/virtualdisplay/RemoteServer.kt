@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
  * - Tanpa shell bebas, tanpa akses file, tanpa layar utama.
  *
  * Server hidup selama proses aplikasi hidup; dimulai dari
- * MainActivity, FloatingWindowActivity, dan overlay fallback.
+ * MainActivity dan overlay HP mengambang.
  * Statusnya tampil di panel Remote AI.
  */
 object RemoteServer {

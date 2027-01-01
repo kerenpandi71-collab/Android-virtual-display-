@@ -80,14 +80,9 @@ class SessionController(
     private val context: Context,
     private val host: Host,
     autoStart: Boolean,
-    /**
-     * true bila host-nya jendela overlay aksesibilitas (fallback
-     * v4.2.0 saat ROM menolak freeform sistem): jendela bentuk HP
-     * digeser dari header dan di-resize dari tepi frame. false bila
-     * host-nya FloatingWindowActivity freeform sistem (OS yang
-     * menggeser/mengubah ukuran, tanpa pegangan buatan kita).
-     */
-    private val overlayHost: Boolean = false,
+    // v4.3.0: host-nya SELALU jendela overlay aksesibilitas bentuk
+    // HP seperti sebelumnya (geser header, resize tepi frame).
+    // Jalur freeform sistem v4.1/v4.2 dibuang atas perintah pengguna.
 ) {
     interface Host {
         /** Pengguna menekan Keluar: sesi sudah dihentikan. */
@@ -104,10 +99,6 @@ class SessionController(
          * cubit dan sekali saat minimize/restore/commit.
          */
         fun onFloatingGeometry(x: Int, y: Int, width: Int, height: Int) {}
-        /** Minimize lewat sistem (task freeform ke belakang). */
-        fun onMinimizeSystem() {}
-        /** Minta OS mengubah bounds jendela freeform (putar). */
-        fun onRequestSystemWindowSize(widthPx: Int, heightPx: Int) {}
     }
 
 
@@ -516,7 +507,8 @@ class SessionController(
             animScaleOriginals == null &&
             !prefs.contains("ime_hard_kb_original") &&
             !prefs.contains("ime_enabled_original") &&
-            !prefs.getBoolean("overlay_display_active", false)
+            !prefs.getBoolean("overlay_display_active", false) &&
+            !prefs.contains("freeform_originals")
         ) return
         fun doRestore() {
             if (prefs.getBoolean("overlay_display_active", false)) {
@@ -540,6 +532,21 @@ class SessionController(
             // Sisa skala animasi sesi terputus: pulihkan persis.
             if (animScaleOriginals != null && ShizukuShell.isReady()) {
                 restoreAnimationScales("sisa sesi sebelumnya")
+            }
+            // Sisa v4.2.0: freeform sistem pernah dinyalakan untuk
+            // jendela mengambang; v4.3.0 overlay, pulihkan nilai
+            // asli setting itu sekali lalu hapus catatannya.
+            val freeformLeftover = prefs.getString("freeform_originals", null)
+            if (freeformLeftover != null && ShizukuShell.isReady()) {
+                ShizukuShell.restoreFreeformGuard(freeformLeftover) { result ->
+                    handler.post {
+                        if (result.startsWith("ok:")) {
+                            prefs.edit().remove("freeform_originals").apply()
+                            log("Setting freeform sisa v4.2 dipulihkan ke nilai asli: " +
+                                result.removePrefix("ok:"))
+                        }
+                    }
+                }
             }
             val leftover = guardOriginals
             if (leftover != null && !guardActive && ShizukuShell.isReady()) {
@@ -898,12 +905,10 @@ class SessionController(
      * dan tidak mengikuti jari 1:1 seperti jendela Windows.
      */
     /**
-     * Terapkan geometri jendela ke host overlay SEKARANG (fallback
-     * v4.2.0) agar drag/resize mengikuti jari 1:1. Di host freeform
-     * sistem geometri milik OS, tidak diterapkan manual.
+     * Terapkan geometri jendela ke host overlay SEKARANG agar
+     * drag/resize mengikuti jari 1:1.
      */
     private fun scheduleFloatingGeometry() {
-        if (!overlayHost) return
         applyFloatingWindowSize()
         val h = if (floatingMinimized) {
             dp(floatingMarginDp * 2 + floatingBezelDp * 2 + floatingHeaderDp)
@@ -958,12 +963,9 @@ class SessionController(
 
 
     /**
-     * Ukuran konten mengikuti jendela freeform SISTEM (v4.1.0).
-     * Pengguna mengubah ukuran dari tepi jendela Android; layout
-     * SurfaceView berubah, lalu di sini VD di-resize di tempat ke
-     * ukuran aktual jendela (debounce sesudah OS selesai) dan
-     * pemetaan sentuh disinkronkan atomik. Tidak ada pegangan/
-     * drag resize buatan kita.
+     * Ukuran konten jendela overlay bentuk HP. Selama drag resize
+     * isi mengikuti jari; saat commit VD di-resize di tempat ke
+     * ukuran aktual dan pemetaan sentuh disinkronkan atomik.
      */
     private fun setFloatingContentSize(
         newWidthPx: Int, newHeightPx: Int, commit: Boolean,
@@ -992,11 +994,11 @@ class SessionController(
         when {
             displayId < 0 || surface == null || !ShizukuShell.isReady() -> {
                 floatingVdW = targetW; floatingVdH = targetH; floatingVdDpi = newDpi
-                log("Jendela sistem HP mengambang: konten ${targetW}x$targetH px (VD belum hidup, geometri dicatat).")
+                log("Jendela overlay HP mengambang: konten ${targetW}x$targetH px (VD belum hidup, geometri dicatat).")
             }
             !vdChanged -> {
                 ShizukuShell.setDisplaySurface(surface)
-                log("Jendela sistem HP mengambang: konten ${targetW}x$targetH px, VD tetap ${floatingVdW}x$floatingVdH (pemetaan sinkron).")
+                log("Jendela overlay HP mengambang: konten ${targetW}x$targetH px, VD tetap ${floatingVdW}x$floatingVdH (pemetaan sinkron).")
             }
             else -> {
                 val gen = ++floatingResizeGen
@@ -1018,8 +1020,8 @@ class SessionController(
         }
     }
 
-    /** Layout berubah karena OS mengubah jendela: commit debounce. */
-    private fun onSystemWindowContentSize(w: Int, h: Int) {
+    /** Layout konten berubah (resize/putar): commit debounce. */
+    private fun onFloatingContentLayoutSize(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
         if (w == floatingContentW && h == floatingContentH) return
         setFloatingContentSize(w, h, commit = false)
@@ -1031,14 +1033,7 @@ class SessionController(
 
 
     private fun setFloatingMinimized(minimized: Boolean) {
-        if (!overlayHost) {
-            if (!minimized) return
-            floatingMinimized = false
-            log("HP mengambang diminimalkan lewat sistem (task freeform ke belakang).")
-            host.onMinimizeSystem()
-            return
-        }
-        // Overlay fallback: jendela menyusut jadi header saja
+        // Overlay bentuk HP: jendela menyusut jadi header saja
         // (STOP tetap terlihat), ketuk – lagi untuk membesarkan.
         floatingMinimized = !floatingMinimized
         val frame = floatingFrameView as? LinearLayout
@@ -1050,9 +1045,9 @@ class SessionController(
         }
         log(
             if (floatingMinimized) {
-                "HP mengambang overlay diminimalkan jadi header."
+                "HP mengambang diminimalkan jadi header."
             } else {
-                "HP mengambang overlay dibesarkan lagi."
+                "HP mengambang dibesarkan lagi."
             },
         )
         scheduleFloatingGeometry()
@@ -1083,15 +1078,15 @@ class SessionController(
      */
     private fun buildFloatingUi(): View {
         val (initialW, initialH) = floatingInitialContent()
-        // Overlay fallback membuka lagi ukuran terakhir pengguna
+        // Overlay membuka lagi ukuran terakhir pengguna
         // resize (bentuk HP dipertahankan, tidak pernah fullscreen).
         val savedW = prefs.getInt("floating_content_w", 0)
         val savedH = prefs.getInt("floating_content_h", 0)
         val metrics0 = context.resources.displayMetrics
-        val contentW = if (overlayHost && savedW >= dp(150)) {
+        val contentW = if (savedW >= dp(150)) {
             savedW.coerceAtMost(metrics0.widthPixels - floatingChromeWidthPx() - dp(8))
         } else initialW
-        val contentH = if (overlayHost && savedH >= dp(240)) {
+        val contentH = if (savedH >= dp(240)) {
             savedH.coerceAtMost(metrics0.heightPixels - floatingChromeHeightPx() - dp(24))
         } else initialH
         floatingContentW = contentW
@@ -1152,7 +1147,7 @@ class SessionController(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(floatingHeaderDp),
             )
             contentDescription =
-                "Header HP mengambang freeform sistem: geser/ubah ukuran dari jendela Android"
+                "Header HP mengambang: geser dari sini, resize dari tepi frame"
         }
         header.addView(text("HP", 13f, C.red, bold = true))
         floatingFpsText = text(
@@ -1206,8 +1201,8 @@ class SessionController(
             "✕", color = C.red, description = "Tutup HP mengambang",
         ) { exitSession() })
         frame.addView(header)
-        if (overlayHost) {
-            // Fallback overlay: header = pegangan geser jendela
+        run {
+            // Header = pegangan geser jendela overlay bentuk HP.
             // bentuk HP. Tombol anak mengonsumsi sentuhnya sendiri.
             var dragStartRawX = 0f
             var dragStartRawY = 0f
@@ -1233,7 +1228,7 @@ class SessionController(
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         saveFloatingGeometry()
                         log(
-                            "HP mengambang overlay dipindah ke " +
+                            "HP mengambang dipindah ke " +
                                 "($floatingX,$floatingY).",
                         )
                         true
@@ -1289,7 +1284,7 @@ class SessionController(
         screenWrap.addView(floatingRecentsPanel)
         screenWrap.addView(buildFloatingRemotePanel())
         screenWrap.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
-            if (r - l != orr - ol || b - t != ob - ot) onSystemWindowContentSize(r - l, b - t)
+            if (r - l != orr - ol || b - t != ob - ot) onFloatingContentLayoutSize(r - l, b - t)
         }
         frame.addView(screenWrap)
 
@@ -1349,8 +1344,8 @@ class SessionController(
             floatingKeyboardView = null
         }
         root.addView(frame)
-        if (overlayHost) {
-            // Fallback overlay: resize dari tepi kiri/kanan/bawah +
+        run {
+            // Resize dari tepi kiri/kanan/bawah +
             // sudut kanan bawah frame bentuk HP, rasio HP dikunci
             // (portrait tetap portrait, landscape tetap landscape).
             // Selama drag isi mengikuti jari; VD di-resize di
@@ -1424,7 +1419,7 @@ class SessionController(
                                 scheduleFloatingGeometry()
                                 saveFloatingGeometry()
                                 log(
-                                    "HP mengambang overlay di-resize: " +
+                                    "HP mengambang di-resize: " +
                                         "konten ${floatingContentW}x" +
                                         "$floatingContentH px, jendela " +
                                         "${floatingWindowW}x$floatingWindowH px.",
@@ -1586,31 +1581,22 @@ class SessionController(
      */
     private fun rotateFloating() {
         val landscape = floatingContentW > floatingContentH
-        if (overlayHost) {
-            val metrics = context.resources.displayMetrics
-            val newContentW = floatingContentH.coerceAtMost(
-                metrics.widthPixels - floatingChromeWidthPx() - dp(8),
-            )
-            val newContentH = floatingContentW.coerceAtMost(
-                metrics.heightPixels - floatingChromeHeightPx() - dp(24),
-            )
-            setFloatingContentSize(newContentW, newContentH, commit = true)
-            scheduleFloatingGeometry()
-            saveFloatingGeometry()
-            log(
-                "HP mengambang overlay diputar ke " +
-                    (if (landscape) "portrait" else "landscape") +
-                    ": konten ${newContentW}x$newContentH px.",
-            )
-            toast(if (landscape) "HP mengambang portrait bro." else "HP mengambang landscape bro.")
-            return
-        }
-        val newW = floatingContentH + floatingChromeWidthPx()
-        val newH = floatingContentW + floatingChromeHeightPx()
-        log("Minta OS memutar jendela freeform ke " +
-            (if (landscape) "portrait" else "landscape") + ": ${newW}x$newH px.")
+        val metrics = context.resources.displayMetrics
+        val newContentW = floatingContentH.coerceAtMost(
+            metrics.widthPixels - floatingChromeWidthPx() - dp(8),
+        )
+        val newContentH = floatingContentW.coerceAtMost(
+            metrics.heightPixels - floatingChromeHeightPx() - dp(24),
+        )
+        setFloatingContentSize(newContentW, newContentH, commit = true)
+        scheduleFloatingGeometry()
+        saveFloatingGeometry()
+        log(
+            "HP mengambang diputar ke " +
+                (if (landscape) "portrait" else "landscape") +
+                ": konten ${newContentW}x$newContentH px.",
+        )
         toast(if (landscape) "HP mengambang portrait bro." else "HP mengambang landscape bro.")
-        host.onRequestSystemWindowSize(newW, newH)
     }
 
     // ------------------------------------------------ Panel Remote AI
@@ -2288,10 +2274,9 @@ class SessionController(
      */
     private fun prepareGuardForFallback(gen: Int, then: () -> Unit) {
         if (isFloating()) {
-            // HP Mengambang BUTUH freeform hidup (jendela sistem /
-            // aplikasi di VD); guard yang mematikan freeform adalah
-            // salah satu sebab jendela jadi fullscreen di v4.1.0.
-            guardStatus = "tidak dipakai (HP Mengambang butuh freeform hidup)"
+            // HP Mengambang overlay tidak memakai guard: aplikasi
+            // di dalam VD (Desktop Windows) boleh freeform di VD.
+            guardStatus = "tidak dipakai (HP Mengambang overlay)"
             then()
             return
         }

@@ -514,17 +514,6 @@ class PrivilegedService : IPrivilegedService.Stub {
         return "ok:$originals"
     }
 
-    override fun enableFreeformSupport(): String {
-        val originals = readFreeformSettings()
-        if (originals.contains("error")) return "error:$originals"
-        val okFreeform = putGlobal(KEY_FREEFORM, "1")
-        val okResizable = putGlobal(KEY_RESIZABLE, "1")
-        if (!okFreeform || !okResizable) {
-            return "error:gagal menyalakan freeform (freeform=$okFreeform resizable=$okResizable) asli=$originals"
-        }
-        Log.i(TAG, "Freeform support dinyalakan untuk HP Mengambang, nilai asli: $originals")
-        return "ok:$originals"
-    }
 
     override fun restoreFreeformGuard(encodedOriginals: String): String {
         val ok = restoreFreeformGuardInternal(encodedOriginals)

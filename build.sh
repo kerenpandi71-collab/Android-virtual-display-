@@ -119,14 +119,20 @@ for descriptor in \
   'Lcom/kerenpandi/virtualdisplay/FloatingFrameOverlayView;' \
   'Lcom/kerenpandi/virtualdisplay/RemoteControl;' \
   'Lcom/kerenpandi/virtualdisplay/RemoteServer;' \
-  'Lcom/kerenpandi/virtualdisplay/RemoteProtocol;' \
-  'Lcom/kerenpandi/virtualdisplay/FloatingWindowActivity;'; do
+  'Lcom/kerenpandi/virtualdisplay/RemoteProtocol;'; do
   if ! grep -qF "Class descriptor  : '$descriptor'" <<<"$DEXDUMP_OUT"; then
     echo "GAGAL: kelas $descriptor tidak ada di classes.dex" >&2
     exit 1
   fi
   echo "ok: $descriptor"
 done
+
+# v4.3.0: freeform sistem dibuang; kelasnya tidak boleh ada di dex.
+if grep -qF "FloatingWindowActivity" <<<"$DEXDUMP_OUT"; then
+  echo "GAGAL: FloatingWindowActivity masih ada di classes.dex" >&2
+  exit 1
+fi
+echo "ok: FloatingWindowActivity tidak ada di dex (bukan freeform sistem)"
 
 echo "== package dex =="
 (cd build/dex && zip -q -j ../unsigned.apk classes.dex)

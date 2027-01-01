@@ -346,9 +346,9 @@ class MainActivity : Activity() {
         content.addView(guideText(
             "Jendela bentuk HP melayang di atas layar utama. " +
                 "Aplikasi diluncurkan dari dalamnya, di luar jendela " +
-                "HP-mu tetap bebas dipakai. Jendela freeform Android, " +
-                "seret tepi jendela sistem untuk " +
-                "mengubah ukuran, STOP merah untuk berhenti.",
+                "HP-mu tetap bebas dipakai. Geser dari header, " +
+                "seret tepi frame untuk mengubah ukuran, " +
+                "STOP merah untuk berhenti.",
         ))
 
         val (shizukuRow, shizukuValue) = statusRow("Shizuku")
@@ -640,9 +640,10 @@ class MainActivity : Activity() {
         content.addView(guideText(
             "Jendela bentuk HP melayang di atas layar utama; " +
                 "di luar jendela layar utama tidak diambil alih. " +
-                "Jendela freeform bawaan Android: geser/ubah ukuran " +
-                "dari tepi jendela sistem, – minimize sistem, " +
-                "STOP merah selalu terlihat.",
+                "Jendela overlay mengambang bentuk HP seperti " +
+                "sebelumnya: geser dari header, resize dari " +
+                "tepi/sudut frame, – minimize jadi header, " +
+                "STOP merah selalu terlihat. Bukan freeform sistem.",
         ))
         content.addView(pillButton("Buat HP Mengambang", primary = true) {
             onStartFloatingButton()
@@ -920,13 +921,33 @@ class MainActivity : Activity() {
             showScreen(settings = true)
             return
         }
-        FloatingWindowActivity.launchFreeform(this) { ok, how ->
-            runOnUiThread {
-                toast(if (ok) "HP Mengambang dibuat ($how) — ubah ukuran dari tepi jendela Android, STOP merah untuk berhenti."
-                      else "Gagal membuat HP Mengambang: $how")
-                refresh()
-            }
+        // v4.3.0: jalur utama overlay mengambang bentuk HP seperti
+        // sebelumnya (geser header, resize tepi frame), BUKAN
+        // freeform sistem. Overlay butuh aksesibilitas aktif.
+        val handlerSvc = OverlayBridge.handler
+        if (handlerSvc == null) {
+            DiagLog.append(
+                "HP Mengambang tidak dibuat: aksesibilitas overlay " +
+                    "belum aktif (jalur utama overlay bentuk HP).",
+            )
+            toast("Aktifkan Aksesibilitas Virtual Display dulu bro biar HP mengambangnya bisa hidup.")
+            showScreen(settings = true)
+            return
         }
+        val started = handlerSvc.startOverlay()
+        DiagLog.append(
+            "HP Mengambang dibuat lewat overlay bentuk HP " +
+                "(jalur utama, bukan freeform sistem): started=$started.",
+        )
+        toast(
+            if (started) {
+                "HP Mengambang dibuat bro — geser dari header, " +
+                    "resize dari tepi frame, STOP merah untuk berhenti."
+            } else {
+                "HP Mengambang sudah jalan bro."
+            },
+        )
+        refresh()
     }
 
     /** Mulai HP Mengambang: set mode floating lalu jalur mulai yang sama. */

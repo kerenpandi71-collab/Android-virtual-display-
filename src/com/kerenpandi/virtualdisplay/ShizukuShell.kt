@@ -208,16 +208,6 @@ object ShizukuShell {
         }
     }
 
-    /** Nyalakan freeform sistem sebelum launch jendela mengambang. */
-    fun enableFreeformSupport(onResult: (String) -> Unit) {
-        val current = service
-        if (current == null) { onResult("error:proses privileged belum terhubung"); return }
-        executor.execute {
-            onResult(try { current.enableFreeformSupport() } catch (e: Exception) {
-                "error:${e.javaClass.simpleName}: ${e.message}"
-            })
-        }
-    }
 
     fun restoreFreeformGuard(encodedOriginals: String, onResult: (String) -> Unit = {}) {
         val current = service

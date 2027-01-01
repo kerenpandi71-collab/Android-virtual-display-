@@ -161,10 +161,11 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
         if (overlayView != null) return false
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         windowManager = wm
-        val session = SessionController(this, host, autoStart = true, overlayHost = true)
+        val session = SessionController(this, host, autoStart = true)
         controller = session
         val view = session.buildUi()
-        // v4.2.0: satu-satunya mode HP Mengambang bentuk HP.
+        // v4.3.0: jalur utama HP Mengambang bentuk HP (overlay
+        // seperti sebelumnya, bukan freeform sistem).
         // Jendela overlay HANYA sebesar frame HP (portrait rasio HP,
         // header STOP/nav/keyboard BlackBerry di dalam frame),
         // tidak pernah MATCH_PARENT/fullscreen — mode lama di
@@ -207,7 +208,7 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
             OverlayBridge.overlayStatus =
                 "HP mengambang bentuk HP aktif melayang di atas layar utama"
             DiagLog.append(
-                "Overlay fallback dimulai — HP Mengambang bentuk HP " +
+                "Overlay HP Mengambang dimulai (jalur utama) — bentuk HP " +
                     "${geometry[2]}x${geometry[3]} px di " +
                     "(${geometry[0]},${geometry[1]}), bisa digeser dari " +
                     "header dan di-resize dari tepi frame; layar utama " +

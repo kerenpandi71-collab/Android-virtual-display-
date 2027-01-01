@@ -1,6 +1,6 @@
-# Remote Control HP Mengambang — pintu jaringan pairing (v4.2.0)
+# Remote Control HP Mengambang — pintu jaringan pairing (v4.3.0)
 
-Status v4.2.0: **pintu jaringan pairing hidup.** Server HTTP
+Status v4.3.0: **pintu jaringan pairing hidup.** Server HTTP
 tertanam `RemoteServer`/`RemoteProtocol` HANYA bind
 `127.0.0.1:8767` (loopback). Panel Remote AI di layar utama dan
 header jendela menampilkan status server + alamat lokal, kode
@@ -44,25 +44,22 @@ pairing, cabut pairing, uji screenshot, log tindakan, STOP.
 
 Tanpa shell bebas, tanpa akses file, tanpa layar utama. Server
 hidup selama proses aplikasi hidup (dimulai dari MainActivity /
-jendela mengambang / overlay fallback).
+overlay HP mengambang).
 
-## Jendela bentuk HP (v4.2.0)
+## Jendela bentuk HP (v4.3.0)
 
-Jendela HP Mengambang berbentuk HP: portrait rasio HP, frame
+Jendela HP Mengambang berbentuk HP seperti sebelumnya: overlay
+aksesibilitas hanya sebesar frame HP (portrait rasio HP, frame
 membulat bezel biru neon, header HP/FPS/Remote/putar/minimize/
-STOP, nav Back/Home/Recent-sendiri/Aplikasi, keyboard BlackBerry
-di dalam frame. Jalur utama freeform sistem: freeform dinyalakan
-via Shizuku (`enable_freeform_support=1`,
-`force_resizable_activities=1`, nilai asli disimpan), launch
-windowingMode=5 bounds eksplisit bentuk HP (maks 82% lebar, 86%
-tinggi layar), task diverifikasi lewat listWindows (mode+bounds
-di log). Bila ROM menolak dan jendela lahir fullscreen, activity
-cek diri lalu beralih ke fallback overlay aksesibilitas bentuk HP
-yang bisa digeser dari header dan di-resize dari tepi frame
-(rasio HP dikunci, VD resize di tempat, sentuh atomik). Tidak
-pernah fullscreen diam-diam; log menyebut jalur mana yang hidup.
+STOP/X, nav Back/Home/Recent-sendiri/Aplikasi, keyboard
+BlackBerry di dalam frame). Geser dari header, resize dari
+tepi/sudut frame rasio HP dikunci, minimize jadi header,
+landscape tombol putar, posisi/ukuran tersimpan, VD resize di
+tempat + pemetaan sentuh atomik. BUKAN freeform sistem (jalur
+v4.1/v4.2 dibuang atas perintah pengguna; sisa setting freeform
+v4.2 dipulihkan ke nilai asli sekali). Tidak pernah fullscreen.
 
-## API internal (fondasi v3.3.0, dipakai server v4.2.0)
+## API internal (fondasi v3.3.0, dipakai server v4.2.0+)
 
 API Kotlin internal proses yang sama di `RemoteControl.kt`,
 terpasang hanya selama sesi Mode HP Mengambang hidup
