@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kerenpandi.virtualdisplay"
-    android:versionCode="33"
-    android:versionName="4.0.0">
+    android:versionCode="34"
+    android:versionName="4.1.0">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -80,6 +80,22 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- HP Mengambang: floating window/freeform bawaan Android.
+             OS yang menggeser/mengubah ukuran dari tepi jendela;
+             tidak ada resize buatan aplikasi. -->
+        <activity
+            android:name=".FloatingWindowActivity"
+            android:exported="true"
+            android:label="HP Mengambang"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.kerenpandi.virtualdisplay.floating"
+            android:excludeFromRecents="true"
+            android:resizeableActivity="true"
+            android:hardwareAccelerated="true"
+            android:theme="@style/AppTheme"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|density" />
 
         <!-- Provider wajib Shizuku: menerima binder dari server Shizuku -->
         <provider

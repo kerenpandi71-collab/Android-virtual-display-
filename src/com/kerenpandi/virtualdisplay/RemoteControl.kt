@@ -256,6 +256,8 @@ object RemoteControl {
         return token != null && constantTimeEquals(token, expected)
     }
 
+    fun isAgentPaired(): Boolean = agentToken != null
+
     fun revokeAgent() {
         agentToken = null
         pairingCode = null

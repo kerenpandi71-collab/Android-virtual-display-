@@ -27,7 +27,6 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.PixelCopy
-import android.view.ScaleGestureDetector
 import android.view.ViewOutlineProvider
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -38,6 +37,9 @@ import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -94,6 +96,10 @@ class SessionController(
          * cubit dan sekali saat minimize/restore/commit.
          */
         fun onFloatingGeometry(x: Int, y: Int, width: Int, height: Int) {}
+        /** Minimize lewat sistem (task freeform ke belakang). */
+        fun onMinimizeSystem() {}
+        /** Minta OS mengubah bounds jendela freeform (putar). */
+        fun onRequestSystemWindowSize(widthPx: Int, heightPx: Int) {}
     }
 
 
@@ -223,9 +229,9 @@ class SessionController(
     private fun isFullscreen(): Boolean = displayMode == "fullscreen"
     private fun isFloating(): Boolean = displayMode == "floating"
     /** Keyboard BlackBerry dipakai: mode BlackBerry, atau HP mengambang berkeyboard BlackBerry. */
-    private fun usesBlackBerryKeyboard(): Boolean =
-        displayMode == "blackberry" ||
-            (isFloating() && FloatingSettings.keyboard(prefs) == "blackberry")
+    // v4.1.0: agent remote + HP Mengambang SELALU keyboard BlackBerry;
+    // Gboard ditekan (IME BlackBerry sementara + penjaga IME).
+    private fun usesBlackBerryKeyboard(): Boolean = isFloating()
     /** Keyboard Android bawaan normal: Fullscreen, atau HP mengambang berkeyboard normal. */
     private fun usesNormalKeyboard(): Boolean = !usesBlackBerryKeyboard()
     private fun modeLabel(): String = when {
@@ -245,7 +251,13 @@ class SessionController(
     private var floatingMinimized = false
     private var floatingFrameView: View? = null
     private var floatingRecentsPanel: LinearLayout? = null
-    private var floatingPillView: View? = null
+    private var floatingRemotePanel: LinearLayout? = null
+    private var remotePanelStatus: TextView? = null
+    private var remotePanelCode: TextView? = null
+    private var remotePanelLog: TextView? = null
+    private var remotePanelShot: ImageView? = null
+    private var remotePairingCodeShown: String? = null
+    private var systemSizeCommit: Runnable? = null
     private var floatingFpsText: TextView? = null
     private var floatingJankWindow = 0
     // Ukuran+density VD mengambang aktual (v3.3.2): mengikuti ukuran
@@ -255,13 +267,10 @@ class SessionController(
     private var floatingVdH = 0
     private var floatingVdDpi = 0
     private var floatingKeyboardView: View? = null
-    private var floatingLockText: TextView? = null
     private var floatingGeometryPosted = false
     // v3.3.3: generasi resize VD; callback resize basi (commit lebih
     // lama yang selesai belakangan) tidak boleh menimpa geometri baru.
     private var floatingResizeGen = 0
-    private var floatingSizeLabel: TextView? = null
-    private var floatingResizing = false
 
     /** Geometri awal jendela HP mengambang untuk host overlay. */
     fun floatingGeometry(): IntArray =
@@ -880,16 +889,8 @@ class SessionController(
      * jendela overlay-nya tertinggal satu frame, resize terasa lompat
      * dan tidak mengikuti jari 1:1 seperti jendela Windows.
      */
-    private fun scheduleFloatingGeometry() {
-        floatingGeometryPosted = false
-        if (floatingMinimized) {
-            host.onFloatingGeometry(floatingX, floatingY, dp(212), dp(64))
-        } else {
-            host.onFloatingGeometry(
-                floatingX, floatingY, floatingWindowW, floatingWindowH,
-            )
-        }
-    }
+    /** Geometri jendela milik OS freeform; tidak diterapkan manual. */
+    private fun scheduleFloatingGeometry() {}
 
     /**
      * SATU sumber kebenaran geometri VD mengambang (v3.3.3): ukuran
@@ -925,134 +926,61 @@ class SessionController(
         )
     }
 
-    /**
-     * Resize rasa floating window bawaan Android (v4.0.0): tanpa
-     * label ukuran/bingkai buatan, isi jendela mengikuti jari
-     * langsung seperti jendela freeform sistem. Overlay
-     * aksesibilitas tidak bisa jadi task freeform sistem (harus
-     * melayang di atas aplikasi lain + STOP selalu terlihat),
-     * jadi mekanismenya meniru persis perilaku sistem: seret
-     * tepi/sudut mana pun, snap tepi layar, lepas langsung pas.
-     */
-    private fun setFloatingResizePreview(active: Boolean) {
-        floatingResizing = active
-        floatingSizeLabel?.visibility = View.GONE
-    }
 
     /**
-     * Ubah ukuran konten (resize tepi kiri/kanan/atas/bawah, sudut,
-     * cubit; v3.3.2). Selama drag buffer SurfaceView tetap ukuran
-     * lama dan SurfaceFlinger menskala (transform GPU, mulus); saat
-     * commit VD di-resize di tempat ke ukuran jendela baru dengan
-     * density diskala (lebar logis ±360dp) dan buffer dibuat persis
-     * ukuran tampil (1:1), jadi ikon/teks proporsional di ukuran
-     * kecil maupun besar. [anchorRight]/[anchorBottom]: tepi kanan/
-     * bawah jendela tetap di tempat (drag tepi kiri/atas).
+     * Ukuran konten mengikuti jendela freeform SISTEM (v4.1.0).
+     * Pengguna mengubah ukuran dari tepi jendela Android; layout
+     * SurfaceView berubah, lalu di sini VD di-resize di tempat ke
+     * ukuran aktual jendela (debounce sesudah OS selesai) dan
+     * pemetaan sentuh disinkronkan atomik. Tidak ada pegangan/
+     * drag resize buatan kita.
      */
     private fun setFloatingContentSize(
         newWidthPx: Int, newHeightPx: Int, commit: Boolean,
-        anchorRight: Boolean = false, anchorBottom: Boolean = false,
     ) {
-        val metrics = context.resources.displayMetrics
-        val maxW = (metrics.widthPixels - floatingChromeWidthPx() - dp(4))
-            .coerceAtLeast(dp(150))
-        val maxH = (metrics.heightPixels - floatingChromeHeightPx() - dp(8))
-            .coerceAtLeast(dp(240))
-        val w = newWidthPx.coerceIn(dp(170), maxW)
-        val h = newHeightPx.coerceIn(dp(300), maxH)
+        val w = newWidthPx.coerceAtLeast(dp(120))
+        val h = newHeightPx.coerceAtLeast(dp(160))
         if (w == floatingContentW && h == floatingContentH && !commit) return
-        val oldRight = floatingX + floatingWindowW
-        val oldBottom = floatingY + floatingWindowH
         floatingContentW = w
         floatingContentH = h
-        applyFloatingWindowSize()
-        if (anchorRight) floatingX = oldRight - floatingWindowW
-        if (anchorBottom) floatingY = oldBottom - floatingWindowH
-        // Resize tidak boleh mendorong jendela keluar layar (tepi
-        // yang ditarik tetap terlihat, posisi tidak lompat saat lepas).
-        floatingX = floatingX.coerceIn(
-            0, (metrics.widthPixels - floatingWindowW).coerceAtLeast(0),
-        )
-        floatingY = floatingY.coerceIn(
-            0, (metrics.heightPixels - floatingWindowH).coerceAtLeast(0),
-        )
-        applyFloatingWindowSize()
-        floatingFrameView?.layoutParams = FrameLayout.LayoutParams(
-            floatingWindowW - dp(floatingMarginDp * 2),
-            floatingWindowH - dp(floatingMarginDp * 2),
-        )
+        floatingWindowW = w + floatingChromeWidthPx()
+        floatingWindowH = h + floatingChromeHeightPx()
         floatingKeyboardView?.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, floatingKeyboardHeightPx(),
         )
-        scheduleFloatingGeometry()
-        if (floatingResizing) setFloatingResizePreview(true)
-        if (commit) {
-            FloatingSettings.savePosition(prefs, floatingX, floatingY)
-            val targetW = floatingContentW
-            val targetH = floatingContentH
-            val newDpi = floatingDpiFor(targetW)
-            val vdChanged = kotlin.math.abs(targetW - floatingVdW) > 8 ||
-                kotlin.math.abs(targetH - floatingVdH) > 8 ||
-                newDpi != floatingVdDpi
-            if (::surfaceView.isInitialized) {
-                surfaceView.holder.setFixedSize(targetW, targetH)
+        if (!commit) return
+        val targetW = floatingContentW
+        val targetH = floatingContentH
+        val newDpi = floatingDpiFor(targetW)
+        val vdChanged = kotlin.math.abs(targetW - floatingVdW) > 8 ||
+            kotlin.math.abs(targetH - floatingVdH) > 8 ||
+            newDpi != floatingVdDpi
+        if (::surfaceView.isInitialized) {
+            surfaceView.holder.setFixedSize(targetW, targetH)
+        }
+        val surface = hostSurface
+        when {
+            displayId < 0 || surface == null || !ShizukuShell.isReady() -> {
+                floatingVdW = targetW; floatingVdH = targetH; floatingVdDpi = newDpi
+                log("Jendela sistem HP mengambang: konten ${targetW}x$targetH px (VD belum hidup, geometri dicatat).")
             }
-            val surface = hostSurface
-            when {
-                // VD belum hidup / Shizuku belum siap: geometri target
-                // dicatat, display yang lahir nanti memakai ukuran ini
-                // dan handlePrivilegedResult menyinkronkan pemetaan.
-                displayId < 0 || surface == null || !ShizukuShell.isReady() -> {
-                    floatingVdW = targetW
-                    floatingVdH = targetH
-                    floatingVdDpi = newDpi
-                    log(
-                        "HP mengambang resize: konten ${targetW}x$targetH " +
-                            "px (VD belum hidup, geometri dicatat).",
-                    )
-                }
-                !vdChanged -> {
-                    // Perubahan <=8px: VD aktual tidak diubah, pemetaan
-                    // tetap memakai ukuran VD aktual (proporsional
-                    // terhadap konten baru, tetap akurat).
-                    ShizukuShell.setDisplaySurface(surface)
-                    log(
-                        "HP mengambang resize: konten ${targetW}x$targetH " +
-                            "px, VD tetap ${floatingVdW}x$floatingVdH " +
-                            "(pemetaan sentuh tetap sinkron).",
-                    )
-                }
-                else -> {
-                    val gen = ++floatingResizeGen
-                    ShizukuShell.resizeVirtualDisplay(
-                        targetW, targetH, newDpi,
-                    ) { ok ->
-                        handler.post {
-                            if (gen != floatingResizeGen) return@post
-                            if (ok) {
-                                // VD benar-benar berukuran baru SEKARANG:
-                                // geometri + pemetaan sentuh diperbarui
-                                // atomik sebelum sentuhan berikutnya.
-                                applyFloatingVdGeometry(targetW, targetH, newDpi)
-                                hostSurface?.let {
-                                    ShizukuShell.setDisplaySurface(it)
-                                }
-                                log(
-                                    "HP mengambang resize: VD " +
-                                        "${targetW}x$targetH @ $newDpi dpi " +
-                                        "(lebar logis ±360dp), buffer 1:1.",
-                                )
-                            } else {
-                                log(
-                                    "HP mengambang resize: VD tidak bisa " +
-                                        "di-resize di tempat, dibuat ulang " +
-                                        "ke ${targetW}x$targetH.",
-                                )
-                                floatingVdW = targetW
-                                floatingVdH = targetH
-                                floatingVdDpi = newDpi
-                                recreateVirtualDisplay()
-                            }
+            !vdChanged -> {
+                ShizukuShell.setDisplaySurface(surface)
+                log("Jendela sistem HP mengambang: konten ${targetW}x$targetH px, VD tetap ${floatingVdW}x$floatingVdH (pemetaan sinkron).")
+            }
+            else -> {
+                val gen = ++floatingResizeGen
+                ShizukuShell.resizeVirtualDisplay(targetW, targetH, newDpi) { ok ->
+                    handler.post {
+                        if (gen != floatingResizeGen) return@post
+                        if (ok) {
+                            applyFloatingVdGeometry(targetW, targetH, newDpi)
+                            hostSurface?.let { ShizukuShell.setDisplaySurface(it) }
+                            log("Jendela sistem HP mengambang: VD ${targetW}x$targetH @ $newDpi dpi (lebar logis ±360dp), buffer 1:1.")
+                        } else {
+                            log("VD tidak bisa di-resize di tempat, dibuat ulang ke ${targetW}x$targetH.")
+                            floatingVdW = targetW; floatingVdH = targetH; floatingVdDpi = newDpi
+                            recreateVirtualDisplay()
                         }
                     }
                 }
@@ -1060,35 +988,23 @@ class SessionController(
         }
     }
 
-    /** Resize berbasis lebar (cubit/sudut lama), rasio preset dipertahankan. */
-    private fun setFloatingContentWidth(newWidthPx: Int, commit: Boolean) {
-        val size = FloatingSettings.size(prefs)
-        val h = (newWidthPx.toFloat() * size.vdHeight / size.vdWidth).roundToInt()
-        setFloatingContentSize(newWidthPx, h, commit)
+    /** Layout berubah karena OS mengubah jendela: commit debounce. */
+    private fun onSystemWindowContentSize(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        if (w == floatingContentW && h == floatingContentH) return
+        setFloatingContentSize(w, h, commit = false)
+        systemSizeCommit?.let { handler.removeCallbacks(it) }
+        val r = Runnable { setFloatingContentSize(floatingContentW, floatingContentH, commit = true) }
+        systemSizeCommit = r
+        handler.postDelayed(r, 280)
     }
 
+
     private fun setFloatingMinimized(minimized: Boolean) {
-        if (floatingMinimized == minimized) return
-        floatingMinimized = minimized
-        val frame = floatingFrameView
-        val pill = floatingPillView
-        if (minimized) {
-            // Frame TIDAK di-GONE-kan: SurfaceView harus tetap hidup
-            // agar display mengambang tidak dilepas. Ia menyusut
-            // transform GPU + transparan di dalam jendela pill kecil.
-            frame?.animate()?.alpha(0f)?.scaleX(0.05f)?.scaleY(0.05f)
-                ?.setDuration(160)?.start()
-            pill?.visibility = View.VISIBLE
-            pill?.alpha = 0f
-            pill?.animate()?.alpha(1f)?.setDuration(160)?.start()
-            log("HP mengambang diminimalkan jadi pill (display tetap hidup).")
-        } else {
-            pill?.visibility = View.GONE
-            frame?.animate()?.alpha(1f)?.scaleX(1f)?.scaleY(1f)
-                ?.setDuration(180)?.start()
-            log("HP mengambang dipulihkan dari pill.")
-        }
-        scheduleFloatingGeometry()
+        if (!minimized) return
+        floatingMinimized = false
+        log("HP mengambang diminimalkan lewat sistem (task freeform ke belakang).")
+        host.onMinimizeSystem()
     }
 
     private fun floatingHeaderButton(
@@ -1156,8 +1072,8 @@ class SessionController(
             }
             clipToOutline = true
             layoutParams = FrameLayout.LayoutParams(
-                floatingWindowW - dp(floatingMarginDp * 2),
-                floatingWindowH - dp(floatingMarginDp * 2),
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
             )
             pivotX = 0f
             pivotY = 0f
@@ -1174,7 +1090,7 @@ class SessionController(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(floatingHeaderDp),
             )
             contentDescription =
-                "Pegangan HP mengambang: geser untuk memindah, cubit untuk mengubah ukuran"
+                "Header HP mengambang freeform sistem: geser/ubah ukuran dari jendela Android"
         }
         header.addView(text("HP", 13f, C.red, bold = true))
         floatingFpsText = text(
@@ -1197,19 +1113,12 @@ class SessionController(
         header.addView(View(context).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
-        floatingLockText = floatingHeaderButton(
-            if (FloatingSettings.lockRatio(prefs)) "🔒" else "🔓",
-            description = "Kunci rasio HP saat resize",
-        ) {
-            val locked = !FloatingSettings.lockRatio(prefs)
-            FloatingSettings.setLockRatio(prefs, locked)
-            floatingLockText?.text = if (locked) "🔒" else "🔓"
-            toast(
-                if (locked) "Rasio HP dikunci bro."
-                else "Rasio bebas bro, resize ke samping/atas-bawah lepas.",
-            )
-        }
-        header.addView(floatingLockText)
+        header.addView(text("Remote", 12f, Color.parseColor("#4FC3F7"), bold = true).apply {
+            gravity = Gravity.CENTER; isClickable = true; isFocusable = true
+            contentDescription = "Panel Remote AI"
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(floatingHeaderDp))
+            setOnClickListener { toggleFloatingRemote() }
+        })
         header.addView(floatingHeaderButton(
             "⟳", description = "Putar HP mengambang portrait landscape",
         ) { rotateFloating() })
@@ -1234,7 +1143,6 @@ class SessionController(
         header.addView(floatingHeaderButton(
             "✕", color = C.red, description = "Tutup HP mengambang",
         ) { exitSession() })
-        attachFloatingDrag(header)
         frame.addView(header)
 
         // Area layar HP: SurfaceView + chrome/banner + bezel overlay.
@@ -1266,17 +1174,6 @@ class SessionController(
             isClickable = false
             isFocusable = false
         })
-        // Pegangan resize sudut kanan bawah, di atas bezel.
-        val resizeHandle = View(context).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                dp(42), dp(42), Gravity.BOTTOM or Gravity.END,
-            )
-            contentDescription =
-                "Ubah ukuran HP mengambang: seret sudut kanan bawah"
-            isClickable = true
-        }
-        attachFloatingResize(resizeHandle)
-        screenWrap.addView(resizeHandle)
         // Panel Recent buatan sendiri (v4.0.0): daftar task hanya di
         // VD mengambang, BUKAN Recent Android layar utama.
         floatingRecentsPanel = LinearLayout(context).apply {
@@ -1292,6 +1189,10 @@ class SessionController(
             ).apply { setMargins(dp(10), dp(10), dp(10), dp(10)) }
         }
         screenWrap.addView(floatingRecentsPanel)
+        screenWrap.addView(buildFloatingRemotePanel())
+        screenWrap.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+            if (r - l != orr - ol || b - t != ob - ot) onSystemWindowContentSize(r - l, b - t)
+        }
         frame.addView(screenWrap)
 
         // Navigasi ringkas di dalam frame.
@@ -1350,144 +1251,6 @@ class SessionController(
             floatingKeyboardView = null
         }
         root.addView(frame)
-
-        // Pegangan resize semua tepi + sudut (v3.3.2): kiri/kanan
-        // mengubah lebar, atas/bawah tinggi, sudut bebas. Strip
-        // tipis di tepi jendela, di atas frame.
-        fun edgeHandle(edges: Int, gravity: Int, wDp: Int, hDp: Int, desc: String) {
-            val handle = View(context).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    if (wDp >= 9999) ViewGroup.LayoutParams.MATCH_PARENT else dp(wDp),
-                    if (hDp >= 9999) ViewGroup.LayoutParams.MATCH_PARENT else dp(hDp),
-                    gravity,
-                ).apply {
-                    // Strip tepi hanya di atas area layar: jangan
-                    // menutupi tombol header, nav, atau keyboard.
-                    val kbDp = if (usesBlackBerryKeyboard()) {
-                        (floatingKeyboardHeightPx() /
-                            context.resources.displayMetrics.density).toInt()
-                    } else {
-                        0
-                    }
-                    when (edges) {
-                        1, 2 -> {
-                            topMargin = dp(55)
-                            bottomMargin = dp(53 + kbDp)
-                        }
-                        4 -> {
-                            leftMargin = dp(64)
-                            rightMargin = dp(190)
-                        }
-                        8 -> {
-                            leftMargin = dp(48)
-                            rightMargin = dp(48)
-                        }
-                    }
-                }
-                contentDescription = desc
-                isClickable = true
-                // Kursor panah dua arah ala Windows untuk mouse/stylus.
-                if (android.os.Build.VERSION.SDK_INT >= 24) {
-                    val type = when {
-                        edges == 1 || edges == 2 ->
-                            android.view.PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW
-                        edges == 4 || edges == 8 ->
-                            android.view.PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW
-                        edges == 1 or 4 || edges == 2 or 8 ->
-                            android.view.PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
-                        else ->
-                            android.view.PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
-                    }
-                    pointerIcon = android.view.PointerIcon.getSystemIcon(context, type)
-                }
-                setOnHoverListener { v, e ->
-                    v.background = if (
-                        e.actionMasked == MotionEvent.ACTION_HOVER_ENTER ||
-                        e.actionMasked == MotionEvent.ACTION_HOVER_MOVE
-                    ) {
-                        rounded(Color.argb(70, 30, 144, 255), 8)
-                    } else {
-                        null
-                    }
-                    true
-                }
-            }
-            attachFloatingEdgeResize(handle, edges)
-            root.addView(handle)
-        }
-        // Pegangan lebar mudah ditangkap jari (v3.3.3): strip tepi
-        // 28dp sepanjang sisi (dulu 14x120dp di tengah, sulit kena),
-        // sudut 48dp. Strip menempel tepi jendela seperti border
-        // resize Windows.
-        edgeHandle(1, Gravity.START or Gravity.CENTER_VERTICAL, 18, 9999,
-            "Ubah lebar HP mengambang: seret tepi kiri")
-        edgeHandle(2, Gravity.END or Gravity.CENTER_VERTICAL, 18, 9999,
-            "Ubah lebar HP mengambang: seret tepi kanan")
-        edgeHandle(4, Gravity.TOP or Gravity.CENTER_HORIZONTAL, 9999, 20,
-            "Ubah tinggi HP mengambang: seret tepi atas")
-        edgeHandle(8, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 9999, 18,
-            "Ubah tinggi HP mengambang: seret tepi bawah")
-        edgeHandle(1 or 4, Gravity.TOP or Gravity.START, 48, 48,
-            "Ubah ukuran HP mengambang: seret sudut kiri atas")
-        edgeHandle(2 or 4, Gravity.TOP or Gravity.END, 48, 48,
-            "Ubah ukuran HP mengambang: seret sudut kanan atas")
-        edgeHandle(1 or 8, Gravity.BOTTOM or Gravity.START, 48, 48,
-            "Ubah ukuran HP mengambang: seret sudut kiri bawah")
-        edgeHandle(2 or 8, Gravity.BOTTOM or Gravity.END, 48, 48,
-            "Ubah ukuran HP mengambang: seret sudut kanan bawah")
-
-        // Label ukuran melayang selama resize (preview ala Windows).
-        floatingSizeLabel = text("", 13f, Color.WHITE, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = rounded(Color.argb(215, 16, 18, 22), 999, C.red)
-            setPadding(dp(14), dp(6), dp(14), dp(6))
-            visibility = View.GONE
-            isClickable = false
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-            ).apply { topMargin = dp(56) }
-        }
-        root.addView(floatingSizeLabel)
-
-        // Pill minimize: STOP + tutup tetap terlihat, ketuk badan
-        // pill memulihkan, seret memindah pill.
-        val pill = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(Color.parseColor("#050B18"), 999, Color.parseColor("#1E90FF"))
-            elevation = dp(12).toFloat()
-            setPadding(dp(14), 0, dp(6), 0)
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(dp(196), dp(48))
-            contentDescription = "HP mengambang diminimalkan, ketuk untuk membuka"
-        }
-        pill.addView(text("HP ●", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        pill.addView(text("STOP", 12f, Color.WHITE, bold = true).apply {
-            gravity = Gravity.CENTER
-            isClickable = true
-            background = rounded(C.red, 999)
-            contentDescription = "STOP darurat HP mengambang"
-            layoutParams = LinearLayout.LayoutParams(dp(54), dp(32))
-            setOnClickListener {
-                log("STOP darurat dari pill HP mengambang.")
-                exitSession()
-            }
-        })
-        pill.addView(text("✕", 15f, C.red, bold = true).apply {
-            gravity = Gravity.CENTER
-            isClickable = true
-            contentDescription = "Tutup HP mengambang"
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(48))
-            setOnClickListener { exitSession() }
-        })
-        attachFloatingPillDrag(pill)
-        floatingPillView = pill
-        root.addView(pill)
 
         // Muncul dengan transform GPU ringan.
         frame.alpha = 0f
@@ -1621,275 +1384,119 @@ class SessionController(
      */
     private fun rotateFloating() {
         val landscape = floatingContentW > floatingContentH
-        val newW = floatingContentH
-        val newH = floatingContentW
-        log(
-            "HP mengambang diputar ke " +
-                if (landscape) "portrait" else "landscape" +
-                ": konten ${newW}x$newH.",
-        )
-        toast(
-            if (landscape) "HP mengambang portrait bro."
-            else "HP mengambang landscape bro.",
-        )
-        setFloatingContentSize(newW, newH, commit = true)
+        val newW = floatingContentH + floatingChromeWidthPx()
+        val newH = floatingContentW + floatingChromeHeightPx()
+        log("Minta OS memutar jendela freeform ke " +
+            (if (landscape) "portrait" else "landscape") + ": ${newW}x$newH px.")
+        toast(if (landscape) "HP mengambang portrait bro." else "HP mengambang landscape bro.")
+        host.onRequestSystemWindowSize(newW, newH)
     }
 
-    /** Geser jendela dari header (1 jari) + cubit ubah ukuran (2 jari). */
-    private fun attachFloatingDrag(header: View) {
-        var downRawX = 0f
-        var downRawY = 0f
-        var startX = 0
-        var startY = 0
-        var startContentW = 0
-        var scaling = false
-        val scaleDetector = ScaleGestureDetector(
-            context,
-            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                    scaling = true
-                    startContentW = floatingContentW
-                    setFloatingResizePreview(true)
-                    return true
-                }
+    // ------------------------------------------------ Panel Remote AI
+    private fun toggleFloatingRemote() {
+        val panel = floatingRemotePanel ?: return
+        if (panel.visibility == View.VISIBLE) { panel.visibility = View.GONE; return }
+        floatingRecentsPanel?.visibility = View.GONE
+        panel.visibility = View.VISIBLE
+        refreshRemotePanel()
+    }
 
-                override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    setFloatingContentWidth(
-                        (floatingContentW * detector.scaleFactor).roundToInt(),
-                        commit = false,
-                    )
-                    return true
-                }
+    private fun refreshRemotePanel() {
+        remotePanelStatus?.text =
+            "Agent: " + (if (RemoteControl.isAgentPaired()) "terhubung (token aktif)" else "belum terpasangkan") +
+            "\nSesi: " + RemoteControl.status().summary() +
+            "\nKeyboard agent: BlackBerry (Gboard ditekan) — $imeStatus"
+        remotePanelCode?.text = remotePairingCodeShown?.let { "Kode pairing: $it" }
+            ?: "Kode pairing: belum dibuat"
+        remotePanelLog?.text = RemoteControl.recentActions().take(8)
+            .joinToString("\n").ifEmpty { "(belum ada tindakan remote)" }
+    }
 
-                override fun onScaleEnd(detector: ScaleGestureDetector) {
-                    scaling = false
-                    setFloatingResizePreview(false)
-                    setFloatingContentWidth(floatingContentW, commit = true)
-                }
-            },
-        )
-        header.setOnTouchListener { view, event ->
-            scaleDetector.onTouchEvent(event)
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startX = floatingX
-                    startY = floatingY
-                    view.parent?.requestDisallowInterceptTouchEvent(true)
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (!scaling && event.pointerCount == 1) {
-                        floatingX = startX + (event.rawX - downRawX).roundToInt()
-                        floatingY = startY + (event.rawY - downRawY).roundToInt()
-                        // Snap tepi layar ala Windows saat digeser.
-                        val metrics = context.resources.displayMetrics
-                        val snap = dp(18)
-                        if (kotlin.math.abs(floatingX) < snap) floatingX = 0
-                        val maxX = metrics.widthPixels - floatingWindowW
-                        if (maxX > 0 && kotlin.math.abs(floatingX - maxX) < snap) {
-                            floatingX = maxX
-                        }
-                        if (kotlin.math.abs(floatingY) < snap) floatingY = 0
-                        val maxY = metrics.heightPixels - floatingWindowH
-                        if (maxY > 0 && kotlin.math.abs(floatingY - maxY) < snap) {
-                            floatingY = maxY
-                        }
-                        applyFloatingWindowSize()
-                        scheduleFloatingGeometry()
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    view.parent?.requestDisallowInterceptTouchEvent(false)
-                    if (!scaling) {
-                        FloatingSettings.savePosition(prefs, floatingX, floatingY)
-                    }
-                    true
-                }
-                else -> true
-            }
+    private fun buildFloatingRemotePanel(): LinearLayout {
+        val panel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#F2050B18"), 20, Color.parseColor("#1E90FF"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
+            ).apply { setMargins(dp(10), dp(10), dp(10), dp(10)) }
         }
-    }
-
-    /** Resize drag sudut kanan bawah frame HP. */
-    private fun attachFloatingResize(handle: View) {
-        var downRawX = 0f
-        var downRawY = 0f
-        var startContentW = 0
-        handle.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startContentW = floatingContentW
-                    view.parent?.requestDisallowInterceptTouchEvent(true)
-                    setFloatingResizePreview(true)
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    // Gerakan diagonal dirata-rata ke perubahan lebar
-                    // agar rasio portrait tetap dan rasa drag natural.
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    val size = FloatingSettings.size(prefs)
-                    val widthFromDy = dy * size.vdWidth / size.vdHeight
-                    setFloatingContentWidth(
-                        startContentW + ((dx + widthFromDy) / 2f).roundToInt(),
-                        commit = false,
-                    )
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    view.parent?.requestDisallowInterceptTouchEvent(false)
-                    setFloatingResizePreview(false)
-                    setFloatingContentWidth(floatingContentW, commit = true)
-                    true
-                }
-                else -> true
-            }
+        panel.addView(text("Remote AI", 17f, C.text, bold = true))
+        remotePanelStatus = text("", 12.5f, C.textDim).apply {
+            setLineSpacing(0f, 1.35f)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
         }
-    }
-
-    /**
-     * Resize drag tepi/sudut (v3.3.2). edges: 1=kiri 2=kanan 4=atas
-     * 8=bawah. Kunci rasio ON: skala uniform mengikuti gerakan
-     * dominan, tepi seberang tetap. OFF: lebar/tinggi bebas.
-     */
-    private fun attachFloatingEdgeResize(handle: View, edges: Int) {
-        var downRawX = 0f
-        var downRawY = 0f
-        var startW = 0
-        var startH = 0
-        handle.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startW = floatingContentW
-                    startH = floatingContentH
-                    view.parent?.requestDisallowInterceptTouchEvent(true)
-                    view.background = rounded(Color.argb(110, 229, 57, 53), 8)
-                    setFloatingResizePreview(true)
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    var newW = startW
-                    var newH = startH
-                    if (edges and 2 != 0) newW = startW + dx.roundToInt()
-                    if (edges and 1 != 0) newW = startW - dx.roundToInt()
-                    if (edges and 8 != 0) newH = startH + dy.roundToInt()
-                    if (edges and 4 != 0) newH = startH - dy.roundToInt()
-                    // Snap tepi layar ala Windows: tepi yang ditarik
-                    // dalam 18dp dari tepi layar menempel persis.
-                    val metrics = context.resources.displayMetrics
-                    val snap = dp(18)
-                    if (edges and 2 != 0) {
-                        val right = floatingX + newW + floatingChromeWidthPx()
-                        if (kotlin.math.abs(right - metrics.widthPixels) < snap) {
-                            newW = metrics.widthPixels - floatingX -
-                                floatingChromeWidthPx()
-                        }
-                    }
-                    if (edges and 1 != 0) {
-                        val right = floatingX + floatingWindowW
-                        val left = right - newW - floatingChromeWidthPx()
-                        if (kotlin.math.abs(left) < snap) {
-                            newW = right - floatingChromeWidthPx()
-                        }
-                    }
-                    if (edges and 8 != 0) {
-                        val bottom = floatingY + newH + floatingChromeHeightPx()
-                        if (kotlin.math.abs(bottom - metrics.heightPixels) < snap) {
-                            newH = metrics.heightPixels - floatingY -
-                                floatingChromeHeightPx()
-                        }
-                    }
-                    if (edges and 4 != 0) {
-                        val bottom = floatingY + floatingWindowH
-                        val top = bottom - newH - floatingChromeHeightPx()
-                        if (kotlin.math.abs(top) < snap) {
-                            newH = bottom - floatingChromeHeightPx()
-                        }
-                    }
-                    if (FloatingSettings.lockRatio(prefs) && startW > 0) {
-                        val horizontal = edges and 3 != 0
-                        val scale = if (horizontal) {
-                            newW.toFloat() / startW
-                        } else {
-                            newH.toFloat() / startH
-                        }
-                        newW = (startW * scale).roundToInt()
-                        newH = (startH * scale).roundToInt()
-                    }
-                    setFloatingContentSize(
-                        newW, newH, commit = false,
-                        anchorRight = edges and 1 != 0,
-                        anchorBottom = edges and 4 != 0,
-                    )
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    view.parent?.requestDisallowInterceptTouchEvent(false)
-                    view.background = null
-                    setFloatingResizePreview(false)
-                    setFloatingContentSize(
-                        floatingContentW, floatingContentH, commit = true,
-                        anchorRight = edges and 1 != 0,
-                        anchorBottom = edges and 4 != 0,
-                    )
-                    true
-                }
-                else -> true
-            }
+        panel.addView(remotePanelStatus)
+        remotePanelCode = text("", 20f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#0A1B33"), 14, Color.parseColor("#1E90FF"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
         }
-    }
-
-    /** Pill: ketuk memulihkan, seret memindah. */
-    private fun attachFloatingPillDrag(pill: View) {
-        var downRawX = 0f
-        var downRawY = 0f
-        var startX = 0
-        var startY = 0
-        var moved = false
-        pill.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startX = floatingX
-                    startY = floatingY
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (hypot(dx, dy) > dp(8)) moved = true
-                    if (moved) {
-                        floatingX = startX + dx.roundToInt()
-                        floatingY = startY + dy.roundToInt()
-                        applyFloatingWindowSize()
-                        scheduleFloatingGeometry()
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) {
-                        setFloatingMinimized(false)
-                    } else {
-                        FloatingSettings.savePosition(prefs, floatingX, floatingY)
-                    }
-                    true
-                }
-                else -> true
+        panel.addView(remotePanelCode)
+        fun row(vararg buttons: Pair<String, () -> Unit>) {
+            val r = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
             }
+            buttons.forEach { (label, action) ->
+                r.addView(pillButton(label) { action() }.apply {
+                    textSize = 12.5f
+                    layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+                        .apply { marginEnd = dp(4) }
+                })
+            }
+            panel.addView(r)
         }
+        row("Pairing Agent" to {
+            remotePairingCodeShown = RemoteControl.newPairingCode()
+            refreshRemotePanel()
+        }, "Salin Kode" to {
+            val code = remotePairingCodeShown
+            if (code == null) toast("Buat kode pairing dulu bro.") else {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Kode pairing Remote AI", code))
+                toast("Kode pairing disalin bro.")
+            }
+        })
+        row("Uji Screenshot VD" to {
+            RemoteControl.screenshot { bmp ->
+                if (bmp == null) toast("Screenshot VD gagal / sesi belum hidup bro.")
+                else {
+                    remotePanelShot?.setImageBitmap(bmp)
+                    remotePanelShot?.visibility = View.VISIBLE
+                }
+                refreshRemotePanel()
+            }
+        }, "Cabut Pairing" to {
+            RemoteControl.revokeAgent(); remotePairingCodeShown = null; refreshRemotePanel()
+        })
+        remotePanelShot = ImageView(context).apply {
+            visibility = View.GONE
+            adjustViewBounds = true
+            layoutParams = LinearLayout.LayoutParams(-1, dp(180)).apply { topMargin = dp(8) }
+        }
+        panel.addView(remotePanelShot)
+        panel.addView(text("Log tindakan remote", 13f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+        })
+        remotePanelLog = text("", 11.5f, C.textDim).apply {
+            setLineSpacing(0f, 1.3f)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) }
+        }
+        panel.addView(remotePanelLog)
+        panel.addView(pillButton("STOP Remote + HP Mengambang", primary = true) {
+            log("STOP dari panel Remote AI.")
+            exitSession()
+        }.apply { layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(10) } })
+        panel.addView(pillButton("Tutup Panel") {
+            panel.visibility = View.GONE
+        }.apply { layoutParams = LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(6) } })
+        floatingRemotePanel = panel
+        return panel
     }
-
     private fun buildSetupOverlay(): LinearLayout {
         val locale = Locale("id", "ID")
         val now = Date()
@@ -5357,7 +4964,7 @@ class SessionController(
                 windowHeightPx = floatingWindowH,
                 minimized = floatingMinimized,
                 homeMode = homeMode,
-                keyboardMode = FloatingSettings.keyboard(prefs),
+                keyboardMode = "blackberry (agent; Gboard ditekan) — $imeStatus",
                 uiFps = uiFps,
                 strategy = displayStrategy,
             )

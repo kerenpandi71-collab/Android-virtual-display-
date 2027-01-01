@@ -25,6 +25,7 @@ import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -68,6 +69,11 @@ class MainActivity : Activity() {
     private lateinit var accessibilityStatusText: TextView
     private lateinit var sessionStatusText: TextView
     private lateinit var startButton: Button
+    private var remoteStatusText: TextView? = null
+    private var remoteCodeText: TextView? = null
+    private var remoteLogText: TextView? = null
+    private var remoteShotView: ImageView? = null
+    private var remotePairingCodeShown: String? = null
 
     // Layar Pengaturan
     private lateinit var settingsShizukuStatus: TextView
@@ -84,8 +90,6 @@ class MainActivity : Activity() {
     }
     private val floatingSizeChips = mutableListOf<TextView>()
     private val floatingFpsChips = mutableListOf<TextView>()
-    private val floatingKeyboardChips = mutableListOf<TextView>()
-    private val floatingLockChips = mutableListOf<TextView>()
     private val homeModeChips = mutableListOf<TextView>()
     private lateinit var homeChoiceBox: LinearLayout
 
@@ -341,7 +345,8 @@ class MainActivity : Activity() {
         content.addView(guideText(
             "Jendela bentuk HP melayang di atas layar utama. " +
                 "Aplikasi diluncurkan dari dalamnya, di luar jendela " +
-                "HP-mu tetap bebas dipakai. Seret tepi jendela untuk " +
+                "HP-mu tetap bebas dipakai. Jendela freeform Android, " +
+                "seret tepi jendela sistem untuk " +
                 "mengubah ukuran, STOP merah untuk berhenti.",
         ))
 
@@ -370,6 +375,63 @@ class MainActivity : Activity() {
             textSize = 16f
             layoutParams = fullWidth(56, topMarginDp = 12)
         })
+
+        // Panel Remote AI terlihat di layar utama (v4.1.0)
+        content.addView(sectionTitle("Remote AI"))
+        remoteStatusText = guideText("")
+        content.addView(remoteStatusText)
+        remoteCodeText = text("Kode pairing: belum dibuat", 20f, C.text, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(C.panel, 16, C.outline)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+        }
+        content.addView(remoteCodeText)
+        fun remoteRow(a: String, b: String, fa: () -> Unit, fb: () -> Unit) {
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+            }
+            r.addView(pillButton(a, primary = true) { fa() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginEnd = dp(6) }
+            })
+            r.addView(pillButton(b) { fb() }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginStart = dp(6) }
+            })
+            content.addView(r)
+        }
+        remoteRow("Pairing Agent", "Salin Kode", {
+            remotePairingCodeShown = RemoteControl.newPairingCode(); refresh()
+        }, {
+            val code = remotePairingCodeShown
+            if (code == null) toast("Buat kode pairing dulu bro.") else {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Kode pairing Remote AI", code))
+                toast("Kode pairing disalin bro.")
+            }
+        })
+        remoteRow("Uji Screenshot VD", "Cabut Pairing", {
+            RemoteControl.screenshot { bmp ->
+                runOnUiThread {
+                    if (bmp == null) toast("Screenshot VD gagal / HP Mengambang belum hidup bro.")
+                    else { remoteShotView?.setImageBitmap(bmp); remoteShotView?.visibility = View.VISIBLE }
+                    refresh()
+                }
+            }
+        }, { RemoteControl.revokeAgent(); remotePairingCodeShown = null; refresh() })
+        remoteShotView = ImageView(this).apply {
+            visibility = View.GONE; adjustViewBounds = true
+            layoutParams = LinearLayout.LayoutParams(-1, dp(260)).apply { topMargin = dp(10) }
+        }
+        content.addView(remoteShotView)
+        content.addView(text("Log tindakan remote", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) }
+        })
+        remoteLogText = guideText("(belum ada tindakan remote)")
+        content.addView(remoteLogText)
+        content.addView(pillButton("STOP Remote + HP Mengambang", primary = true) {
+            RemoteControl.stop(); handler.postDelayed({ refresh() }, 600)
+        }.apply { layoutParams = fullWidth(52, topMarginDp = 10) })
 
         content.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -568,8 +630,8 @@ class MainActivity : Activity() {
         content.addView(guideText(
             "Jendela bentuk HP melayang di atas layar utama; " +
                 "di luar jendela layar utama tidak diambil alih. " +
-                "Geser header untuk memindah, seret tepi/sudut " +
-                "untuk mengubah ukuran, – minimize jadi pill, " +
+                "Jendela freeform bawaan Android: geser/ubah ukuran " +
+                "dari tepi jendela sistem, – minimize sistem, " +
                 "STOP merah selalu terlihat.",
         ))
         content.addView(pillButton("Buat HP Mengambang", primary = true) {
@@ -610,46 +672,6 @@ class MainActivity : Activity() {
             )
             refresh()
         })
-        content.addView(text("Kunci rasio HP saat resize", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(16); bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(listOf("Terkunci 🔒", "Bebas 🔓"), floatingLockChips) { index ->
-            FloatingSettings.setLockRatio(prefs, index == 0)
-            DiagLog.append(
-                "Kunci rasio HP mengambang dipilih: " +
-                    if (index == 0) "terkunci" else "bebas",
-            )
-            refresh()
-        })
-        content.addView(text("Keyboard HP mengambang", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(16); bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(
-            listOf("Normal (bawaan)", "BlackBerry"), floatingKeyboardChips,
-        ) { index ->
-            FloatingSettings.setKeyboard(
-                prefs, if (index == 0) "normal" else "blackberry",
-            )
-            DiagLog.append(
-                "Keyboard HP mengambang dipilih: " +
-                    if (index == 0) "normal" else "BlackBerry",
-            )
-            refresh()
-        })
-        content.addView(guideText(
-            "Normal: keyboard Android bawaanmu berjalan seperti biasa, " +
-                "tidak diganti. BlackBerry: panel keyboard BlackBerry " +
-                "di dalam jendela HP dan keyboard Android tidak muncul; " +
-                "keyboard aslimu dipulihkan persis saat HP mengambang " +
-                "berhenti. Fondasi remote control AI internal sudah ada " +
-                "di dalam aplikasi (launchApp/tap/swipe/text/key/status/" +
-                "screenshot/STOP) tanpa server dan tanpa shell bebas; " +
-                "rencana tahap berikut ada di docs/REMOTE-CONTROL.md.",
-        ))
         content.addView(text("Home di dalam jendela", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -820,6 +842,14 @@ class MainActivity : Activity() {
                 if (running) "● Berjalan" else "● Berhenti",
             )
             sessionStatusText.setTextColor(if (running) C.green else C.textDim)
+            remoteStatusText?.text =
+                "Agent: " + (if (RemoteControl.isAgentPaired()) "terhubung (token aktif)" else "belum terpasangkan") +
+                "\nSesi: " + RemoteControl.status().summary() +
+                "\nKeyboard agent: BlackBerry (Gboard ditekan selama sesi, IME asli dipulihkan saat STOP)"
+            remoteCodeText?.text = remotePairingCodeShown?.let { "Kode pairing: $it" }
+                ?: "Kode pairing: belum dibuat"
+            remoteLogText?.text = RemoteControl.recentActions().take(8)
+                .joinToString("\n").ifEmpty { "(belum ada tindakan remote)" }
             setTextIfChanged(
                 startButton,
                 if (running) "STOP HP Mengambang" else "Buat HP Mengambang",
@@ -841,15 +871,6 @@ class MainActivity : Activity() {
             }
             floatingFpsChips.forEachIndexed { i, chip ->
                 styleChip(chip, (i == 0) == FloatingSettings.fpsOverlay(prefs))
-            }
-            floatingKeyboardChips.forEachIndexed { i, chip ->
-                styleChip(
-                    chip,
-                    (i == 0) == (FloatingSettings.keyboard(prefs) == "normal"),
-                )
-            }
-            floatingLockChips.forEachIndexed { i, chip ->
-                styleChip(chip, (i == 0) == FloatingSettings.lockRatio(prefs))
             }
             val homeMode = prefs.getString("home_mode", "system") ?: "system"
             homeModeChips.forEachIndexed { i, chip ->
@@ -879,13 +900,8 @@ class MainActivity : Activity() {
 
     private fun onStartButton() {
         if (OverlayBridge.overlayRunning) {
-            OverlayBridge.handler?.stopOverlay()
-            handler.postDelayed({ refresh() }, 400)
-            return
-        }
-        if (!OverlayBridge.isAccessibilityEnabled(this)) {
-            toast("Aktifkan aksesibilitas Virtual Display dulu bro.")
-            showScreen(settings = true)
+            RemoteControl.stop()
+            handler.postDelayed({ refresh() }, 600)
             return
         }
         if (!shizukuReady()) {
@@ -893,21 +909,13 @@ class MainActivity : Activity() {
             showScreen(settings = true)
             return
         }
-        val handlerService = OverlayBridge.handler
-        if (handlerService == null) {
-            toast(
-                "Aksesibilitas aktif tapi layanan belum terhubung — " +
-                    "tunggu sebentar atau matikan-nyalakan di Pengaturan.",
-            )
-            refresh()
-            return
+        FloatingWindowActivity.launchFreeform(this) { ok, how ->
+            runOnUiThread {
+                toast(if (ok) "HP Mengambang dibuat ($how) — ubah ukuran dari tepi jendela Android, STOP merah untuk berhenti."
+                      else "Gagal membuat HP Mengambang: $how")
+                refresh()
+            }
         }
-        if (handlerService.startOverlay()) {
-            toast("HP Mengambang dibuat — STOP merah untuk berhenti.")
-        } else {
-            toast("HP Mengambang sudah jalan bro.")
-        }
-        handler.postDelayed({ refresh() }, 400)
     }
 
     /** Mulai HP Mengambang: set mode floating lalu jalur mulai yang sama. */

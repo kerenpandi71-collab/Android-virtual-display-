@@ -1,7 +1,17 @@
 # Remote Control HP Mengambang — fondasi dan rencana
 
-Status v4.0.0: **fondasi internal + pairing token lokal, belum AI
-penuh, belum ada jaringan.** Mode satu-satunya HP Mengambang. Dokumen ini mencatat apa yang sudah ada dan rencana
+Status v4.1.0: **panel Remote AI terlihat + pairing token lokal, belum AI
+penuh, belum ada jaringan.** Panel ada di layar utama aplikasi dan
+tombol Remote di header jendela: Pairing Agent (kode 6 digit + salin),
+status agent, cabut pairing, Uji Screenshot VD (hasil tampil), log
+tindakan, STOP. Jendela HP Mengambang adalah floating window/freeform
+bawaan Android (windowingMode=5 via Shizuku); resize/geser oleh OS,
+tanpa pegangan resize buatan aplikasi. Selama sesi, keyboard agent
+adalah BlackBerry kita: IME BlackBerry aktif sementara (secure
+settings, metode cache) + penjaga IME menekan Gboard, teks agent masuk
+lewat jalur keyboard BlackBerry/InputConnection satu jalur, IME asli
+dipulihkan persis saat STOP/sesi selesai. Status keyboard tampil di
+panel Remote AI. Mode satu-satunya HP Mengambang. Dokumen ini mencatat apa yang sudah ada dan rencana
 tahap berikut agar tidak ada jalur kontrol yang dibuka tanpa
 autentikasi.
 

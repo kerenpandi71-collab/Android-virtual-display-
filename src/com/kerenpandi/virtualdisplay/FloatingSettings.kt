@@ -39,15 +39,7 @@ object FloatingSettings {
     private const val KEY_KEYBOARD = "floating_keyboard"
     private const val KEY_POS_X = "floating_pos_x"
     private const val KEY_POS_Y = "floating_pos_y"
-    private const val KEY_LOCK_RATIO = "floating_lock_ratio"
 
-    /** Kunci rasio HP saat resize tepi/sudut (default ON, v3.3.2). */
-    fun lockRatio(prefs: SharedPreferences): Boolean =
-        prefs.getBoolean(KEY_LOCK_RATIO, true)
-
-    fun setLockRatio(prefs: SharedPreferences, locked: Boolean) {
-        prefs.edit().putBoolean(KEY_LOCK_RATIO, locked).apply()
-    }
 
     fun sizeIndex(prefs: SharedPreferences): Int =
         prefs.getInt(KEY_SIZE, DEFAULT_SIZE_INDEX).coerceIn(SIZES.indices)

@@ -39,3 +39,8 @@ pengguna). Paket ini disiapkan jadi bagian fitur Muse Manager.
 
 `bash build.sh` (keystore lokal tidak ikut paket; buat keystore
 sendiri untuk Muse Manager). minSdk 26, targetSdk 34, Shizuku wajib.
+
+## v4.1.0
+- Jendela = FloatingWindowActivity freeform sistem (windowingMode=5); OS resize/geser.
+- Panel Remote AI terlihat di MainActivity + header jendela.
+- Keyboard agent selalu BlackBerry; Gboard ditekan; IME asli dipulihkan saat STOP.
