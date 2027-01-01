@@ -866,35 +866,65 @@ class SessionController(
         dp(floatingMarginDp * 2 + floatingBezelDp * 2)
 
     /**
+     * Batas HP MINI (v4.3.1): jendela tidak pernah raksasa/fullscreen.
+     * Portrait maks 72% lebar x 78% tinggi layar; landscape maks
+     * 92% x 55%. Semua jalur (awal, geometri tersimpan, resize,
+     * layout feedback, putar) lewat clamp ini.
+     */
+    private fun clampFloatingContent(wIn: Int, hIn: Int): Pair<Int, Int> {
+        val m = context.resources.displayMetrics
+        val landscape = wIn > hIn
+        val maxWinW = (m.widthPixels * if (landscape) 0.92f else 0.72f).roundToInt()
+        val maxWinH = (m.heightPixels * if (landscape) 0.55f else 0.78f).roundToInt()
+        val maxW = (maxWinW - floatingChromeWidthPx()).coerceAtLeast(dp(150))
+        val maxH = (maxWinH - floatingChromeHeightPx()).coerceAtLeast(dp(160))
+        var w = wIn.coerceAtLeast(dp(150)); var h = hIn.coerceAtLeast(dp(160))
+        val scale = minOf(1f, maxW.toFloat() / w, maxH.toFloat() / h)
+        if (scale < 1f) { w = (w * scale).roundToInt(); h = (h * scale).roundToInt() }
+        return w.coerceIn(dp(150), maxW) to h.coerceIn(dp(160), maxH)
+    }
+
+    /** Reset ukuran+posisi ke HP mini Kecil, kanan atas layar. */
+    private fun resetFloatingMini() {
+        val m = context.resources.displayMetrics
+        val size = FloatingSettings.SIZES[1] // Kecil
+        val (w, h) = clampFloatingContent(size.vdWidth, size.vdHeight)
+        floatingMinimized = false
+        floatingFrameView?.let { f ->
+            if (f is LinearLayout) for (i in 1 until f.childCount)
+                f.getChildAt(i).visibility = View.VISIBLE
+        }
+        setFloatingContentSize(w, h, commit = true)
+        floatingX = (m.widthPixels - floatingWindowW - dp(10)).coerceAtLeast(0)
+        floatingY = dp(36)
+        scheduleFloatingGeometry(); saveFloatingGeometry()
+        log("HP mengambang direset ke HP mini: jendela ${floatingWindowW}x$floatingWindowH px di ($floatingX,$floatingY).")
+        toast("HP mini direset bro.")
+    }
+
+    /**
      * Hitung ukuran konten awal: persis ukuran VD preset (buffer 1:1
      * ukuran tampil), diperkecil proporsional hanya bila jendela
      * tidak muat tinggi/lebar layar utama (mis. keyboard BlackBerry).
      */
     private fun floatingInitialContent(): Pair<Int, Int> {
         val size = FloatingSettings.size(prefs)
-        val metrics = context.resources.displayMetrics
-        val maxContentW = metrics.widthPixels - floatingChromeWidthPx() - dp(8)
-        val maxContentH = metrics.heightPixels - floatingChromeHeightPx() - dp(24)
-        var w = size.vdWidth.coerceAtMost(maxContentW)
-        var h = (w.toFloat() * size.vdHeight / size.vdWidth).roundToInt()
-        if (h > maxContentH) {
-            h = maxContentH
-            w = (h.toFloat() * size.vdWidth / size.vdHeight).roundToInt()
-        }
-        return w.coerceAtLeast(dp(150)) to h.coerceAtLeast(dp(300))
+        return clampFloatingContent(size.vdWidth, size.vdHeight)
     }
 
     private fun applyFloatingWindowSize() {
         floatingWindowW = floatingContentW + floatingChromeWidthPx()
         floatingWindowH = floatingContentH + floatingChromeHeightPx()
         val metrics = context.resources.displayMetrics
-        val clampW = if (floatingMinimized) dp(212) else floatingWindowW
+        val winH = if (floatingMinimized) {
+            dp(floatingMarginDp * 2 + floatingBezelDp * 2 + floatingHeaderDp)
+        } else floatingWindowH
+        // Selalu utuh di dalam layar: header/STOP tidak bisa keluar.
         floatingX = floatingX.coerceIn(
-            -clampW + dp(72),
-            (metrics.widthPixels - dp(72)).coerceAtLeast(0),
+            0, (metrics.widthPixels - floatingWindowW).coerceAtLeast(0),
         )
         floatingY = floatingY.coerceIn(
-            0, (metrics.heightPixels - dp(56)).coerceAtLeast(0),
+            0, (metrics.heightPixels - winH).coerceAtLeast(0),
         )
     }
 
@@ -970,8 +1000,7 @@ class SessionController(
     private fun setFloatingContentSize(
         newWidthPx: Int, newHeightPx: Int, commit: Boolean,
     ) {
-        val w = newWidthPx.coerceAtLeast(dp(120))
-        val h = newHeightPx.coerceAtLeast(dp(160))
+        val (w, h) = clampFloatingContent(newWidthPx, newHeightPx)
         if (w == floatingContentW && h == floatingContentH && !commit) return
         floatingContentW = w
         floatingContentH = h
@@ -1083,12 +1112,16 @@ class SessionController(
         val savedW = prefs.getInt("floating_content_w", 0)
         val savedH = prefs.getInt("floating_content_h", 0)
         val metrics0 = context.resources.displayMetrics
-        val contentW = if (savedW >= dp(150)) {
-            savedW.coerceAtMost(metrics0.widthPixels - floatingChromeWidthPx() - dp(8))
-        } else initialW
-        val contentH = if (savedH >= dp(240)) {
-            savedH.coerceAtMost(metrics0.heightPixels - floatingChromeHeightPx() - dp(24))
-        } else initialH
+        val savedLandscape = savedW > savedH
+        val maxSavedW = (metrics0.widthPixels * if (savedLandscape) 0.92f else 0.72f).roundToInt() - floatingChromeWidthPx()
+        val maxSavedH = (metrics0.heightPixels * if (savedLandscape) 0.55f else 0.78f).roundToInt() - floatingChromeHeightPx()
+        val oversized = savedW > maxSavedW || savedH > maxSavedH
+        if (oversized) log(
+            "Geometri HP mengambang tersimpan ${savedW}x$savedH px terlalu besar, direset ke HP mini Kecil.",
+        )
+        val (contentW, contentH) = if (!oversized && savedW >= dp(150) && savedH >= dp(240)) {
+            clampFloatingContent(savedW, savedH)
+        } else initialW to initialH
         floatingContentW = contentW
         floatingContentH = contentH
         floatingVdW = contentW
@@ -1176,6 +1209,9 @@ class SessionController(
             layoutParams = LinearLayout.LayoutParams(dp(58), dp(floatingHeaderDp))
             setOnClickListener { toggleFloatingRemote() }
         })
+        header.addView(floatingHeaderButton(
+            "⌖", description = "Reset ukuran dan posisi HP mini",
+        ) { resetFloatingMini() })
         header.addView(floatingHeaderButton(
             "⟳", description = "Putar HP mengambang portrait landscape",
         ) { rotateFloating() })
@@ -1395,13 +1431,8 @@ class SessionController(
                                     newH = startContentH + delta
                                     newW = (newH / ratio).roundToInt()
                                 }
-                                val maxW = metrics.widthPixels -
-                                    floatingChromeWidthPx() - dp(8)
-                                val maxH = metrics.heightPixels -
-                                    floatingChromeHeightPx() - dp(24)
-                                newW = newW.coerceIn(dp(150), maxW)
-                                newH = (newW * ratio).roundToInt()
-                                    .coerceIn(dp(240), maxH)
+                                val (cw, ch) = clampFloatingContent(newW, newH)
+                                newW = cw; newH = ch
                                 if (fromLeft) {
                                     floatingX = startX +
                                         (startContentW - newW)
@@ -1582,12 +1613,8 @@ class SessionController(
     private fun rotateFloating() {
         val landscape = floatingContentW > floatingContentH
         val metrics = context.resources.displayMetrics
-        val newContentW = floatingContentH.coerceAtMost(
-            metrics.widthPixels - floatingChromeWidthPx() - dp(8),
-        )
-        val newContentH = floatingContentW.coerceAtMost(
-            metrics.heightPixels - floatingChromeHeightPx() - dp(24),
-        )
+        val (newContentW, newContentH) =
+            clampFloatingContent(floatingContentH, floatingContentW)
         setFloatingContentSize(newContentW, newContentH, commit = true)
         scheduleFloatingGeometry()
         saveFloatingGeometry()
