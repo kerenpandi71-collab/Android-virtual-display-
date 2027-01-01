@@ -45,6 +45,7 @@ object RemoteControl {
         fun remoteKey(keyCode: Int): Boolean
         fun remoteStatus(): Status
         fun remoteScreenshot(callback: (Bitmap?) -> Unit)
+        fun remoteTree(): String
         fun remoteStop()
     }
 
@@ -204,6 +205,68 @@ object RemoteControl {
                 callback(null)
             }
         }
+    }
+
+    /**
+     * Baca teks/tree HANYA jendela di display mengambang (filter
+     * displayId di layanan aksesibilitas); layar utama tidak pernah
+     * dibaca. Kosong bila sesi mati/tree tidak tersedia.
+     */
+    fun readTree(): String {
+        val current = target ?: run {
+            record("readTree ditolak: HP mengambang tidak berjalan")
+            return ""
+        }
+        val tree = try { current.remoteTree() } catch (e: Throwable) { "" }
+        record("readTree -> ${tree.length} karakter")
+        return tree
+    }
+
+    // ---- Pairing token lokal untuk agent berikutnya (v4.0.0) ----
+    // Belum ada jaringan: token hanya gerbang antarmuka lokal.
+    // Kode pairing 6 digit dibuat pengguna di Pengaturan, agent
+    // menukarnya sekali jadi token; perintah ber-token wajib lolos
+    // [authorize] sebelum dispatch. Token tidak dicatat ke log.
+    @Volatile private var pairingCode: String? = null
+    @Volatile private var agentToken: String? = null
+
+    fun newPairingCode(): String {
+        val code = (100000..999999).random().toString()
+        pairingCode = code
+        record("kode pairing remote dibuat (berlaku sekali)")
+        return code
+    }
+
+    /** Tukar kode pairing jadi token agent; null bila salah. */
+    fun pair(code: String): String? {
+        val expected = pairingCode ?: return null
+        if (!constantTimeEquals(code.trim(), expected)) {
+            record("pairing ditolak: kode salah")
+            return null
+        }
+        pairingCode = null
+        val token = java.util.UUID.randomUUID().toString()
+        agentToken = token
+        record("agent terpasangkan (token diterbitkan)")
+        return token
+    }
+
+    fun authorize(token: String?): Boolean {
+        val expected = agentToken ?: return false
+        return token != null && constantTimeEquals(token, expected)
+    }
+
+    fun revokeAgent() {
+        agentToken = null
+        pairingCode = null
+        record("token agent dicabut")
+    }
+
+    private fun constantTimeEquals(a: String, b: String): Boolean {
+        if (a.length != b.length) return false
+        var diff = 0
+        for (i in a.indices) diff = diff or (a[i].code xor b[i].code)
+        return diff == 0
     }
 
     /** STOP darurat: sama persis tombol STOP merah di frame/pill. */

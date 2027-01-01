@@ -24,11 +24,9 @@ import android.view.WindowInsetsController
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
-import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import rikka.shizuku.Shizuku
@@ -75,7 +73,6 @@ class MainActivity : Activity() {
     private lateinit var settingsShizukuStatus: TextView
     private lateinit var settingsShizukuButton: Button
     private lateinit var settingsAccessibilityStatus: TextView
-    private lateinit var imeStatusText: TextView
     private lateinit var diagnosticsText: TextView
     private lateinit var diagLogText: TextView
     private var lastDiagLogShown: String? = null
@@ -85,40 +82,16 @@ class MainActivity : Activity() {
     private fun setTextIfChanged(view: android.widget.TextView, text: String) {
         if (view.text?.toString() != text) view.text = text
     }
-    private lateinit var scrollVerticalSlider: SeekBar
-    private lateinit var scrollVerticalValue: TextView
-    private lateinit var scrollHorizontalSlider: SeekBar
-    private lateinit var scrollHorizontalValue: TextView
-    private lateinit var scrollSpeedSlider: SeekBar
-    private lateinit var scrollSpeedValue: TextView
-    private val displayModeChips = mutableListOf<TextView>()
     private val floatingSizeChips = mutableListOf<TextView>()
     private val floatingFpsChips = mutableListOf<TextView>()
     private val floatingKeyboardChips = mutableListOf<TextView>()
+    private val floatingLockChips = mutableListOf<TextView>()
     private val homeModeChips = mutableListOf<TextView>()
     private lateinit var homeChoiceBox: LinearLayout
-    private val presetChips = mutableListOf<TextView>()
-    private val dpiChips = mutableListOf<TextView>()
-    private val renderScaleChips = mutableListOf<TextView>()
-    private val predictionChips = mutableListOf<TextView>()
-    private val predictionStrengthChips = mutableListOf<TextView>()
-    private val fastAnimationChips = mutableListOf<TextView>()
-    private val hoverChips = mutableListOf<TextView>()
-    private lateinit var smoothSummary: TextView
-    private lateinit var smoothRestoreButton: Button
-    private lateinit var customPanel: LinearLayout
-    private lateinit var customSummary: TextView
-    private lateinit var customWidthInput: EditText
-    private lateinit var customHeightInput: EditText
-    private lateinit var customDpiInput: EditText
 
     private val prefs by lazy {
         getSharedPreferences("virtual_display", Context.MODE_PRIVATE)
     }
-    private val presetLabels = listOf(
-        "Sesuai layar", "1280 × 720", "1920 × 1080", "1080 × 1920", "Custom",
-    )
-    private val dpiOptions = listOf(240, 320, 420, 160, 192)
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         runOnUiThread { refresh() }
@@ -344,211 +317,6 @@ class MainActivity : Activity() {
     }
 
     /** Kolom angka resolusi custom: hanya digit, gaya sama dengan chip. */
-    private fun numberInput(label: String, value: Int): EditText =
-        EditText(this).apply {
-            setText(value.toString())
-            hint = label
-            contentDescription = label
-            inputType = InputType.TYPE_CLASS_NUMBER
-            imeOptions = EditorInfo.IME_ACTION_DONE
-            isSingleLine = true
-            gravity = Gravity.CENTER
-            textSize = 16f
-            setTextColor(C.text)
-            setHintTextColor(C.textDim)
-            background = rounded(C.surfaceHigh, 14, C.outline)
-            setPadding(dp(8), dp(12), dp(8), dp(12))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-        }
-
-    private fun labeledInput(label: String, input: EditText): LinearLayout =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
-            )
-            addView(text(label, 12.5f, C.textDim, bold = true).apply {
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = dp(6) }
-            })
-            addView(input)
-        }
-
-    /**
-     * Panel resolusi Custom (tampil saat chip Custom dipilih): isian
-     * Lebar/Tinggi/DPI, Terapkan dengan validasi ramah, Reset Custom.
-     * Nilai tersimpan persisten; berlaku sesi berikutnya mode
-     * BlackBerry maupun Fullscreen, aspek beda = letterbox.
-     */
-    private fun buildCustomPanel(): LinearLayout {
-        val saved = ResolutionSettings.read(prefs)
-        customSummary = text(saved.summary(), 14f, C.red, bold = true)
-        customWidthInput = numberInput("Lebar (px)", saved.width)
-        customHeightInput = numberInput("Tinggi (px)", saved.height)
-        customDpiInput = numberInput("DPI custom", saved.dpi)
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(C.surface, 16, C.outline)
-            setPadding(dp(16), dp(14), dp(16), dp(16))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(12) }
-            visibility = View.GONE
-        }
-        panel.addView(customSummary)
-        panel.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(12) }
-            addView(labeledInput("Lebar (px)", customWidthInput))
-            addView(labeledInput("Tinggi (px)", customHeightInput).apply {
-                (layoutParams as LinearLayout.LayoutParams).marginStart = dp(8)
-            })
-            addView(labeledInput("DPI custom", customDpiInput).apply {
-                (layoutParams as LinearLayout.LayoutParams).marginStart = dp(8)
-            })
-        })
-        panel.addView(guideText(
-            "Lebar/tinggi ${ResolutionSettings.MIN_SIZE}–" +
-                "${ResolutionSettings.MAX_SIZE} px, DPI " +
-                "${ResolutionSettings.MIN_DPI}–${ResolutionSettings.MAX_DPI}. " +
-                "Aspek yang beda dari area tampilan ditampilkan letterbox " +
-                "(bar hitam, gambar tidak gepeng) dan sentuhan/kursor " +
-                "tetap akurat. Makin besar dari area tampil (lebar 720px " +
-                "di mode BlackBerry), makin berat GPU menggambarnya — " +
-                "untuk rasa paling mulus pakai \"Sesuai layar\" (1:1). " +
-                "di Redmi 12C. DPI custom ini yang dipakai saat Custom " +
-                "dipilih; chip DPI di bawah untuk preset lain.",
-        ))
-        panel.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(14) }
-            addView(pillButton("Terapkan", primary = true) {
-                applyCustomResolution()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
-                    .apply { marginEnd = dp(6) }
-            })
-            addView(pillButton("Reset Custom") {
-                val defaults = ResolutionSettings.reset(prefs)
-                customWidthInput.setText(defaults.width.toString())
-                customHeightInput.setText(defaults.height.toString())
-                customDpiInput.setText(defaults.dpi.toString())
-                customSummary.text = defaults.summary()
-                DiagLog.append(
-                    "Resolusi custom direset: ${defaults.summary()}",
-                )
-                toast("Custom direset bro: ${defaults.summary()}.")
-                refresh()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
-                    .apply { marginStart = dp(6) }
-            })
-        })
-        return panel
-    }
-
-    private fun applyCustomResolution() {
-        val widthText = customWidthInput.text.toString()
-        val heightText = customHeightInput.text.toString()
-        val dpiText = customDpiInput.text.toString()
-        val error = ResolutionSettings.validate(widthText, heightText, dpiText)
-        if (error != null) {
-            // Nilai invalid tidak disimpan; isian pengguna tidak diubah.
-            toast(error)
-            return
-        }
-        val values = ResolutionSettings.parse(widthText, heightText, dpiText)
-        ResolutionSettings.save(prefs, values)
-        prefs.edit()
-            .putInt("selected_preset", ResolutionSettings.CUSTOM_PRESET_INDEX)
-            .apply()
-        customSummary.text = values.summary()
-        DiagLog.append("Resolusi custom diterapkan: ${values.summary()}")
-        toast(
-            if (values.isHeavy) {
-                "${values.summary()} diterapkan bro — resolusi setinggi " +
-                    "ini bisa terasa berat di Redmi 12C ya."
-            } else {
-                "${values.summary()} diterapkan bro, berlaku sesi berikutnya."
-            },
-        )
-        refresh()
-    }
-
-    /**
-     * Satu slider setelan scroll: label + nilai di kanan (merah),
-     * slider merah di bawahnya. [format] mengubah progress menjadi
-     * teks nilai; [onProgress] dipanggil hanya saat digeser pengguna.
-     */
-    private fun addScrollSlider(
-        content: LinearLayout,
-        label: String,
-        max: Int,
-        progress: Int,
-        format: (Int) -> String,
-        onProgress: (Int) -> Unit,
-    ): Pair<SeekBar, TextView> {
-        val value = text(format(progress), 14f, C.red, bold = true).apply {
-            gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
-            )
-        }
-        content.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(18) }
-            addView(text(label, 14f, C.text, bold = true))
-            addView(value)
-        })
-        val slider = SeekBar(this).apply {
-            this.max = max
-            this.progress = progress
-            progressTintList = ColorStateList.valueOf(C.red)
-            thumbTintList = ColorStateList.valueOf(C.red)
-            progressBackgroundTintList = ColorStateList.valueOf(C.surfaceHigh)
-            minimumHeight = dp(48)
-            contentDescription = label
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
-            )
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(
-                    seekBar: SeekBar?, progress: Int, fromUser: Boolean,
-                ) {
-                    value.text = format(progress)
-                    if (fromUser) onProgress(progress)
-                }
-
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                    DiagLog.append(
-                        "Setelan scroll diubah: " +
-                            ScrollSettings.read(prefs).summary(),
-                    )
-                }
-            })
-        }
-        content.addView(slider)
-        return slider to value
-    }
-
     private fun showScreen(settings: Boolean) {
         showingSettings = settings
         setContentView(if (settings) buildSettingsUi() else buildHomeUi())
@@ -565,16 +333,16 @@ class MainActivity : Activity() {
             setPadding(dp(24), dp(36), dp(24), dp(30))
         }
         content.addView(text("VIRTUAL DISPLAY", 11f, C.red, bold = true))
-        content.addView(text("BlackBerry", 40f, C.text, bold = true).apply {
+        content.addView(text("HP Mengambang", 40f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(10) }
         })
         content.addView(guideText(
-            "Atas layar virtual dengan home bawaan Android-mu, bawah " +
-                "keyboard BlackBerry — menutupi seluruh layar. Atau " +
-                "HP Mengambang: jendela bentuk HP melayang di atas " +
-                "layar utama, di luarnya HP-mu tetap bisa dipakai.",
+            "Jendela bentuk HP melayang di atas layar utama. " +
+                "Aplikasi diluncurkan dari dalamnya, di luar jendela " +
+                "HP-mu tetap bebas dipakai. Seret tepi jendela untuk " +
+                "mengubah ukuran, STOP merah untuk berhenti.",
         ))
 
         val (shizukuRow, shizukuValue) = statusRow("Shizuku")
@@ -589,19 +357,13 @@ class MainActivity : Activity() {
         sessionStatusText = sessionValue
         content.addView(sessionRow)
 
-        startButton = pillButton("Mulai Virtual Display", primary = true) {
-            onStartButton()
+        startButton = pillButton("Buat HP Mengambang", primary = true) {
+            onStartFloatingButton()
         }.apply {
             textSize = 17f
             layoutParams = fullWidth(64, topMarginDp = 32)
         }
         content.addView(startButton)
-        content.addView(pillButton("Mulai HP Mengambang") {
-            onStartFloatingButton()
-        }.apply {
-            textSize = 16f
-            layoutParams = fullWidth(56, topMarginDp = 12)
-        })
         content.addView(pillButton("Pengaturan") {
             showScreen(settings = true)
         }.apply {
@@ -615,7 +377,7 @@ class MainActivity : Activity() {
             )
         })
         content.addView(text(
-            "Tombol Keluar di bar navigasi overlay menghentikan sesi " +
+            "Tombol STOP di header jendela menghentikan sesi " +
                 "dan memulihkan keyboard aslimu.",
             12.5f, C.textDim,
         ).apply {
@@ -800,58 +562,17 @@ class MainActivity : Activity() {
                 "Aksesibilitas dan aktifkan.",
         ))
 
-        // Virtual Display
-        content.addView(sectionTitle("Virtual Display"))
-        content.addView(text("Mode tampilan", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(
-            listOf("BlackBerry", "Fullscreen", "HP Mengambang"),
-            displayModeChips,
-        ) { index ->
-            val mode = when (index) {
-                0 -> "blackberry"
-                1 -> "fullscreen"
-                else -> "floating"
-            }
-            prefs.edit().putString("display_mode", mode).apply()
-            DiagLog.append(
-                "Mode tampilan dipilih di Pengaturan: " +
-                    when (mode) {
-                        "fullscreen" -> "Fullscreen"
-                        "floating" -> "HP Mengambang"
-                        else -> "BlackBerry"
-                    },
-            )
-            refresh()
-        })
-        content.addView(guideText(
-            "BlackBerry (default): layar virtual di atas, keyboard " +
-                "BlackBerry + trackpad virtual mouse di bawah, dan " +
-                "keyboard Android-mu tidak akan muncul (Keyboard " +
-                "BlackBerry aktif sementara, keyboard aslimu dipulihkan " +
-                "saat sesi berhenti).\n\n" +
-                "Fullscreen: layar virtual memenuhi seluruh layar tanpa " +
-                "keyboard BlackBerry; keyboard Android bawaan HP berjalan " +
-                "normal seperti biasa. Mode juga bisa diganti cepat dari " +
-                "bar navigasi overlay (tombol \u2922 Full / \u2328 BB).\n\n" +
-                "HP Mengambang: jendela bentuk HP (frame membulat, " +
-                "punch-hole, bezel tipis) melayang di atas layar utama; " +
-                "di luar jendela layar utama tidak diambil alih. Geser " +
-                "header untuk memindah, seret sudut kanan bawah/cubit " +
-                "untuk mengubah ukuran, – minimize jadi pill, STOP " +
-                "merah selalu terlihat. Di dalamnya home pilihanmu " +
-                "(Bawaan Android/Taskbar atau Desktop Windows).",
-        ))
+        // HP Mengambang (satu-satunya mode sejak v4.0.0)
+        content.addView(sectionTitle("HP Mengambang"))
         // HP Mengambang
-        content.addView(text("HP Mengambang", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
-        })
-        content.addView(pillButton("Mulai HP Mengambang", primary = true) {
+        content.addView(guideText(
+            "Jendela bentuk HP melayang di atas layar utama; " +
+                "di luar jendela layar utama tidak diambil alih. " +
+                "Geser header untuk memindah, seret tepi/sudut " +
+                "untuk mengubah ukuran, – minimize jadi pill, " +
+                "STOP merah selalu terlihat.",
+        ))
+        content.addView(pillButton("Buat HP Mengambang", primary = true) {
             onStartFloatingButton()
         }.apply { layoutParams = fullWidth(52) })
         content.addView(text("Ukuran awal HP mengambang", 14f, C.text, bold = true).apply {
@@ -871,8 +592,8 @@ class MainActivity : Activity() {
         })
         content.addView(guideText(
             "Ukuran awal sekaligus resolusi layar virtual portrait " +
-                "rasio HP-mu (Kecil = Lancar Ekstrem 432×990, Sedang = " +
-                "Lancar Maksimal 540×1238). Buffer gambar persis ukuran " +
+                "rasio HP-mu (Kecil 432×990, Sedang 540×1238). " +
+                "Buffer gambar persis ukuran " +
                 "tampil jendela (1:1) untuk target 60fps stabil di panel " +
                 "maks 60Hz; sesudah resize buffer mengikuti ukuran baru.",
         ))
@@ -886,6 +607,19 @@ class MainActivity : Activity() {
             DiagLog.append(
                 "FPS overlay HP mengambang dipilih: " +
                     if (index == 0) "aktif" else "mati",
+            )
+            refresh()
+        })
+        content.addView(text("Kunci rasio HP saat resize", 14f, C.text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16); bottomMargin = dp(10) }
+        })
+        content.addView(chipRow(listOf("Terkunci 🔒", "Bebas 🔓"), floatingLockChips) { index ->
+            FloatingSettings.setLockRatio(prefs, index == 0)
+            DiagLog.append(
+                "Kunci rasio HP mengambang dipilih: " +
+                    if (index == 0) "terkunci" else "bebas",
             )
             refresh()
         })
@@ -916,7 +650,7 @@ class MainActivity : Activity() {
                 "screenshot/STOP) tanpa server dan tanpa shell bebas; " +
                 "rencana tahap berikut ada di docs/REMOTE-CONTROL.md.",
         ))
-        content.addView(text("Home layar virtual", 14f, C.text, bold = true).apply {
+        content.addView(text("Home di dalam jendela", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(20); bottomMargin = dp(10) }
@@ -941,7 +675,7 @@ class MainActivity : Activity() {
                 "ukuran (caption + minimize/maximize/close dari sistem). " +
                 "Pilihanmu tidak pernah diganti diam-diam.",
         ))
-        content.addView(text("Pilih home layar virtual", 14f, C.text, bold = true).apply {
+        content.addView(text("Pilih home di dalam jendela", 14f, C.text, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(16); bottomMargin = dp(10) }
@@ -963,341 +697,6 @@ class MainActivity : Activity() {
                 "ke kandidat tersedia dan pilihanmu tidak dihapus.",
         ))
         refreshHomeChoices()
-        content.addView(text("Mode Lancar (seperti native)", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
-        })
-        smoothSummary = guideText(SmoothModeSettings.summary(prefs)).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = 0
-        }
-        content.addView(smoothSummary)
-        content.addView(pillButton("Aktifkan Mode Lancar", primary = true) {
-            SmoothModeSettings.apply(prefs)
-            DiagLog.append(
-                "Mode Lancar diaktifkan: Sesuai layar 1:1, skala " +
-                    "render 100%, DPI ${SmoothModeSettings.SMOOTH_DPI}, " +
-                    "prediksi sentuh aktif, hover trackpad mati " +
-                    "(setelan sebelumnya disimpan).",
-            )
-            toast("Mode Lancar aktif bro — mulai sesi berikutnya ya.")
-            refresh()
-        }.apply { layoutParams = fullWidth(52, topMarginDp = 12) })
-        content.addView(pillButton("Aktifkan Lancar Maksimal") {
-            SmoothModeSettings.applyMax(prefs)
-            DiagLog.append(
-                "Lancar Maksimal diaktifkan: VD 75% area tampil " +
-                    "(±540×712 BlackBerry / ±540×1238 Fullscreen), " +
-                    "DPI ${SmoothModeSettings.MAX_DPI}, mirror = " +
-                    "ukuran VD, upscale GPU sekali, prediksi sentuh " +
-                    "aktif, hover trackpad mati " +
-                    "(setelan sebelumnya disimpan).",
-            )
-            toast("Lancar Maksimal aktif bro — mulai sesi berikutnya ya.")
-            refresh()
-        }.apply { layoutParams = fullWidth(52, topMarginDp = 10) })
-        content.addView(pillButton("Aktifkan Lancar Ekstrem") {
-            SmoothModeSettings.applyExtreme(prefs)
-            DiagLog.append(
-                "Lancar Ekstrem diaktifkan: VD 60% area tampil " +
-                    "(±432×569 BlackBerry / ±432×990 Fullscreen), " +
-                    "DPI ${SmoothModeSettings.EXTREME_DPI}, mirror = " +
-                    "ukuran VD, upscale GPU sekali, prediksi sentuh " +
-                    "aktif, hover trackpad mati " +
-                    "(setelan sebelumnya disimpan).",
-            )
-            toast("Lancar Ekstrem aktif bro — mulai sesi berikutnya ya.")
-            refresh()
-        }.apply { layoutParams = fullWidth(52, topMarginDp = 10) })
-        smoothRestoreButton = pillButton("Kembali ke setelan sebelumnya") {
-            if (SmoothModeSettings.restore(prefs)) {
-                DiagLog.append("Setelan sebelum Mode Lancar dikembalikan.")
-                toast("Setelan sebelumnya dikembalikan bro.")
-            }
-            refresh()
-        }.apply { layoutParams = fullWidth(52, topMarginDp = 10) }
-        content.addView(smoothRestoreButton)
-        content.addView(guideText(
-            "Mode Lancar mendekati layar native, bukan menyamai: " +
-                "mirror overlay display tetap satu komposisi ekstra " +
-                "(±1 frame) yang tidak bisa hilang pada metode ini. " +
-                "Lancar Maksimal menyerang bottleneck berikutnya " +
-                "yang terbukti di log (frame home di layar virtual " +
-                "janky): layar virtual dibuat 75% area tampil " +
-                "dengan DPI disesuaikan agar ukuran UI tetap sama, " +
-                "jadi home/aplikasi render ~44% piksel lebih " +
-                "sedikit lalu di-upscale GPU sekali — lebih mulus, " +
-                "sedikit lebih buram. Lancar Ekstrem 60% area " +
-                "tampil (render ~64% piksel lebih sedikit) untuk " +
-                "yang mengutamakan mulus di atas ketajaman — " +
-                "gambar jelas lebih buram. Sesudahnya kamu tetap " +
-                "bebas mengubah setelan manual di bawah.",
-        ))
-        content.addView(text("Prediksi sentuh geseran", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(listOf("Aktif", "Mati"), predictionChips) { index ->
-            SmoothModeSettings.setTouchPrediction(prefs, index == 0)
-            DiagLog.append(
-                "Prediksi sentuh dipilih: " +
-                    if (index == 0) "aktif" else "mati",
-            )
-            refresh()
-        })
-        content.addView(guideText(
-            "Geseran sentuh langsung satu jari diprediksi ke depan " +
-                "dari kecepatan terakhir (ala touch resampling " +
-                "Android), batas kecil, mati sendiri saat arah " +
-                "berbalik atau gerakan pelan. Klik dan ketikan " +
-                "tidak pernah diprediksi. Aktif otomatis di Mode Lancar.",
-        ))
-        content.addView(text("Kekuatan prediksi sentuh", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(16); bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(
-            SmoothModeSettings.PREDICTION_STRENGTH_LABELS,
-            predictionStrengthChips,
-        ) { index ->
-            SmoothModeSettings.setPredictionStrength(prefs, index)
-            DiagLog.append(
-                "Kekuatan prediksi sentuh dipilih: " +
-                    SmoothModeSettings.PREDICTION_STRENGTH_LABELS[index],
-            )
-            refresh()
-        })
-        content.addView(guideText(
-            "Lembut memprediksi 0,5 frame, Normal 1 frame (default), " +
-                "Kuat 1,5 frame dengan batas offset lebih besar. " +
-                "Kuat terasa paling nempel ke jari tapi bisa terasa " +
-                "melompat di geseran cepat. Mode Lancar tidak " +
-                "menimpa pilihan kekuatanmu.",
-        ))
-        content.addView(text("Animasi cepat saat sesi", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(listOf("Aktif", "Mati"), fastAnimationChips) { index ->
-            SmoothModeSettings.setFastAnimation(prefs, index == 0)
-            DiagLog.append(
-                "Animasi cepat saat sesi dipilih: " +
-                    if (index == 0) "aktif" else "mati",
-            )
-            refresh()
-        })
-        content.addView(guideText(
-            "Selama sesi hidup dan toggle ini Aktif, skala " +
-                "animasi sistem diturunkan sementara ke 0,5 agar " +
-                "buka/pindah aplikasi terasa cepat tanpa " +
-                "menghilangkan umpan balik transisi. Mengaktifkan " +
-                "Mode Lancar varian mana pun (termasuk Ekstrem) " +
-                "menyalakan toggle ini; mati hanya bila kamu " +
-                "mematikannya sendiri sesudahnya. Nilai aslimu " +
-                "disimpan dan dipulihkan persis saat sesi berhenti.",
-        ))
-        content.addView(text("Hover trackpad", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(listOf("Aktif", "Mati"), hoverChips) { index ->
-            SmoothModeSettings.setTrackpadHover(prefs, index == 0)
-            DiagLog.append(
-                "Hover trackpad dipilih: " +
-                    if (index == 0) "aktif" else "mati",
-            )
-            refresh()
-        })
-        content.addView(guideText(
-            "Hover mengirim posisi kursor ke aplikasi layar virtual " +
-                "tiap frame saat kursor bergerak (efek hover), tapi " +
-                "bisa membangunkan aplikasi untuk redraw. Mode Lancar " +
-                "mematikannya; kursor tetap bergerak dan klik tetap " +
-                "akurat karena posisi dikirim tepat sebelum klik.",
-        ))
-        content.addView(text("Preset resolusi", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(presetLabels, presetChips) { index ->
-            prefs.edit().putInt("selected_preset", index).apply()
-            DiagLog.append(
-                "Resolusi dipilih di Pengaturan: " +
-                    if (index == ResolutionSettings.CUSTOM_PRESET_INDEX) {
-                        ResolutionSettings.read(prefs).summary()
-                    } else {
-                        presetLabels[index]
-                    },
-            )
-            refresh()
-        })
-        customPanel = buildCustomPanel()
-        content.addView(customPanel)
-        content.addView(text("Kepadatan (DPI)", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(dpiOptions.map { "$it dpi" }, dpiChips) { index ->
-            prefs.edit().putInt("selected_dpi", index).apply()
-            refresh()
-        })
-        content.addView(guideText(
-            "Pilihan di bagian ini berlaku mulai sesi berikutnya " +
-                "(mode tampilan juga bisa diganti dari bar navigasi overlay). " +
-                "\"Sesuai layar\" (default) persis mengikuti area tampilan " +
-                "dan PALING MULUS (buffer 1:1 tanpa scaling GPU); " +
-                "preset/Custom yang aspeknya beda ditampilkan letterbox " +
-                "proporsional, tidak gepeng.\n\n" +
-                "Rekomendasi mulus Redmi 12C: Sesuai layar (720×949 di " +
-                "mode BlackBerry) atau Custom selebar ≤720 px. Custom " +
-                "besar seperti 960×1080 tetap boleh, tapi aplikasi di " +
-                "dalamnya render lebih banyak piksel + GPU menskala, " +
-                "jadi lebih berat dan frame bisa drop.",
-        ))
-        content.addView(text("Skala render mirror", 14f, C.text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(20); bottomMargin = dp(10) }
-        })
-        content.addView(chipRow(
-            RenderScaleSettings.OPTIONS.map { "$it%" }, renderScaleChips,
-        ) { index ->
-            val percent = RenderScaleSettings.OPTIONS[index]
-            RenderScaleSettings.save(prefs, percent)
-            DiagLog.append(
-                "Skala render mirror dipilih: " +
-                    RenderScaleSettings.summary(percent),
-            )
-            refresh()
-        })
-        content.addView(guideText(
-            "Skala buffer gambar mirror terhadap area tampil. " +
-                "100% paling tajam; 85% (default) seimbang; 70%/55% " +
-                "makin mulus tapi sedikit lebih buram, karena GPU " +
-                "mengomposisi piksel lebih sedikit tiap frame. " +
-                "Sentuhan/kursor tetap akurat (koordinat layar virtual " +
-                "tidak berubah). Preset Sesuai layar selalu 100% 1:1. " +
-                "Kalau Custom 960×1080 terasa frame drop, coba 70%.",
-        ))
-
-        // Keyboard
-        content.addView(sectionTitle("Keyboard"))
-        imeStatusText = text("Mengecek…", 14f, C.textDim).apply {
-            setLineSpacing(0f, 1.45f)
-        }
-        content.addView(imeStatusText)
-        content.addView(guideText(
-            "Di mode BlackBerry, selama layar virtual aktif Keyboard " +
-                "BlackBerry dijadikan keyboard aktif sementara agar " +
-                "keyboard Android-mu tidak muncul menimpa saat mengetik " +
-                "di aplikasi layar virtual; tombol arah dan trackpad " +
-                "virtual mouse ada di bawah keyboard. Saat sesi " +
-                "berhenti, keyboard aslimu dipulihkan persis. Di mode " +
-                "Fullscreen keyboard Android bawaanmu berjalan normal " +
-                "dan tidak diganti sama sekali.",
-        ))
-
-        // Scroll Tombol Arah
-        content.addView(sectionTitle("Scroll Tombol Arah"))
-        content.addView(guideText(
-            "Atur guliran tombol ◀ ▲ ▼ ▶ di bawah trackpad biar " +
-                "nggak langsung bablas. Jarak = seberapa jauh konten " +
-                "bergeser tiap ketuk; kecepatan = seberapa singkat " +
-                "gulirannya (kecepatan rendah berhenti tepat di jarak " +
-                "yang diatur, tanpa momentum liar). Tekan lama tombol " +
-                "arah menggulir berulang mengikuti setelan ini, dan " +
-                "scroll dua jari trackpad ikut faktor jarak yang sama. " +
-                "Perubahan langsung tersimpan dan berlaku sesi " +
-                "berikutnya tanpa restart aplikasi.",
-        ).apply { (layoutParams as LinearLayout.LayoutParams).topMargin = 0 })
-        val scrollNow = ScrollSettings.read(prefs)
-        val percentRange = ScrollSettings.MAX_PERCENT - ScrollSettings.MIN_PERCENT
-        val (verticalSlider, verticalValue) = addScrollSlider(
-            content,
-            "Jarak scroll atas/bawah ▲▼",
-            percentRange,
-            scrollNow.verticalPercent - ScrollSettings.MIN_PERCENT,
-            { "${it + ScrollSettings.MIN_PERCENT}% layar / ketuk" },
-        ) { progress ->
-            ScrollSettings.save(
-                prefs,
-                ScrollSettings.read(prefs).copy(
-                    verticalPercent = progress + ScrollSettings.MIN_PERCENT,
-                ),
-            )
-        }
-        scrollVerticalSlider = verticalSlider
-        scrollVerticalValue = verticalValue
-        val (horizontalSlider, horizontalValue) = addScrollSlider(
-            content,
-            "Jarak scroll kiri/kanan ◀▶",
-            percentRange,
-            scrollNow.horizontalPercent - ScrollSettings.MIN_PERCENT,
-            { "${it + ScrollSettings.MIN_PERCENT}% layar / ketuk" },
-        ) { progress ->
-            ScrollSettings.save(
-                prefs,
-                ScrollSettings.read(prefs).copy(
-                    horizontalPercent = progress + ScrollSettings.MIN_PERCENT,
-                ),
-            )
-        }
-        scrollHorizontalSlider = horizontalSlider
-        scrollHorizontalValue = horizontalValue
-        val (speedSlider, speedValue) = addScrollSlider(
-            content,
-            "Kecepatan scroll",
-            100,
-            scrollNow.speed,
-            { speed ->
-                val label = when {
-                    speed <= 33 -> "Lambat"
-                    speed <= 66 -> "Sedang"
-                    else -> "Cepat"
-                }
-                "$label • ${700 - 5 * speed} ms"
-            },
-        ) { progress ->
-            ScrollSettings.save(
-                prefs,
-                ScrollSettings.read(prefs).copy(speed = progress),
-            )
-        }
-        scrollSpeedSlider = speedSlider
-        scrollSpeedValue = speedValue
-        content.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(text("◀ Lambat", 12f, C.textDim).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
-                )
-            })
-            addView(text("Cepat ▶", 12f, C.textDim))
-        })
-        content.addView(pillButton("Reset Scroll") {
-            val defaults = ScrollSettings.reset(prefs)
-            // Listener slider memperbarui label nilai saat progress
-            // diubah programatis; penyimpanan ulang tidak terjadi
-            // karena fromUser=false.
-            scrollVerticalSlider.progress =
-                defaults.verticalPercent - ScrollSettings.MIN_PERCENT
-            scrollHorizontalSlider.progress =
-                defaults.horizontalPercent - ScrollSettings.MIN_PERCENT
-            scrollSpeedSlider.progress = defaults.speed
-            DiagLog.append("Setelan scroll direset: ${defaults.summary()}")
-            toast(
-                "Scroll direset bro: atas/bawah " +
-                    "${defaults.verticalPercent}%, kiri/kanan " +
-                    "${defaults.horizontalPercent}%, kecepatan Sedang.",
-            )
-        }.apply { layoutParams = fullWidth(52, topMarginDp = 18) })
-
         // Diagnostik
         content.addView(sectionTitle("Diagnostik"))
         diagnosticsText = text("", 12.5f, C.textDim).apply {
@@ -1423,7 +822,7 @@ class MainActivity : Activity() {
             sessionStatusText.setTextColor(if (running) C.green else C.textDim)
             setTextIfChanged(
                 startButton,
-                if (running) "Hentikan Virtual Display" else "Mulai Virtual Display",
+                if (running) "STOP HP Mengambang" else "Buat HP Mengambang",
             )
         }
         if (showingSettings && ::settingsShizukuStatus.isInitialized) {
@@ -1437,16 +836,6 @@ class MainActivity : Activity() {
             settingsAccessibilityStatus.setTextColor(
                 if (a11yOn) C.green else C.amber,
             )
-            val displayMode = prefs.getString("display_mode", "blackberry")
-                ?: "blackberry"
-            displayModeChips.forEachIndexed { i, chip ->
-                val selected = when (displayMode) {
-                    "fullscreen" -> 1
-                    "floating" -> 2
-                    else -> 0
-                }
-                styleChip(chip, i == selected)
-            }
             floatingSizeChips.forEachIndexed { i, chip ->
                 styleChip(chip, i == FloatingSettings.sizeIndex(prefs))
             }
@@ -1459,6 +848,9 @@ class MainActivity : Activity() {
                     (i == 0) == (FloatingSettings.keyboard(prefs) == "normal"),
                 )
             }
+            floatingLockChips.forEachIndexed { i, chip ->
+                styleChip(chip, (i == 0) == FloatingSettings.lockRatio(prefs))
+            }
             val homeMode = prefs.getString("home_mode", "system") ?: "system"
             homeModeChips.forEachIndexed { i, chip ->
                 val selected = when (homeMode) {
@@ -1468,65 +860,6 @@ class MainActivity : Activity() {
                 }
                 styleChip(chip, i == selected)
             }
-            val preset = prefs.getInt("selected_preset", 0)
-            presetChips.forEachIndexed { i, chip -> styleChip(chip, i == preset) }
-            if (::customPanel.isInitialized) {
-                customPanel.visibility =
-                    if (preset == ResolutionSettings.CUSTOM_PRESET_INDEX) {
-                        View.VISIBLE
-                    } else {
-                        View.GONE
-                    }
-                // Ringkasan mengikuti nilai tersimpan; kolom isian tidak
-                // ditimpa refresh agar ketikan pengguna tidak hilang.
-                setTextIfChanged(customSummary, ResolutionSettings.read(prefs).summary())
-            }
-            val dpi = prefs.getInt("selected_dpi", 1)
-            dpiChips.forEachIndexed { i, chip -> styleChip(chip, i == dpi) }
-            val renderScale = RenderScaleSettings.read(prefs)
-            renderScaleChips.forEachIndexed { i, chip ->
-                styleChip(chip, RenderScaleSettings.OPTIONS[i] == renderScale)
-            }
-            if (::smoothSummary.isInitialized) {
-                setTextIfChanged(smoothSummary, SmoothModeSettings.summary(prefs))
-            }
-            if (::smoothRestoreButton.isInitialized) {
-                smoothRestoreButton.visibility =
-                    if (SmoothModeSettings.hasSnapshot(prefs)) {
-                        View.VISIBLE
-                    } else {
-                        View.GONE
-                    }
-            }
-            val prediction = SmoothModeSettings.touchPrediction(prefs)
-            predictionChips.forEachIndexed { i, chip ->
-                styleChip(chip, (i == 0) == prediction)
-            }
-            val strength = SmoothModeSettings.predictionStrength(prefs)
-            predictionStrengthChips.forEachIndexed { i, chip ->
-                styleChip(chip, i == strength)
-            }
-            val fastAnim = SmoothModeSettings.fastAnimation(prefs)
-            fastAnimationChips.forEachIndexed { i, chip ->
-                styleChip(chip, (i == 0) == fastAnim)
-            }
-            val hover = SmoothModeSettings.trackpadHover(prefs)
-            hoverChips.forEachIndexed { i, chip ->
-                styleChip(chip, (i == 0) == hover)
-            }
-            val imeNow = try {
-                Settings.Secure.getString(
-                    contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD,
-                )
-            } catch (e: Throwable) {
-                null
-            }
-            val imeOriginal = prefs.getString("ime_original", null)
-            setTextIfChanged(
-                imeStatusText,
-                "Keyboard aktif sekarang: ${imeNow ?: "-"}\n" +
-                    "Keyboard asli tersimpan: ${imeOriginal ?: "-"}",
-            )
             setTextIfChanged(diagnosticsText, diagnosticsWithGpu())
             // File log hanya dibaca bila versinya berubah, bukan tiap
             // refresh berkala.
@@ -1570,9 +903,9 @@ class MainActivity : Activity() {
             return
         }
         if (handlerService.startOverlay()) {
-            toast("Virtual Display dimulai — tombol Keluar untuk berhenti.")
+            toast("HP Mengambang dibuat — STOP merah untuk berhenti.")
         } else {
-            toast("Virtual Display sudah jalan bro.")
+            toast("HP Mengambang sudah jalan bro.")
         }
         handler.postDelayed({ refresh() }, 400)
     }
@@ -1580,7 +913,8 @@ class MainActivity : Activity() {
     /** Mulai HP Mengambang: set mode floating lalu jalur mulai yang sama. */
     private fun onStartFloatingButton() {
         if (OverlayBridge.overlayRunning) {
-            toast("Sesi sudah jalan bro — hentikan dulu untuk ganti mode.")
+            OverlayBridge.handler?.stopOverlay()
+            handler.postDelayed({ refresh() }, 400)
             return
         }
         prefs.edit().putString("display_mode", "floating").apply()

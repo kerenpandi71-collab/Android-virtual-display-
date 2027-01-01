@@ -192,7 +192,6 @@ class SessionController(
     private var windowHwLogged = false
     private var navBarRef: View? = null
     private var keyboardViewRef: KeyboardView? = null
-    private var trackpadViewRef: TrackpadView? = null
     // Sesi ADPF (API 31+): sinyal ke scheduler bahwa thread UI+input
     // sensitif frame 60Hz selama VD hidup. Null bila tidak tersedia.
     private var perfHintSession: android.os.PerformanceHintManager.Session? = null
@@ -220,7 +219,7 @@ class SessionController(
     private var guardStatus = "belum disiapkan"
     private var settingsDiagnostic = "belum dibaca"
     /** Mode tampilan: "blackberry" (default), "fullscreen", "floating". */
-    private var displayMode = "blackberry"
+    private var displayMode = "floating" // v4.0.0: satu-satunya mode
     private fun isFullscreen(): Boolean = displayMode == "fullscreen"
     private fun isFloating(): Boolean = displayMode == "floating"
     /** Keyboard BlackBerry dipakai: mode BlackBerry, atau HP mengambang berkeyboard BlackBerry. */
@@ -245,6 +244,7 @@ class SessionController(
     private var floatingContentH = 0
     private var floatingMinimized = false
     private var floatingFrameView: View? = null
+    private var floatingRecentsPanel: LinearLayout? = null
     private var floatingPillView: View? = null
     private var floatingFpsText: TextView? = null
     private var floatingJankWindow = 0
@@ -290,7 +290,6 @@ class SessionController(
     private var fallbackOffered = false
     private lateinit var homeBanner: LinearLayout
     private lateinit var homeBannerText: TextView
-    private var cursorView: CursorOverlayView? = null
     // Chrome jendela ala Deskwizer (v3.2.0): title bar gambar kita di
     // overlay host di atas mirror VD, hanya mode Desktop Windows.
     private var chromeView: WindowChromeView? = null
@@ -366,7 +365,7 @@ class SessionController(
         displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         DiagLog.init(context)
         prefs.edit().remove("safe_mode_manual").apply()
-        displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
+        displayMode = "floating" // mode lama dihapus v4.0.0
         homeMode = prefs.getString("home_mode", "system") ?: "system"
         selectedPreset = prefs.getInt("selected_preset", 0).coerceIn(presets.indices)
         selectedDpi = prefs.getInt("selected_dpi", 1).coerceIn(dpiOptions.indices)
@@ -420,7 +419,7 @@ class SessionController(
         touchPredictionEnabled = SmoothModeSettings.touchPrediction(prefs) || isFloating()
         touchPredictionFrames = SmoothModeSettings.predictionFrames(prefs)
         trackpadHoverEnabled = SmoothModeSettings.trackpadHover(prefs)
-        displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
+        displayMode = "floating" // mode lama dihapus v4.0.0
         homeMode = prefs.getString("home_mode", "system") ?: "system"
         selectedPreset = prefs.getInt("selected_preset", 0).coerceIn(presets.indices)
         selectedDpi = prefs.getInt("selected_dpi", 1).coerceIn(dpiOptions.indices)
@@ -718,12 +717,8 @@ class SessionController(
         }
 
     fun buildUi(): View {
-        displayMode = prefs.getString("display_mode", "blackberry") ?: "blackberry"
-        val root = when {
-            isFloating() -> buildFloatingUi()
-            isFullscreen() -> buildFullscreenUi()
-            else -> buildBlackBerryUi()
-        }
+        displayMode = "floating" // mode lama dihapus v4.0.0
+        val root = buildFloatingUi() // v4.0.0: satu-satunya mode
         // View.isHardwareAccelerated HANYA valid saat view ter-attach
         // ke jendela (mAttachInfo); view lepas selalu false. Status
         // lama dibaca setelah overlay dihapus sehingga selalu
@@ -759,14 +754,14 @@ class SessionController(
             // VD tetap layer SurfaceFlinger terpisah. Di jendela HW
             // layer dibiarkan NONE (kanvas GPU jendela, tanpa buffer
             // offscreen tambahan).
-            listOf(keyboardViewRef, trackpadViewRef, cursorView, navBarRef)
+            listOf(keyboardViewRef, navBarRef)
                 .forEach { it?.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
         }
         refreshInfo()
     }
 
     /** Area virtual display bersama: SurfaceView + overlay status/banner. */
-    private fun buildTopFrame(withCursor: Boolean): FrameLayout {
+    private fun buildTopFrame(): FrameLayout {
         topFrame = FrameLayout(context).apply {
             setBackgroundColor(C.black)
         }
@@ -809,20 +804,6 @@ class SessionController(
                 applySurfaceLayout()
             }
         }
-        if (withCursor) {
-            // Kursor virtual mouse digambar overlay di atas area VD;
-            // tidak menerima sentuhan (sentuhan langsung tetap jalan).
-            val cursor = CursorOverlayView(context).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-            }
-            cursorView = cursor
-            topFrame.addView(cursor)
-        } else {
-            cursorView = null
-        }
         setupOverlay = buildSetupOverlay()
         topFrame.addView(setupOverlay)
         localCard = buildLocalCard()
@@ -838,78 +819,6 @@ class SessionController(
      * (ala laptop). Keyboard Android tidak muncul: IME BlackBerry
      * aktif sementara selama sesi.
      */
-    private fun buildBlackBerryUi(): View {
-        val root = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(C.black)
-        }
-        // Proporsi v2.9.9 (720x1650, nav 48dp): VD 56 / keyboard 23 /
-        // area trackpad 21. Trackpad efektif naik dari +-130px jadi
-        // +-266px (2x lipat) atas permintaan pengguna; ruangnya diambil
-        // dari VD dan keyboard yang sedikit lebih ramping.
-        val top = buildTopFrame(withCursor = true)
-        top.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 56f,
-        )
-        root.addView(top)
-        root.addView(buildNavBar(fullscreen = false))
-
-        val keyboard = KeyboardView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 23f,
-            )
-            listener = keyboardListener
-            addOnLayoutChangeListener { _, _, topPx, _, bottom, _, _, _, _ ->
-                if (bottom - topPx > 0) ImeBridge.panelHeightPx = bottom - topPx
-            }
-        }
-        keyboardViewRef = keyboard
-        root.addView(keyboard)
-        root.addView(buildTrackpadArea())
-        rootView = root
-        return root
-    }
-
-    /**
-     * Mode Fullscreen: virtual display memenuhi seluruh layar overlay
-     * tanpa keyboard BlackBerry/trackpad. Bar navigasi tipis melayang
-     * di bawah; keyboard Android bawaan HP berjalan normal (IME tidak
-     * diganti, tidak ditekan).
-     */
-    private fun buildFullscreenUi(): View {
-        val root = FrameLayout(context).apply {
-            setBackgroundColor(C.black)
-        }
-        val top = buildTopFrame(withCursor = false)
-        top.layoutParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
-        )
-        root.addView(top)
-        val nav = buildNavBar(fullscreen = true)
-        nav.layoutParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(48), Gravity.BOTTOM,
-        )
-        root.addView(nav)
-        // Bila jendela IME bawaan menempel ke layar utama (bukan ke dalam
-        // VD), inset IME mengecilkan area VD agar keyboard tetap terlihat
-        // di bawahnya, bukan tertutup overlay.
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            root.setOnApplyWindowInsetsListener { view, insets ->
-                val imeBottom = insets.getInsets(
-                    android.view.WindowInsets.Type.ime(),
-                ).bottom
-                if (imeBottom != lastImeInsetBottom) {
-                    lastImeInsetBottom = imeBottom
-                    view.setPadding(0, 0, 0, imeBottom)
-                    log("Inset keyboard bawaan di mode Fullscreen: ${imeBottom}px")
-                }
-                insets
-            }
-        }
-        rootView = root
-        return root
-    }
-
     // ------------------------------------------------- HP Mengambang
 
     private val floatingMarginDp = 8
@@ -1016,18 +925,18 @@ class SessionController(
         )
     }
 
-    /** Label ukuran + bingkai aksen selama resize (preview Windows). */
+    /**
+     * Resize rasa floating window bawaan Android (v4.0.0): tanpa
+     * label ukuran/bingkai buatan, isi jendela mengikuti jari
+     * langsung seperti jendela freeform sistem. Overlay
+     * aksesibilitas tidak bisa jadi task freeform sistem (harus
+     * melayang di atas aplikasi lain + STOP selalu terlihat),
+     * jadi mekanismenya meniru persis perilaku sistem: seret
+     * tepi/sudut mana pun, snap tepi layar, lepas langsung pas.
+     */
     private fun setFloatingResizePreview(active: Boolean) {
         floatingResizing = active
-        floatingSizeLabel?.visibility = if (active) View.VISIBLE else View.GONE
-        if (active) {
-            floatingSizeLabel?.text =
-                "${floatingContentW} × $floatingContentH"
-        }
-        floatingFrameView?.background = rounded(
-            Color.parseColor("#101216"), 30,
-            if (active) C.red else C.outline,
-        )
+        floatingSizeLabel?.visibility = View.GONE
     }
 
     /**
@@ -1232,7 +1141,7 @@ class SessionController(
         }
         val frame = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.parseColor("#101216"), 30, C.outline)
+            background = rounded(Color.parseColor("#050B18"), 30, Color.parseColor("#1E90FF"))
             setPadding(
                 dp(floatingBezelDp), dp(floatingBezelDp),
                 dp(floatingBezelDp), dp(floatingBezelDp),
@@ -1302,6 +1211,9 @@ class SessionController(
         }
         header.addView(floatingLockText)
         header.addView(floatingHeaderButton(
+            "⟳", description = "Putar HP mengambang portrait landscape",
+        ) { rotateFloating() })
+        header.addView(floatingHeaderButton(
             "–", description = "Minimize HP mengambang jadi pill",
         ) { setFloatingMinimized(true) })
         header.addView(text("STOP", 12f, Color.WHITE, bold = true).apply {
@@ -1340,7 +1252,7 @@ class SessionController(
             clipToOutline = true
             setBackgroundColor(C.black)
         }
-        val top = buildTopFrame(withCursor = false)
+        val top = buildTopFrame()
         top.layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1365,6 +1277,21 @@ class SessionController(
         }
         attachFloatingResize(resizeHandle)
         screenWrap.addView(resizeHandle)
+        // Panel Recent buatan sendiri (v4.0.0): daftar task hanya di
+        // VD mengambang, BUKAN Recent Android layar utama.
+        floatingRecentsPanel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.parseColor("#F2050B18"), 20,
+                Color.parseColor("#1E90FF"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
+            ).apply { setMargins(dp(10), dp(10), dp(10), dp(10)) }
+        }
+        screenWrap.addView(floatingRecentsPanel)
         frame.addView(screenWrap)
 
         // Navigasi ringkas di dalam frame.
@@ -1372,7 +1299,7 @@ class SessionController(
             navBarRef = this
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#101216"))
+            setBackgroundColor(Color.parseColor("#050B18"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(floatingNavDp),
             )
@@ -1391,7 +1318,7 @@ class SessionController(
         }
         navButton("‹", "Back") { sendKeyEvent(4, "Back") }
         navButton("○", "Home") { goHome(openDrawer = false) }
-        navButton("▢", "Recents") { sendKeyEvent(187, "Recents") }
+        navButton("▢", "Recent buatan sendiri") { toggleFloatingRecents() }
         nav.addView(text("Aplikasi", 12.5f, C.text, bold = true).apply {
             gravity = Gravity.CENTER
             isClickable = true
@@ -1478,7 +1405,7 @@ class SessionController(
                         e.actionMasked == MotionEvent.ACTION_HOVER_ENTER ||
                         e.actionMasked == MotionEvent.ACTION_HOVER_MOVE
                     ) {
-                        rounded(Color.argb(90, 229, 57, 53), 8)
+                        rounded(Color.argb(70, 30, 144, 255), 8)
                     } else {
                         null
                     }
@@ -1492,13 +1419,13 @@ class SessionController(
         // 28dp sepanjang sisi (dulu 14x120dp di tengah, sulit kena),
         // sudut 48dp. Strip menempel tepi jendela seperti border
         // resize Windows.
-        edgeHandle(1, Gravity.START or Gravity.CENTER_VERTICAL, 28, 9999,
+        edgeHandle(1, Gravity.START or Gravity.CENTER_VERTICAL, 18, 9999,
             "Ubah lebar HP mengambang: seret tepi kiri")
-        edgeHandle(2, Gravity.END or Gravity.CENTER_VERTICAL, 28, 9999,
+        edgeHandle(2, Gravity.END or Gravity.CENTER_VERTICAL, 18, 9999,
             "Ubah lebar HP mengambang: seret tepi kanan")
         edgeHandle(4, Gravity.TOP or Gravity.CENTER_HORIZONTAL, 9999, 20,
             "Ubah tinggi HP mengambang: seret tepi atas")
-        edgeHandle(8, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 9999, 28,
+        edgeHandle(8, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 9999, 18,
             "Ubah tinggi HP mengambang: seret tepi bawah")
         edgeHandle(1 or 4, Gravity.TOP or Gravity.START, 48, 48,
             "Ubah ukuran HP mengambang: seret sudut kiri atas")
@@ -1529,7 +1456,7 @@ class SessionController(
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = rounded(Color.parseColor("#16181C"), 999, C.outline)
+            background = rounded(Color.parseColor("#050B18"), 999, Color.parseColor("#1E90FF"))
             elevation = dp(12).toFloat()
             setPadding(dp(14), 0, dp(6), 0)
             visibility = View.GONE
@@ -1578,6 +1505,134 @@ class SessionController(
                 "(${FloatingSettings.size(prefs).summary()}).",
         )
         return root
+    }
+
+    /**
+     * Recent buatan sendiri di dalam jendela mengambang: task yang
+     * jalan di display mengambang saja (listWindows displayId ini),
+     * tap = fokus/pindah, ✕ = tutup task itu. Tidak pernah memicu
+     * Recent Android / APP_SWITCH layar utama.
+     */
+    private fun toggleFloatingRecents() {
+        val panel = floatingRecentsPanel ?: return
+        if (panel.visibility == View.VISIBLE) {
+            panel.visibility = View.GONE
+            return
+        }
+        panel.removeAllViews()
+        panel.addView(text("Recent", 15f, C.text, bold = true))
+        panel.addView(text("Memuat…", 13f, C.textDim).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        })
+        panel.visibility = View.VISIBLE
+        val targetDisplay = displayId
+        if (targetDisplay < 0 || !ShizukuShell.isReady()) {
+            panel.removeAllViews()
+            panel.addView(text("Recent", 15f, C.text, bold = true))
+            panel.addView(text(
+                "Layar virtual belum hidup bro.", 13f, C.textDim,
+            ))
+            return
+        }
+        ShizukuShell.listWindows(targetDisplay) { result ->
+            handler.post {
+                if (panel.visibility != View.VISIBLE) return@post
+                panel.removeAllViews()
+                panel.addView(text("Recent", 15f, C.text, bold = true))
+                val rows = if (result.startsWith("error:")) emptyList()
+                else result.lines().mapNotNull { line ->
+                    val parts = line.split('|')
+                    val taskId = parts.getOrNull(0)?.toIntOrNull()
+                        ?: return@mapNotNull null
+                    val pkg = parts.getOrNull(1).orEmpty()
+                    if (pkg.isEmpty() || pkg == context.packageName ||
+                        pkg == "com.android.systemui"
+                    ) null else taskId to pkg
+                }.distinctBy { it.second }
+                if (rows.isEmpty()) {
+                    panel.addView(text(
+                        "Belum ada aplikasi jalan di HP mengambang.",
+                        13f, C.textDim,
+                    ).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(8) }
+                    })
+                }
+                rows.forEach { (taskId, pkg) ->
+                    val label = try {
+                        val ai = context.packageManager
+                            .getApplicationInfo(pkg, 0)
+                        context.packageManager
+                            .getApplicationLabel(ai).toString()
+                    } catch (e: Throwable) { pkg }
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = rounded(
+                            Color.parseColor("#0A1B33"), 14,
+                            Color.parseColor("#1E90FF"),
+                        )
+                        setPadding(dp(14), dp(10), dp(6), dp(10))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(8) }
+                        isClickable = true
+                        setOnClickListener {
+                            ShizukuShell.focusTask(taskId)
+                            panel.visibility = View.GONE
+                            log("Recent buatan sendiri: pindah ke $pkg")
+                        }
+                    }
+                    row.addView(text(label, 14f, C.text, bold = true).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                        )
+                        maxLines = 1
+                    })
+                    row.addView(text("✕", 15f, C.red, bold = true).apply {
+                        gravity = Gravity.CENTER
+                        isClickable = true
+                        contentDescription = "Tutup $label"
+                        layoutParams = LinearLayout.LayoutParams(dp(40), dp(36))
+                        setOnClickListener {
+                            ShizukuShell.removeTask(taskId)
+                            panel.removeView(row)
+                            log("Recent buatan sendiri: tutup $pkg")
+                        }
+                    })
+                    panel.addView(row)
+                }
+            }
+        }
+    }
+
+    /**
+     * Putar HP Mengambang portrait<->landscape (v4.0.0): konten
+     * ditukar lebar/tingginya, VD di-resize di tempat lewat jalur
+     * commit yang sama (pemetaan sentuh atomik ikut ukuran baru),
+     * aplikasi di dalam menerima konfigurasi landscape, keyboard
+     * menyesuaikan lebar baru, resize tepi tetap jalan.
+     */
+    private fun rotateFloating() {
+        val landscape = floatingContentW > floatingContentH
+        val newW = floatingContentH
+        val newH = floatingContentW
+        log(
+            "HP mengambang diputar ke " +
+                if (landscape) "portrait" else "landscape" +
+                ": konten ${newW}x$newH.",
+        )
+        toast(
+            if (landscape) "HP mengambang portrait bro."
+            else "HP mengambang landscape bro.",
+        )
+        setFloatingContentSize(newW, newH, commit = true)
     }
 
     /** Geser jendela dari header (1 jari) + cubit ubah ukuran (2 jari). */
@@ -1835,244 +1890,6 @@ class SessionController(
         }
     }
 
-    /** Ganti mode tampilan dari bar navigasi overlay (sesi dimulai ulang). */
-    private fun switchDisplayMode() {
-        val next = if (isFullscreen()) "blackberry" else "fullscreen"
-        prefs.edit().putString("display_mode", next).apply()
-        log("Mode tampilan diganti ke: " +
-            if (next == "fullscreen") "Fullscreen" else "BlackBerry")
-        toast(
-            if (next == "fullscreen") {
-                "Mode Fullscreen — keyboard Android bawaan normal."
-            } else {
-                "Mode BlackBerry — keyboard Android tidak akan muncul."
-            },
-        )
-        val wasActive = displayId >= 0
-        stopVirtualDisplay()
-        handler.postDelayed({ host.onRestartSession() }, if (wasActive) 1200 else 0)
-    }
-
-    /** Area trackpad + baris tombol arah ◀ ▲ ▼ ▶ di bawah keyboard. */
-    private fun buildTrackpadArea(): View {
-        val container = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(C.panel)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 21f,
-            )
-        }
-        val trackpad = TrackpadView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
-            )
-            listener = trackpadListener
-        }
-        trackpadViewRef = trackpad
-        container.addView(trackpad)
-
-        val arrowRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(1), dp(10), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(30),
-            )
-        }
-        // Scroll sentuh seperti Android; tekan lama = guliran berulang.
-        val arrows = listOf(
-            Triple("◀", -1, 0), Triple("▲", 0, -1),
-            Triple("▼", 0, 1), Triple("▶", 1, 0),
-        )
-        arrows.forEachIndexed { index, (label, dx, dy) ->
-            arrowRow.addView(arrowButton(label, dx, dy).apply {
-                layoutParams = LinearLayout.LayoutParams(0, dp(25), 1f).apply {
-                    if (index > 0) marginStart = dp(8)
-                }
-            })
-        }
-        container.addView(arrowRow)
-        return container
-    }
-
-    /**
-     * Tombol arah = SCROLL SENTUH seperti Android (bukan DPAD): ▼ menggulir
-     * konten ke bawah seperti swipe jari ke atas, ▲ sebaliknya, ▶ melihat
-     * konten kanan (swipe kiri), ◀ sebaliknya. Tekan lama = guliran
-     * berulang mulus sampai dilepas, tanpa menumpuk antrean.
-     * [dxSign]/[dySign]: arah konten yang ingin dilihat (+1 kanan/bawah).
-     */
-    private fun arrowButton(label: String, dxSign: Int, dySign: Int): TextView {
-        val button = text(label, 15f, C.text, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = rounded(C.surfaceHigh, 10, C.outline)
-            isClickable = true
-            isFocusable = false
-            contentDescription = "Scroll $label"
-        }
-        var repeatRunnable: Runnable? = null
-        button.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    view.performHapticFeedback(
-                        android.view.HapticFeedbackConstants.VIRTUAL_KEY,
-                    )
-                    view.background = rounded(C.red, 10, C.red)
-                    if (displayId < 0) {
-                        toast("Buat layar virtual dulu bro.")
-                        return@setOnTouchListener true
-                    }
-                    swipeScroll(dxSign, dySign)
-                    val repeat = object : Runnable {
-                        override fun run() {
-                            swipeScroll(dxSign, dySign)
-                            // Interval mengikuti setelan kecepatan scroll;
-                            // dibaca ulang tiap guliran agar perubahan
-                            // slider langsung terasa.
-                            handler.postDelayed(
-                                this,
-                                ScrollSettings.cached(prefs).repeatIntervalMs,
-                            )
-                        }
-                    }
-                    repeatRunnable = repeat
-                    // Guliran pertama tidak langsung beruntun: beri jeda
-                    // lebih panjang sebelum pengulangan dimulai.
-                    handler.postDelayed(
-                        repeat,
-                        ScrollSettings.cached(prefs).repeatInitialDelayMs,
-                    )
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    view.background = rounded(C.surfaceHigh, 10, C.outline)
-                    repeatRunnable?.let { handler.removeCallbacks(it) }
-                    repeatRunnable = null
-                    true
-                }
-                else -> true
-            }
-        }
-        return button
-    }
-
-    private var scrollInFlight = false
-
-    /**
-     * Satu guliran sentuh halus di tengah virtual display: aliran
-     * MotionEvent jari (down -> move bertahap -> up) diinjeksikan
-     * async ke display tujuan, persis seperti swipe jari pengguna.
-     * Jari bergerak berlawanan arah konten yang ingin dilihat.
-     *
-     * Jarak + durasi mengikuti setelan Pengaturan > Scroll Tombol Arah
-     * ([ScrollSettings], dibaca ulang tiap guliran). Default v2.8.3
-     * jauh lebih pelan dari v2.8.2 yang terbukti kebablasan di HP
-     * pengguna: 20% tinggi / 28% lebar per ketuk, ±450ms, momentum
-     * akhir kecil (nol di setelan kecepatan rendah).
-     */
-    private fun swipeScroll(dxSign: Int, dySign: Int) {
-        if (displayId < 0 || scrollInFlight) return
-        if (!ShizukuShell.isReady()) {
-            toast("Scroll butuh Shizuku siap bro.")
-            refreshShizuku()
-            return
-        }
-        val settings = ScrollSettings.cached(prefs)
-        val durationMs = settings.durationMs
-        val target = displayId
-        val w = currentWidth.toFloat()
-        val h = currentHeight.toFloat()
-        val cx = w / 2f
-        val cy = h / 2f
-        val distX = w * settings.horizontalPercent / 100f
-        val distY = h * settings.verticalPercent / 100f
-        val startX = cx + dxSign * distX / 2f
-        val endX = cx - dxSign * distX / 2f
-        val startY = cy + dySign * distY / 2f
-        val endY = cy - dySign * distY / 2f
-        if (directInputOk == false) {
-            // Fallback shell: swipe sistem dengan durasi sama.
-            runPrivileged(
-                arrayOf(
-                    "input", "-d", target.toString(), "swipe",
-                    startX.toInt().toString(), startY.toInt().toString(),
-                    endX.toInt().toString(), endY.toInt().toString(),
-                    durationMs.toString(),
-                ),
-                "Scroll arah (fallback shell)", quiet = true,
-            )
-            return
-        }
-        scrollInFlight = true
-        val downTime = SystemClock.uptimeMillis()
-        // ±60 langkah/detik agar gerakan halus di panel 60Hz.
-        val steps = (durationMs / 16L).toInt().coerceIn(10, 45)
-        val stepMs = durationMs / steps
-        // props/coords dipakai ulang: MotionEvent.obtain menyalin
-        // nilainya, jadi tidak perlu alokasi array per langkah.
-        fun sendTouch(action: Int, x: Float, y: Float, eventTime: Long) {
-            scrollCoords[0].apply {
-                this.x = x
-                this.y = y
-                pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
-                size = 1f
-            }
-            val event = MotionEvent.obtain(
-                downTime, eventTime, action, 1, scrollProps, scrollCoords,
-                0, 0, 1f, 1f, 0, 0,
-                android.view.InputDevice.SOURCE_TOUCHSCREEN, 0,
-            )
-            try {
-                if (!ShizukuShell.injectMotionEvent(event, target)) {
-                    directInputOk = false
-                }
-            } finally {
-                event.recycle()
-            }
-        }
-        sendTouch(MotionEvent.ACTION_DOWN, startX, startY, downTime)
-        // Satu runnable yang menjadwalkan dirinya (bukan ±28 lambda
-        // postDelayed sekaligus yang menumpuk di antrean main thread).
-        var step = 0
-        val stepper = object : Runnable {
-            override fun run() {
-                step++
-                val t = step.toFloat() / steps
-                // Kurva gerakan mengikuti setelan kecepatan: kecepatan
-                // rendah = melambat (ease-out) dan berhenti tepat di
-                // jarak yang diatur, tanpa fling bablas; kecepatan
-                // tinggi = akselerasi akhir seperti lemparan jari.
-                val easeOut = 1f - (1f - t) * (1f - t)
-                val fling = 0.2f * t + 0.8f * t * t
-                val p = easeOut + (fling - easeOut) * settings.momentum
-                val x = startX + (endX - startX) * p
-                val y = startY + (endY - startY) * p
-                if (step >= steps) {
-                    sendTouch(
-                        MotionEvent.ACTION_UP, x, y,
-                        downTime + stepMs * steps,
-                    )
-                    scrollInFlight = false
-                    scheduleInputDiagnostic()
-                } else {
-                    sendTouch(
-                        MotionEvent.ACTION_MOVE, x, y,
-                        downTime + stepMs * step,
-                    )
-                    handler.postDelayed(this, stepMs)
-                }
-            }
-        }
-        handler.postDelayed(stepper, stepMs)
-    }
-
-    private val scrollProps = arrayOf(MotionEvent.PointerProperties().apply {
-        id = 0
-        toolType = MotionEvent.TOOL_TYPE_FINGER
-    })
-    private val scrollCoords = arrayOf(MotionEvent.PointerCoords())
-
-
     private fun buildSetupOverlay(): LinearLayout {
         val locale = Locale("id", "ID")
         val now = Date()
@@ -2258,91 +2075,6 @@ class SessionController(
         return banner
     }
 
-    private fun buildNavBar(fullscreen: Boolean): View {
-        // Bar ringkas untuk lebar 360dp (720px @2x): semua tombol lebar
-        // tetap, indikator VD hanya titik kecil, tanpa teks status panjang
-        // yang terjepit. Total lebar tombol 332dp + padding 16dp < 360dp.
-        val bar = LinearLayout(context).apply {
-            navBarRef = this
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            // Opak selalu: bar tembus pandang di atas VD memaksa
-            // blending alpha GPU tiap frame tanpa manfaat visual.
-            setBackgroundColor(C.panel)
-            setPadding(dp(8), 0, dp(8), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
-            )
-        }
-        fun navButton(
-            label: String,
-            widthDp: Int,
-            sizeSp: Float = 19f,
-            color: Int = C.text,
-            description: String,
-            onClick: () -> Unit,
-        ): TextView = text(label, sizeSp, color, bold = true).apply {
-            gravity = Gravity.CENTER
-            isClickable = true
-            isFocusable = true
-            maxLines = 1
-            contentDescription = description
-            layoutParams = LinearLayout.LayoutParams(
-                dp(widthDp), ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            setOnClickListener { onClick() }
-        }
-        bar.addView(navButton("‹", 40, description = "Back") {
-            sendKeyEvent(4, "Back")
-        })
-        bar.addView(navButton("○", 40, description = "Home") {
-            goHome(openDrawer = false)
-        })
-        bar.addView(navButton("▢", 40, description = "Recents") {
-            sendKeyEvent(187, "Recents")
-        })
-        // Indikator status VD: titik kecil saja; status lengkap ada di
-        // Pengaturan/log diagnosis.
-        modeText = text("●", 11f, C.textDim, bold = true).apply {
-            gravity = Gravity.CENTER
-            maxLines = 1
-            contentDescription = "Status virtual display"
-            layoutParams = LinearLayout.LayoutParams(
-                dp(24), ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-        }
-        bar.addView(modeText)
-        // Ruang lentur di tengah agar tombol kanan menempel ke kanan
-        // tanpa menjepit tombol lain.
-        bar.addView(View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
-        bar.addView(navButton(
-            "Aplikasi", 68, sizeSp = 13f, description = "Aplikasi",
-        ) { goHome(openDrawer = true) })
-        bar.addView(navButton(
-            if (fullscreen) "BB" else "Full", 46, sizeSp = 13f,
-            description = if (fullscreen) {
-                "Ganti ke mode BlackBerry"
-            } else {
-                "Ganti ke mode Fullscreen"
-            },
-        ) { switchDisplayMode() })
-        bar.addView(navButton(
-            "⚙", 42, sizeSp = 18f, description = "Pengaturan",
-        ) { openSettings() })
-        bar.addView(navButton(
-            "✕", 42, sizeSp = 16f, color = C.red, description = "Keluar",
-        ) { exitSession() })
-        return bar
-    }
-
-    // ------------------------------------------------------- VirtualDisplay
-
-    /**
-     * Host SurfaceView: buffer VirtualDisplay langsung ke surface ini,
-     * dikomposisi SurfaceFlinger tanpa salinan GPU perantara.
-     */
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
             hostSurface = holder.surface
@@ -3507,10 +3239,6 @@ class SessionController(
         if (::setupOverlay.isInitialized) {
             setupOverlay.visibility = if (alive) View.GONE else View.VISIBLE
         }
-        cursorView?.let { cursor ->
-            cursor.cursorVisible = alive && displayMode == "blackberry"
-            if (alive) ensureCursor()
-        }
         val (width, height) = if (alive) currentWidth to currentHeight else effectiveResolution()
         if (::setupStatus.isInitialized) {
             setupStatus.text = when {
@@ -3586,7 +3314,6 @@ class SessionController(
                 gpuDiagnosticsLine(width, height) +
                 "Input langsung async: ${when (directInputOk) { true -> "aktif"; false -> "fallback shell"; null -> "belum diuji" }}" +
                 " ($inputDiagnostic)\n" +
-                "Scroll tombol arah: ${ScrollSettings.cached(prefs).summary()}\n" +
                 "Aksesibilitas: ${if (OverlayBridge.isAccessibilityEnabled(context)) "aktif" else "belum aktif"}" +
                 " (${OverlayBridge.overlayStatus})\n" +
                 "Mode home: ${when (homeMode) { "windows" -> "Desktop Windows buatan kita"; "fallback" -> "cadangan aplikasi"; else -> "bawaan Android" }}\n" +
@@ -3685,9 +3412,9 @@ class SessionController(
             (when (windowHw) {
                 true -> "YA"; false -> "TIDAK"; null -> "belum terukur"
             }) + hwSource +
-            ", SurfaceView opaque, kursor=${layerName(cursorView)}, " +
+            ", SurfaceView opaque, " +
             "keyboard=${layerName(keyboardViewRef)}, " +
-            "trackpad=${layerName(trackpadViewRef)}\n" +
+            "trackpad=tidak ada (mode mengambang)\n" +
             "Jalur gambar: overlay display $vdW\u00d7$vdH -> mirror " +
             "${if (lastMirrorW > 0) "$lastMirrorW\u00d7$lastMirrorH" else "-"} " +
             "(skala render $lastScale%, buffer/VD $scale, scaling sekali) " +
@@ -4886,7 +4613,6 @@ class SessionController(
         if (cursorX < 0f && bounds.width > 0 && bounds.height > 0) {
             cursorX = bounds.left + bounds.width / 2f
             cursorY = bounds.top + bounds.height / 2f
-            cursorView?.moveTo(cursorX, cursorY)
         }
     }
 
@@ -4918,7 +4644,6 @@ class SessionController(
             .coerceIn(left, left + width - 1f)
         cursorY = (cursorY + dy * factor)
             .coerceIn(top, top + height - 1f)
-        cursorView?.moveTo(cursorX, cursorY)
     }
 
     /**
@@ -5133,107 +4858,6 @@ class SessionController(
         }
     }
 
-    private val trackpadListener = object : TrackpadView.Listener {
-        override fun onMove(dx: Float, dy: Float) {
-            moveCursor(dx, dy)
-            // Hover mati (Mode Lancar): kursor visual tetap bergerak,
-            // tapi tidak ada injeksi hover tiap vsync yang membangunkan
-            // aplikasi di VD. Klik tetap mengirim hover sebelum DOWN.
-            if (trackpadHoverEnabled) {
-                pendingHover = true
-                scheduleMouseFlush()
-            }
-        }
-
-        override fun onTap() {
-            flushMousePending()
-            mouseClick(MotionEvent.BUTTON_PRIMARY)
-        }
-
-        override fun onRightTap() {
-            flushMousePending()
-            mouseClick(MotionEvent.BUTTON_SECONDARY)
-        }
-
-        override fun onScroll(dx: Float, dy: Float) {
-            // Geser dua jari: scroll di posisi kursor. Faktor jaraknya
-            // mengikuti setelan Scroll Tombol Arah (default = 1,0x)
-            // agar rasa scroll-nya konsisten: setelan jarak kecil =
-            // scroll dua jari ikut lebih pelan, tidak bablas.
-            // Setelan dari cache memori, akumulasi digabung per frame.
-            val settings = ScrollSettings.cached(prefs)
-            val factorX = (settings.horizontalPercent /
-                ScrollSettings.DEFAULT_HORIZONTAL.toFloat())
-                .coerceIn(0.25f, 2.2f)
-            val factorY = (settings.verticalPercent /
-                ScrollSettings.DEFAULT_VERTICAL.toFloat())
-                .coerceIn(0.25f, 2.2f)
-            pendingScrollX += dx / 48f * factorX
-            pendingScrollY += dy / 48f * factorY
-            scheduleMouseFlush()
-        }
-
-        override fun onDragStart() {
-            if (displayId < 0 || !ShizukuShell.isReady()) return
-            flushMousePending()
-            if (chromeActive()) {
-                updateCursorDisplayPos()
-                if (chromeView?.onTouchVd(
-                        MotionEvent.ACTION_DOWN, cursorDispX, cursorDispY,
-                    ) == true
-                ) {
-                    chromeDragging = true
-                    return
-                }
-            }
-            dragDownTime = SystemClock.uptimeMillis()
-            injectMouse(
-                MotionEvent.ACTION_DOWN,
-                buttonState = MotionEvent.BUTTON_PRIMARY,
-                downTime = dragDownTime,
-            )
-        }
-
-        override fun onDragMove(dx: Float, dy: Float) {
-            moveCursor(dx, dy)
-            if (chromeDragging) {
-                updateCursorDisplayPos()
-                chromeView?.onTouchVd(
-                    MotionEvent.ACTION_MOVE, cursorDispX, cursorDispY,
-                )
-                return
-            }
-            pendingDragMove = true
-            scheduleMouseFlush()
-        }
-
-        override fun onDragEnd() {
-            if (chromeDragging) {
-                chromeDragging = false
-                updateCursorDisplayPos()
-                chromeView?.onTouchVd(
-                    MotionEvent.ACTION_UP, cursorDispX, cursorDispY,
-                )
-                scheduleChromePoll(250)
-                return
-            }
-            flushMousePending()
-            injectMouse(
-                MotionEvent.ACTION_UP,
-                buttonState = 0,
-                downTime = dragDownTime,
-            )
-        }
-    }
-
-    // Sentuhan host: MotionEvent diteruskan apa adanya (downTime/eventTime
-    // asli, historical points, semua pointer) lewat AIDL oneway, tanpa
-    // throttle buatan dan tanpa kerja berat/IPC sinkron di thread UI.
-    // Koordinat sentuhan relatif terhadap SurfaceView yang sudah
-    // di-layout sebesar rect konten letterbox (aspek = aspek VD), jadi
-    // skala ke koordinat VD uniform/proporsional untuk preset/custom
-    // berapa pun; sentuhan di area hitam letterbox tidak masuk VD.
-    // Preset otomatis 1:1 persis seperti sebelumnya.
     private val touchScaleMatrix = Matrix()
     private var touchDownX = 0f
     private var touchDownY = 0f
@@ -5766,6 +5390,10 @@ class SessionController(
                 callback(null)
             }
         }
+
+        override fun remoteTree(): String =
+            if (!isFloating() || displayId < 0) ""
+            else OverlayDisplayService.readTreeForDisplay(displayId)
 
         override fun remoteStop() {
             log("STOP darurat dari remote internal.")

@@ -265,11 +265,13 @@ class SecondaryHomeActivity : Activity() {
         // Wallpaper pengguna tembus; lapisan gelap tipis agar ikon terbaca.
         val desktop = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            // Desain v4.0.0 (referensi pengguna): navy gelap + aksen
+            // biru neon, UI asli bukan gambar.
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(
-                    Color.parseColor("#59000000"),
-                    Color.parseColor("#8C000000"),
+                    Color.parseColor("#071528"),
+                    Color.parseColor("#02060F"),
                 ),
             )
         }
@@ -280,14 +282,41 @@ class SecondaryHomeActivity : Activity() {
             setPadding(0, dp(24), 0, dp(24))
         }
         desktop.addView(desktopLoading)
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(2))
+        }
+        searchRow.addView(label("⌕  Cari aplikasi...", 14f,
+            Color.parseColor("#9FB6CC")).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            background = pressable(Color.parseColor("#0A1B33"), 999,
+                Color.parseColor("#1E90FF"))
+            setPadding(dp(16), 0, dp(16), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+            contentDescription = "Cari aplikasi"
+            setOnClickListener { pressAnim(it); openStart() }
+        })
+        searchRow.addView(label("⊞", 20f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            background = pressable(Color.parseColor("#0A1B33"), 16,
+                Color.parseColor("#1E90FF"))
+            layoutParams = LinearLayout.LayoutParams(dp(52), dp(44)).apply {
+                marginStart = dp(8)
+            }
+            contentDescription = "Semua aplikasi"
+            setOnClickListener { pressAnim(it); openStart() }
+        })
+        desktop.addView(searchRow)
 
         desktopGrid = GridView(this).apply {
             // Kolom mengikuti lebar VD: 360dp (Lancar Ekstrem) = 4 kolom,
             // VD lebih lebar dapat kolom lebih banyak, ikon tidak gepeng.
             // v3.3.2: kolom lebih rapat agar ikon tidak raksasa di
             // jendela HP mengambang kecil (360dp = 5 kolom).
-            numColumns = (resources.displayMetrics.widthPixels /
-                resources.displayMetrics.density / 72).toInt().coerceIn(4, 6)
+            numColumns = 5 // grid 5 kolom desain v4.0.0
             horizontalSpacing = dp(6)
             verticalSpacing = dp(8)
             clipToPadding = false
@@ -338,7 +367,7 @@ class SecondaryHomeActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#F2242830"), Color.parseColor("#E61B1E24")),
+                intArrayOf(Color.parseColor("#F20A1B33"), Color.parseColor("#F2050B18")),
             )
             elevation = dp(8).toFloat()
             setPadding(dp(6), dp(4), dp(10), dp(4))
@@ -347,7 +376,7 @@ class SecondaryHomeActivity : Activity() {
         val startButton = label("⊞", 22f, Color.parseColor("#4CC2FF"), bold = true).apply {
             gravity = Gravity.CENTER
             isClickable = true
-            background = pressable(Color.parseColor("#2A2E35"), 8)
+            background = pressable(Color.parseColor("#0A1B33"), 12, Color.parseColor("#1E90FF"))
             contentDescription = "Menu Start"
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(38))
             setOnClickListener {

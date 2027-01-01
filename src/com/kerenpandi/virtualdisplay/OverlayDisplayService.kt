@@ -11,6 +11,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.graphics.Rect
 
 /**
  * Metode overlay display (seperti Dextop; kode orisinal): layanan
@@ -42,6 +44,7 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instance = this
         DiagLog.init(this)
         OverlayBridge.handler = this
         OverlayBridge.overlayStatus = "aksesibilitas terhubung, overlay siap"
@@ -63,6 +66,7 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
 
     override fun onUnbind(intent: Intent?): Boolean {
         stopOverlay()
+        if (instance === this) instance = null
         if (OverlayBridge.handler === this) OverlayBridge.handler = null
         OverlayBridge.overlayStatus = "aksesibilitas dimatikan pengguna"
         return super.onUnbind(intent)
@@ -277,4 +281,52 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
             OverlayBridge.overlayStatus = "aksesibilitas terhubung, overlay siap"
         }
     }
+
+    companion object {
+        @Volatile var instance: OverlayDisplayService? = null
+
+        /**
+         * Teks/tree hanya jendela pada [displayId] mengambang.
+         * Jendela layar utama (display 0) tidak pernah dibaca.
+         * Format baris: [x,y w×h] teks (kelas, klik?) maks 200 node.
+         */
+        fun readTreeForDisplay(displayId: Int): String {
+            val service = instance ?: return ""
+            if (displayId <= 0) return ""
+            val out = StringBuilder()
+            var count = 0
+            fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+                if (node == null || count >= 200) return
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val label = text.ifEmpty { desc }
+                if (label.isNotEmpty()) {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    out.append("  ".repeat(depth.coerceAtMost(6)))
+                        .append('[').append(r.left).append(',').append(r.top)
+                        .append(' ').append(r.width()).append('×').append(r.height())
+                        .append("] ").append(label.take(120))
+                    if (node.isClickable) out.append(" (klik)")
+                    out.append('\n')
+                    count++
+                }
+                for (i in 0 until node.childCount) {
+                    walk(node.getChild(i), depth + 1)
+                    if (count >= 200) break
+                }
+            }
+            try {
+                for (window in service.windows) {
+                    if (window.displayId != displayId) continue
+                    walk(window.root, 0)
+                }
+            } catch (e: Throwable) {
+                return out.toString()
+            }
+            return out.toString()
+        }
+    }
 }
+
+// (companion di bawah class)

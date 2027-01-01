@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="overlay_accessibility_description">Menampilkan overlay fullscreen berisi layar virtual dan keyboard BlackBerry di atas layar utama. Layanan ini tidak membaca isi layar dan tidak merekam ketikan aplikasi lain; ia hanya menampilkan jendela overlay saat kamu memulai sesi dari aplikasi Virtual Display, dan menghapusnya saat kamu menekan Keluar.</string>
+    <string name="overlay_accessibility_description">Menampilkan jendela HP Mengambang di atas layar utama. Untuk remote AI, layanan ini hanya membaca teks jendela di dalam layar virtual mengambang, tidak pernah layar utama, dan tidak merekam ketikan aplikasi lain.</string>
 </resources>

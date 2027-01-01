@@ -1,7 +1,7 @@
 # Remote Control HP Mengambang — fondasi dan rencana
 
-Status v3.3.0: **fondasi internal saja, belum AI penuh, belum ada
-jaringan.** Dokumen ini mencatat apa yang sudah ada dan rencana
+Status v4.0.0: **fondasi internal + pairing token lokal, belum AI
+penuh, belum ada jaringan.** Mode satu-satunya HP Mengambang. Dokumen ini mencatat apa yang sudah ada dan rencana
 tahap berikut agar tidak ada jalur kontrol yang dibuka tanpa
 autentikasi.
 
@@ -22,6 +22,8 @@ terpasang hanya selama sesi Mode HP Mengambang hidup
 | `screenshot(callback)` | PixelCopy **hanya isi SurfaceView HP mengambang kita**, bukan layar utama. |
 | `stop()` | STOP darurat yang sama dengan tombol STOP merah di frame/pill. |
 | `recentActions()` | Ring log tindakan terakhir (maks 100), juga ditulis ke log diagnosis. |
+| `readTree()` | Teks/tree hanya jendela di display mengambang (filter displayId, maks 200 node, format `[x,y w×h] teks (klik)`). Layar utama tidak pernah dibaca. |
+| `newPairingCode()` / `pair(code)` / `authorize(token)` / `revokeAgent()` | Pairing token lokal untuk agent berikutnya: kode 6 digit sekali pakai ditukar token, perintah ber-token wajib lolos `authorize`. Token tidak masuk log. Belum ada jaringan. |
 
 Batasan yang disengaja:
 

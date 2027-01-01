@@ -481,20 +481,20 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private companion object {
-        val COLOR_KEY = Color.parseColor("#1B1E23")
-        val COLOR_KEY_PRESSED = Color.parseColor("#333943")
-        val COLOR_KEY_TOP = Color.parseColor("#2A2E35")
-        val COLOR_KEY_TOP_PRESSED = Color.parseColor("#454D59")
-        val COLOR_HIGHLIGHT = Color.parseColor("#3E434B")
-        val COLOR_HIGHLIGHT_PRESSED = Color.parseColor("#5A626E")
+        val COLOR_KEY = Color.parseColor("#12233D")
+        val COLOR_KEY_PRESSED = Color.parseColor("#1E3A5F")
+        val COLOR_KEY_TOP = Color.parseColor("#1A2F4D")
+        val COLOR_KEY_TOP_PRESSED = Color.parseColor("#2A4A73")
+        val COLOR_HIGHLIGHT = Color.parseColor("#24405F")
+        val COLOR_HIGHLIGHT_PRESSED = Color.parseColor("#35597F")
         // Warna di-cache: Color.parseColor per tombol per frame adalah
         // parsing string di jalur gambar keyboard.
-        val COLOR_BG = Color.parseColor("#08090A")
-        val COLOR_BUBBLE = Color.parseColor("#1E2126")
+        val COLOR_BG = Color.parseColor("#050B18")
+        val COLOR_BUBBLE = Color.parseColor("#0A1B33")
         val COLOR_ACCENT = Color.parseColor("#E5484D")
         val COLOR_ALT = Color.parseColor("#8E949E")
         val COLOR_SPECIAL = Color.parseColor("#C9CDD4")
-        val COLOR_SPACE_PILL = Color.parseColor("#3E434B")
+        val COLOR_SPACE_PILL = Color.parseColor("#24405F")
     }
 
     private fun consumeOnceStates() {
