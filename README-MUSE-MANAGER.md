@@ -1,6 +1,6 @@
 # HP Mengambang — modul untuk Muse Manager
 
-Source v4.0.0 Virtual Display: satu-satunya mode **HP Mengambang**
+Source v4.2.0 Virtual Display: satu-satunya mode **HP Mengambang**
 (jendela bentuk HP melayang, frame biru neon, desain referensi
 pengguna). Paket ini disiapkan jadi bagian fitur Muse Manager.
 
@@ -44,3 +44,17 @@ sendiri untuk Muse Manager). minSdk 26, targetSdk 34, Shizuku wajib.
 - Jendela = FloatingWindowActivity freeform sistem (windowingMode=5); OS resize/geser.
 - Panel Remote AI terlihat di MainActivity + header jendela.
 - Keyboard agent selalu BlackBerry; Gboard ditekan; IME asli dipulihkan saat STOP.
+
+## v4.2.0
+- Pintu jaringan pairing Remote AI: server loopback 127.0.0.1:8767
+  (`RemoteServer.kt` + inti murni `RemoteProtocol.kt`), POST /pair
+  kode 6 digit sekali pakai (10 menit) -> token 256-bit (hash
+  SHA-256 tersimpan), endpoint lain wajib Bearer token, rate
+  limit pairing 5/5menit. Tools: status/screenshot/tree VD saja,
+  launch/tap/swipe/text keyboard BlackBerry/key/recent-sendiri/
+  stop. Expose privat via Tailscale Funnel agar agent luar bisa
+  nyambung; jangan bind publik. Detail docs/REMOTE-CONTROL.md.
+- Jendela bentuk HP tidak pernah fullscreen: freeform sistem
+  dinyalakan via Shizuku + bounds bentuk HP + verifikasi task;
+  ROM menolak -> fallback overlay bentuk HP geser header/resize
+  tepi. Izin baru INTERNET hanya untuk socket loopback.

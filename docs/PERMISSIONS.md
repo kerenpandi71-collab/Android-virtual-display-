@@ -156,7 +156,7 @@ pengguna di Pengaturan sistem.
 | `SYSTEM_ALERT_WINDOW` (overlay) | ❌ Tidak | Overlay memakai jendela aksesibilitas `TYPE_ACCESSIBILITY_OVERLAY`, bukan izin overlay khusus ini. |
 | `AccessibilityService` untuk membaca layar/input | ❌ Tidak | Aksesibilitas hanya untuk jendela overlay (lihat bagian 3): `canRetrieveWindowContent=false`, tanpa flag filter key/retrieve windows, event diabaikan. Input tetap diinjeksi lewat Shizuku. |
 | `QUERY_ALL_PACKAGES` untuk cari home | ❌ Tidak | `<queries>` SECONDARY_HOME/HOME + package com.miui.home cukup untuk deteksi kandidat home bawaan. |
-| `INTERNET` | ❌ Tidak | Aplikasi tidak mengakses jaringan sama sekali. (Build mengunduh Shizuku API dari Maven Central, tapi itu di mesin build, bukan di HP.) |
+| `INTERNET` | ✅ Ya (v4.2.0) | Server Remote AI bind HANYA 127.0.0.1:8767 (loopback; Android mewajibkan izin ini walau loopback). Tidak ada koneksi keluar dan tidak ada bind publik; dari luar hanya bila pengguna mengekspos privat (Tailscale Funnel) dan semua endpoint wajib token pairing. |
 | `VIBRATE` | ❌ Tidak | Haptic keyboard memakai `View.performHapticFeedback()`, yang tidak butuh izin. |
 | `RECORD_AUDIO` / kamera / lokasi / kontak / storage | ❌ Tidak | Tidak ada fitur yang membutuhkannya. Ikon grid secondary home hanya membuka aplikasi terkait (telepon/kamera/dll) ke display yang sama; izin aplikasi itu urusan aplikasi tersebut. |
 

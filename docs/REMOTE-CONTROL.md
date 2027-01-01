@@ -1,21 +1,68 @@
-# Remote Control HP Mengambang — fondasi dan rencana
+# Remote Control HP Mengambang — pintu jaringan pairing (v4.2.0)
 
-Status v4.1.0: **panel Remote AI terlihat + pairing token lokal, belum AI
-penuh, belum ada jaringan.** Panel ada di layar utama aplikasi dan
-tombol Remote di header jendela: Pairing Agent (kode 6 digit + salin),
-status agent, cabut pairing, Uji Screenshot VD (hasil tampil), log
-tindakan, STOP. Jendela HP Mengambang adalah floating window/freeform
-bawaan Android (windowingMode=5 via Shizuku); resize/geser oleh OS,
-tanpa pegangan resize buatan aplikasi. Selama sesi, keyboard agent
-adalah BlackBerry kita: IME BlackBerry aktif sementara (secure
-settings, metode cache) + penjaga IME menekan Gboard, teks agent masuk
-lewat jalur keyboard BlackBerry/InputConnection satu jalur, IME asli
-dipulihkan persis saat STOP/sesi selesai. Status keyboard tampil di
-panel Remote AI. Mode satu-satunya HP Mengambang. Dokumen ini mencatat apa yang sudah ada dan rencana
-tahap berikut agar tidak ada jalur kontrol yang dibuka tanpa
-autentikasi.
+Status v4.2.0: **pintu jaringan pairing hidup.** Server HTTP
+tertanam `RemoteServer`/`RemoteProtocol` HANYA bind
+`127.0.0.1:8767` (loopback). Panel Remote AI di layar utama dan
+header jendela menampilkan status server + alamat lokal, kode
+pairing, cabut pairing, uji screenshot, log tindakan, STOP.
 
-## Yang sudah ada (v3.3.0)
+## Cara menyambungkan agent (Muse)
+
+1. Install APK, buka aplikasi (server lokal menyala), buat HP
+   Mengambang bentuk HP.
+2. Expose privat port 8767 lewat **Tailscale Funnel** (URL stabil
+   akun pengguna sendiri), mis. Funnel ke `127.0.0.1:8767`.
+   Server tidak pernah bind publik; tanpa expose ini agent luar
+   tidak bisa menjangkaunya.
+3. Di panel Remote AI ketuk **Pairing Agent**, kode 6 digit tampil
+   (sekali pakai, berlaku 10 menit). Kasih kode itu ke agent
+   sekali.
+4. Agent menukar kode: `POST /pair {"code":"123456"}` ->
+   `{"ok":true,"token":"..."}`. Token acak 256-bit; yang disimpan
+   aplikasi hanya hash SHA-256-nya. **Cabut Pairing** di panel
+   mematikan token lama seketika.
+5. Semua endpoint lain wajib header
+   `Authorization: Bearer <token>`; tanpa/salah token = 401.
+   Pairing dibatasi 5 percobaan per 5 menit (429 sesudahnya),
+   kode mati sesudah 5x salah.
+
+## Endpoint agent (POST JSON, kecuali dicatat)
+
+| Endpoint | Fungsi |
+| --- | --- |
+| `/pair` | Tukar kode pairing jadi token (satu-satunya tanpa token). |
+| `/status` | Sesi VD, ukuran, keyboard BlackBerry, FPS, strategi. |
+| `/screenshot` | PNG **hanya isi VD mengambang** (PixelCopy SurfaceView). |
+| `/tree` | Teks/tree hanya jendela display mengambang (maks 200 node). |
+| `/launch` `{"package":...}` | Luncurkan aplikasi di dalam VD (paket tervalidasi). |
+| `/tap` `{"x":..,"y":..}` | Tap koordinat piksel VD (di-clamp). |
+| `/swipe` `{"x1":..,"y1":..,"x2":..,"y2":..,"durationMs":..}` | Swipe di VD. |
+| `/text` `{"text":"..."}` | Ketik lewat keyboard BlackBerry (Gboard ditekan); isi teks tidak masuk log. |
+| `/key` `{"key":"back|home|recent|enter"}` / `{"keyCode":4}` | Keycode whitelist; `recent`/187 membuka Recent buatan sendiri, bukan Recent Android. |
+| `/recent` | Panel Recent buatan sendiri di dalam jendela. |
+| `/stop` | STOP darurat; IME asli dipulihkan. |
+
+Tanpa shell bebas, tanpa akses file, tanpa layar utama. Server
+hidup selama proses aplikasi hidup (dimulai dari MainActivity /
+jendela mengambang / overlay fallback).
+
+## Jendela bentuk HP (v4.2.0)
+
+Jendela HP Mengambang berbentuk HP: portrait rasio HP, frame
+membulat bezel biru neon, header HP/FPS/Remote/putar/minimize/
+STOP, nav Back/Home/Recent-sendiri/Aplikasi, keyboard BlackBerry
+di dalam frame. Jalur utama freeform sistem: freeform dinyalakan
+via Shizuku (`enable_freeform_support=1`,
+`force_resizable_activities=1`, nilai asli disimpan), launch
+windowingMode=5 bounds eksplisit bentuk HP (maks 82% lebar, 86%
+tinggi layar), task diverifikasi lewat listWindows (mode+bounds
+di log). Bila ROM menolak dan jendela lahir fullscreen, activity
+cek diri lalu beralih ke fallback overlay aksesibilitas bentuk HP
+yang bisa digeser dari header dan di-resize dari tepi frame
+(rasio HP dikunci, VD resize di tempat, sentuh atomik). Tidak
+pernah fullscreen diam-diam; log menyebut jalur mana yang hidup.
+
+## API internal (fondasi v3.3.0, dipakai server v4.2.0)
 
 API Kotlin internal proses yang sama di `RemoteControl.kt`,
 terpasang hanya selama sesi Mode HP Mengambang hidup
@@ -37,8 +84,8 @@ terpasang hanya selama sesi Mode HP Mengambang hidup
 
 Batasan yang disengaja:
 
-- **Tanpa server/socket/HTTP sama sekali.** Tidak ada permukaan
-  jaringan, jadi tidak ada server tanpa autentikasi.
+- Jaringan hanya server loopback ber-token di atas; tidak ada
+  server tanpa autentikasi dan tidak ada bind publik.
 - **Tanpa shell bebas.** Tidak ada `runCommand`/`exec` di API ini.
   Perintah internal yang terstruktur tetap (mis. `am start` dengan
   argumen array dan paket tervalidasi) bukan permukaan API.
@@ -47,7 +94,7 @@ Batasan yang disengaja:
 - STOP darurat selalu tersedia juga secara fisik di frame/pill,
   tidak bergantung API.
 
-## Rencana tahap berikut (belum dikerjakan)
+## Rencana tahap berikut
 
 1. **Agent AI di dalam aplikasi dulu**: panel/agent lokal memanggil
    API internal ini; keputusan AI tetap bisa diawasi pengguna lewat

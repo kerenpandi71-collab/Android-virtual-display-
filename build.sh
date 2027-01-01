@@ -117,7 +117,10 @@ for descriptor in \
   'Lcom/kerenpandi/virtualdisplay/OverlayBridge;' \
   'Lcom/kerenpandi/virtualdisplay/FloatingSettings;' \
   'Lcom/kerenpandi/virtualdisplay/FloatingFrameOverlayView;' \
-  'Lcom/kerenpandi/virtualdisplay/RemoteControl;'; do
+  'Lcom/kerenpandi/virtualdisplay/RemoteControl;' \
+  'Lcom/kerenpandi/virtualdisplay/RemoteServer;' \
+  'Lcom/kerenpandi/virtualdisplay/RemoteProtocol;' \
+  'Lcom/kerenpandi/virtualdisplay/FloatingWindowActivity;'; do
   if ! grep -qF "Class descriptor  : '$descriptor'" <<<"$DEXDUMP_OUT"; then
     echo "GAGAL: kelas $descriptor tidak ada di classes.dex" >&2
     exit 1

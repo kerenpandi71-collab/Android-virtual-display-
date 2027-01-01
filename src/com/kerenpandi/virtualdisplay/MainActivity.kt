@@ -123,6 +123,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         DiagLog.init(this)
+        RemoteServer.ensureStarted(this)
         try {
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
             Shizuku.addBinderDeadListener(binderDeadListener)
@@ -380,6 +381,15 @@ class MainActivity : Activity() {
         content.addView(sectionTitle("Remote AI"))
         remoteStatusText = guideText("")
         content.addView(remoteStatusText)
+        content.addView(guideText(
+            "Pintu jaringan agent hidup lokal di 127.0.0.1:8767 " +
+                "(loopback saja, tidak terbuka ke internet). Biar Muse " +
+                "bisa nyambung dari luar: expose privat lewat Tailscale " +
+                "Funnel ke port 8767 (URL stabil akunmu sendiri), lalu " +
+                "buat kode pairing di bawah dan kasih kodenya ke Muse " +
+                "sekali. Agent menukar kode jadi token; tanpa token " +
+                "semua perintah ditolak. Jangan expose tanpa pairing.",
+        ))
         remoteCodeText = text("Kode pairing: belum dibuat", 20f, C.text, bold = true).apply {
             gravity = Gravity.CENTER
             background = rounded(C.panel, 16, C.outline)
@@ -845,7 +855,8 @@ class MainActivity : Activity() {
             remoteStatusText?.text =
                 "Agent: " + (if (RemoteControl.isAgentPaired()) "terhubung (token aktif)" else "belum terpasangkan") +
                 "\nSesi: " + RemoteControl.status().summary() +
-                "\nKeyboard agent: BlackBerry (Gboard ditekan selama sesi, IME asli dipulihkan saat STOP)"
+                "\nKeyboard agent: BlackBerry (Gboard ditekan selama sesi, IME asli dipulihkan saat STOP)" +
+                "\n" + RemoteServer.statusLine()
             remoteCodeText?.text = remotePairingCodeShown?.let { "Kode pairing: $it" }
                 ?: "Kode pairing: belum dibuat"
             remoteLogText?.text = RemoteControl.recentActions().take(8)
@@ -921,7 +932,11 @@ class MainActivity : Activity() {
     /** Mulai HP Mengambang: set mode floating lalu jalur mulai yang sama. */
     private fun onStartFloatingButton() {
         if (OverlayBridge.overlayRunning) {
-            OverlayBridge.handler?.stopOverlay()
+            if (RemoteControl.isAttached) {
+                RemoteControl.stop()
+            } else {
+                OverlayBridge.handler?.stopOverlay()
+            }
             handler.postDelayed({ refresh() }, 400)
             return
         }

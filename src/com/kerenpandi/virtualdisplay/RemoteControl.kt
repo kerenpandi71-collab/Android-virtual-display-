@@ -1,12 +1,15 @@
 package com.kerenpandi.virtualdisplay
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 /**
- * Fondasi remote control AI internal untuk Mode HP Mengambang
- * (v3.3.0) — BELUM AI penuh dan BELUM ada jalur jaringan.
+ * Remote control AI untuk Mode HP Mengambang (v3.3.0 fondasi,
+ * v4.2.0 pintu jaringan pairing loopback di RemoteServer).
  *
  * Ini API Kotlin internal proses yang sama: kode masa depan (agent
  * AI di dalam aplikasi, panel uji, dsb.) memanggil [RemoteControl]
@@ -14,9 +17,9 @@ import android.os.Looper
  * [Target] yang dipasang [SessionController]. Batasan keamanan yang
  * disengaja sejak fondasi:
  *
- * - TANPA server/socket/HTTP: tidak ada permukaan jaringan sama
- *   sekali, jadi tidak ada server tanpa autentikasi. Tahap berikut
- *   (docs/REMOTE-CONTROL.md) wajib pairing + token sebelum jaringan.
+ * - Jaringan hanya lewat RemoteServer: bind 127.0.0.1:8767,
+ *   /pair kode sekali pakai, endpoint lain wajib token agent.
+ *   Tidak ada server tanpa autentikasi / bind publik.
  * - TANPA shell bebas: tidak ada metode runCommand/exec di sini.
  *   [launchApp] hanya menerima nama paket tervalidasi; tap/swipe/
  *   text/key hanya ke display mengambang, koordinat di-clamp.
@@ -46,6 +49,8 @@ object RemoteControl {
         fun remoteStatus(): Status
         fun remoteScreenshot(callback: (Bitmap?) -> Unit)
         fun remoteTree(): String
+        /** Panel Recent buatan sendiri di dalam jendela. */
+        fun remoteRecent(): Boolean
         fun remoteStop()
     }
 
@@ -222,47 +227,94 @@ object RemoteControl {
         return tree
     }
 
-    // ---- Pairing token lokal untuk agent berikutnya (v4.0.0) ----
-    // Belum ada jaringan: token hanya gerbang antarmuka lokal.
-    // Kode pairing 6 digit dibuat pengguna di Pengaturan, agent
-    // menukarnya sekali jadi token; perintah ber-token wajib lolos
-    // [authorize] sebelum dispatch. Token tidak dicatat ke log.
+    // ---- Pairing token untuk agent (v4.0.0, jaringan v4.2.0) ----
+    // Kode pairing 6 digit dibuat pengguna di panel, berlaku
+    // [PAIRING_CODE_TTL_MS] dan sekali pakai; agent menukarnya
+    // lewat POST /pair (server loopback RemoteServer) jadi token
+    // acak 256-bit. Yang disimpan hanya SHA-256 token di
+    // SharedPreferences aplikasi, jadi token mentah tidak ada di
+    // disk/log dan pairing awet sesudah proses aplikasi restart.
+    // Cabut pairing menghapus hash; token lama langsung mati.
+    private const val PAIRING_CODE_TTL_MS = 10 * 60 * 1000L
+    private const val MAX_PAIRING_FAILURES = 5
+    private const val PREF_TOKEN_HASH = "remote_agent_token_sha256"
+    private val secureRandom = SecureRandom()
     @Volatile private var pairingCode: String? = null
-    @Volatile private var agentToken: String? = null
+    @Volatile private var pairingCodeExpiresAt = 0L
+    @Volatile private var pairingFailures = 0
+    @Volatile private var agentTokenHash: String? = null
+    @Volatile private var appContext: Context? = null
+
+    /** Panggil dari MainActivity/FloatingWindowActivity/overlay. */
+    fun init(context: Context) {
+        if (appContext != null) return
+        val ctx = context.applicationContext
+        appContext = ctx
+        agentTokenHash = ctx.getSharedPreferences("virtual_display", Context.MODE_PRIVATE)
+            .getString(PREF_TOKEN_HASH, null)
+    }
 
     fun newPairingCode(): String {
-        val code = (100000..999999).random().toString()
+        val code = (100000 + secureRandom.nextInt(900000)).toString()
         pairingCode = code
-        record("kode pairing remote dibuat (berlaku sekali)")
+        pairingCodeExpiresAt = System.currentTimeMillis() + PAIRING_CODE_TTL_MS
+        pairingFailures = 0
+        record("kode pairing remote dibuat (sekali pakai, berlaku 10 menit)")
         return code
     }
 
-    /** Tukar kode pairing jadi token agent; null bila salah. */
+    /** Tukar kode pairing jadi token agent; null bila salah/kedaluwarsa. */
     fun pair(code: String): String? {
-        val expected = pairingCode ?: return null
+        val expected = pairingCode
+        if (expected == null ||
+            System.currentTimeMillis() > pairingCodeExpiresAt
+        ) {
+            pairingCode = null
+            record("pairing ditolak: kode tidak ada/kedaluwarsa")
+            return null
+        }
         if (!constantTimeEquals(code.trim(), expected)) {
-            record("pairing ditolak: kode salah")
+            pairingFailures++
+            if (pairingFailures >= MAX_PAIRING_FAILURES) {
+                pairingCode = null
+                record("pairing ditolak: kode salah 5x, kode dimatikan")
+            } else {
+                record("pairing ditolak: kode salah")
+            }
             return null
         }
         pairingCode = null
-        val token = java.util.UUID.randomUUID().toString()
-        agentToken = token
-        record("agent terpasangkan (token diterbitkan)")
+        pairingFailures = 0
+        val raw = ByteArray(32)
+        secureRandom.nextBytes(raw)
+        val token = raw.joinToString("") { "%02x".format(it) }
+        agentTokenHash = sha256Hex(token)
+        appContext?.getSharedPreferences("virtual_display", Context.MODE_PRIVATE)
+            ?.edit()?.putString(PREF_TOKEN_HASH, agentTokenHash)?.apply()
+        record("agent terpasangkan (token diterbitkan, hash tersimpan)")
         return token
     }
 
     fun authorize(token: String?): Boolean {
-        val expected = agentToken ?: return false
-        return token != null && constantTimeEquals(token, expected)
+        val expectedHash = agentTokenHash ?: return false
+        if (token.isNullOrBlank()) return false
+        return constantTimeEquals(sha256Hex(token.trim()), expectedHash)
     }
 
-    fun isAgentPaired(): Boolean = agentToken != null
+    fun isAgentPaired(): Boolean = agentTokenHash != null
 
     fun revokeAgent() {
-        agentToken = null
+        agentTokenHash = null
         pairingCode = null
+        appContext?.getSharedPreferences("virtual_display", Context.MODE_PRIVATE)
+            ?.edit()?.remove(PREF_TOKEN_HASH)?.apply()
         record("token agent dicabut")
     }
+
+    private fun sha256Hex(value: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     private fun constantTimeEquals(a: String, b: String): Boolean {
         if (a.length != b.length) return false
@@ -270,6 +322,10 @@ object RemoteControl {
         for (i in a.indices) diff = diff or (a[i].code xor b[i].code)
         return diff == 0
     }
+
+    /** Buka panel Recent buatan sendiri di dalam jendela mengambang. */
+    fun recent(): Boolean =
+        dispatch("recent-sendiri") { it.remoteRecent() }
 
     /** STOP darurat: sama persis tombol STOP merah di frame/pill. */
     fun stop() {

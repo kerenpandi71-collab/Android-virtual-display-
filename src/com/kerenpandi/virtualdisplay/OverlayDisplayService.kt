@@ -161,85 +161,59 @@ class OverlayDisplayService : AccessibilityService(), OverlayBridge.ServiceHandl
         if (overlayView != null) return false
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         windowManager = wm
-        val session = SessionController(this, host, autoStart = true)
+        val session = SessionController(this, host, autoStart = true, overlayHost = true)
         controller = session
         val view = session.buildUi()
-        val prefs = getSharedPreferences("virtual_display", MODE_PRIVATE)
-        val displayMode = prefs.getString("display_mode", "blackberry")
-        val fullscreen = displayMode == "fullscreen"
-        val floating = displayMode == "floating"
-        val floatingNormalKeyboard = floating &&
-            FloatingSettings.keyboard(prefs) == "normal"
-        val geometry = if (floating) session.floatingGeometry() else null
+        // v4.2.0: satu-satunya mode HP Mengambang bentuk HP.
+        // Jendela overlay HANYA sebesar frame HP (portrait rasio HP,
+        // header STOP/nav/keyboard BlackBerry di dalam frame),
+        // tidak pernah MATCH_PARENT/fullscreen — mode lama di
+        // preferensi tidak boleh menghidupkan fullscreen lagi.
+        val geometry = session.floatingGeometry()
         val params = WindowManager.LayoutParams(
-            geometry?.get(2) ?: WindowManager.LayoutParams.MATCH_PARENT,
-            geometry?.get(3) ?: WindowManager.LayoutParams.MATCH_PARENT,
+            geometry[2],
+            geometry[3],
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-            // HP mengambang translusen: sudut membulat + bayangan
-            // frame terlihat, di luar jendela layar utama utuh.
-            if (floating) PixelFormat.TRANSLUCENT else PixelFormat.OPAQUE,
+            // Translusen: sudut membulat + bayangan frame HP
+            // terlihat, di luar jendela layar utama utuh bebas.
+            PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = geometry?.get(0) ?: 0
-            y = geometry?.get(1) ?: 0
-            // Kunci portrait selama sesi: VD/mirror/area tampil dibuat
-            // portrait; rotasi HP di tengah sesi membuat buffer mirror
-            // portrait tampil di area landscape (log v2.9.7: upscale
-            // 2,29x, frame UI 52fps, terburuk 116ms) dan pemetaan
-            // sentuh kacau. Mengunci orientasi jendela overlay adalah
-            // jalur aman; sesi berikutnya tetap portrait seperti desain.
+            x = geometry[0]
+            y = geometry[1]
             screenOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            softInputMode = if (fullscreen || floatingNormalKeyboard) {
-                // Mode Fullscreen: keyboard Android bawaan normal. IME
-                // yang menempel ke layar utama mengecilkan area VD lewat
-                // inset (lihat SessionController), bukan tertutup overlay.
-                WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED or
-                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-            } else {
-                // Mode BlackBerry: keyboard Android tidak boleh muncul.
+            // Keyboard agent/pengguna di jendela adalah BlackBerry;
+            // keyboard Android ditekan selama sesi.
+            softInputMode =
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
                     WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
-            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                // Fullscreen mengikuti inset IME bawaan; HP
-                // mengambang melayang apa adanya (tidak mengecil
-                // karena keyboard layar utama).
-                fitInsetsTypes = if (fullscreen) {
-                    android.view.WindowInsets.Type.ime()
-                } else {
-                    0
-                }
+                fitInsetsTypes = 0
             }
         }
         return try {
             wm.addView(view, params)
             overlayView = view
             OverlayBridge.overlayRunning = true
-            OverlayBridge.overlayStatus = if (floating) {
-                "HP mengambang aktif melayang di atas layar utama"
-            } else {
-                "overlay aktif menutupi layar"
-            }
+            OverlayBridge.overlayStatus =
+                "HP mengambang bentuk HP aktif melayang di atas layar utama"
             DiagLog.append(
-                "Overlay dimulai — mode " +
-                    (when {
-                        floating -> "HP Mengambang (jendela hanya sebesar " +
-                            "frame HP, layar utama di luarnya bebas)"
-                        fullscreen -> "Fullscreen"
-                        else -> "BlackBerry"
-                    }) +
-                    " (orientasi dikunci portrait selama sesi agar " +
-                    "VD/mirror/sentuh tidak kacau saat HP diputar)",
+                "Overlay fallback dimulai — HP Mengambang bentuk HP " +
+                    "${geometry[2]}x${geometry[3]} px di " +
+                    "(${geometry[0]},${geometry[1]}), bisa digeser dari " +
+                    "header dan di-resize dari tepi frame; layar utama " +
+                    "di luar jendela bebas, tidak fullscreen.",
             )
+            RemoteServer.ensureStarted(this)
             session.attach()
             session.onHostResume()
             session.startSession()

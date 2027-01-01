@@ -143,4 +143,14 @@ interface IPrivilegedService {
      */
     String createFloatingDisplay(in Surface surface, int width, int height,
                                  int dpi, boolean systemDecors) = 23;
+
+    /**
+     * Nyalakan dukungan freeform sistem untuk jendela HP Mengambang
+     * (v4.2.0): enable_freeform_support=1 + force_resizable_activities=1
+     * lewat shell. Tanpa ini ROM mengabaikan windowingMode=5 dan
+     * jendela jadi fullscreen (keluhan v4.1.0). Hasil
+     * "ok:<nilai asli freeform|desktop|resizable>" untuk dipulihkan
+     * lewat restoreFreeformGuard, atau "error:<alasan>".
+     */
+    String enableFreeformSupport() = 24;
 }

@@ -514,6 +514,18 @@ class PrivilegedService : IPrivilegedService.Stub {
         return "ok:$originals"
     }
 
+    override fun enableFreeformSupport(): String {
+        val originals = readFreeformSettings()
+        if (originals.contains("error")) return "error:$originals"
+        val okFreeform = putGlobal(KEY_FREEFORM, "1")
+        val okResizable = putGlobal(KEY_RESIZABLE, "1")
+        if (!okFreeform || !okResizable) {
+            return "error:gagal menyalakan freeform (freeform=$okFreeform resizable=$okResizable) asli=$originals"
+        }
+        Log.i(TAG, "Freeform support dinyalakan untuk HP Mengambang, nilai asli: $originals")
+        return "ok:$originals"
+    }
+
     override fun restoreFreeformGuard(encodedOriginals: String): String {
         val ok = restoreFreeformGuardInternal(encodedOriginals)
         if (ok) guardOriginals = null
@@ -525,8 +537,9 @@ class PrivilegedService : IPrivilegedService.Stub {
         if (parts.size < 2) return false
         val a = putGlobal(KEY_FREEFORM, parts[0])
         val b = putGlobal(KEY_DESKTOP, parts[1])
-        Log.i(TAG, "Freeform guard dipulihkan ke $encodedOriginals (ok=${a && b})")
-        return a && b
+        val c = if (parts.size >= 3) putGlobal(KEY_RESIZABLE, parts[2]) else true
+        Log.i(TAG, "Freeform guard dipulihkan ke $encodedOriginals (ok=${a && b && c})")
+        return a && b && c
     }
 
     // ------------------------------------------------------------ Injeksi input
