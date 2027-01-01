@@ -284,8 +284,10 @@ class SecondaryHomeActivity : Activity() {
         desktopGrid = GridView(this).apply {
             // Kolom mengikuti lebar VD: 360dp (Lancar Ekstrem) = 4 kolom,
             // VD lebih lebar dapat kolom lebih banyak, ikon tidak gepeng.
+            // v3.3.2: kolom lebih rapat agar ikon tidak raksasa di
+            // jendela HP mengambang kecil (360dp = 5 kolom).
             numColumns = (resources.displayMetrics.widthPixels /
-                resources.displayMetrics.density / 84).toInt().coerceIn(4, 6)
+                resources.displayMetrics.density / 72).toInt().coerceIn(4, 6)
             horizontalSpacing = dp(6)
             verticalSpacing = dp(8)
             clipToPadding = false
@@ -745,7 +747,7 @@ class SecondaryHomeActivity : Activity() {
             val holder: Holder
             if (convertView == null) {
                 val icon = ImageView(this@SecondaryHomeActivity).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+                    layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
                     scaleType = ImageView.ScaleType.FIT_CENTER
                 }
                 val text = label("", 11f, Color.WHITE).apply {

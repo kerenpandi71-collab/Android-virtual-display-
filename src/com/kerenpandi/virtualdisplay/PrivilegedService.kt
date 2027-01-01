@@ -437,8 +437,19 @@ class PrivilegedService : IPrivilegedService.Stub {
     }
 
     override fun resizeVirtualDisplay(width: Int, height: Int, dpi: Int): Boolean {
-        // Overlay display tidak bisa di-resize di tempat: aplikasi membuat ulang.
-        return false
+        // HP mengambang (v3.3.2): VirtualDisplay langsung bisa di-resize
+        // di tempat, jadi konten VD mengikuti ukuran jendela sesudah
+        // drag dilepas tanpa membuat ulang display/home. Overlay
+        // display sistem tetap tidak bisa (return false).
+        val vd = floatingDisplay ?: return false
+        return try {
+            vd.resize(width, height, dpi)
+            Log.i(TAG, "HP mengambang VD resize ${width}x$height@$dpi")
+            true
+        } catch (e: Throwable) {
+            Log.w(TAG, "resize VD gagal: ${unwrap(e).message}")
+            false
+        }
     }
 
     override fun setDisplaySurface(surface: Surface): Boolean {
@@ -746,6 +757,58 @@ class PrivilegedService : IPrivilegedService.Stub {
      * Caption/minimize/maximize/close adalah dekorasi sistem
      * (WMShell), bukan gambar kita.
      */
+    /**
+     * startActivity lewat IActivityTaskManager dengan callingPackage
+     * eksplisit (com.android.shell untuk uid 2000). Argumen dibangun
+     * per tipe parameter agar tahan beda tanda tangan Android/HyperOS.
+     * Return false bila metode tidak ketemu/ditolak, pemanggil lalu
+     * mencoba Context.startActivity sebagai cadangan.
+     */
+    private fun startViaTaskManager(
+        callingPackage: String, intent: Intent, options: android.os.Bundle,
+    ): Boolean {
+        val tm = try { taskManager() } catch (e: Throwable) { null } ?: return false
+        val method = tm.javaClass.methods.firstOrNull { m ->
+            m.name == "startActivity" &&
+                m.parameterTypes.any { it == Intent::class.java } &&
+                m.parameterTypes.any { it == String::class.java }
+        } ?: return false
+        var stringSeen = 0
+        var intSeen = 0
+        val args: Array<Any?> = method.parameterTypes.map { type ->
+            when {
+                type == Intent::class.java -> intent
+                type == android.os.Bundle::class.java -> options
+                type == String::class.java -> {
+                    stringSeen++
+                    if (stringSeen == 1) callingPackage else null
+                }
+                type == Int::class.javaPrimitiveType -> if (++intSeen == 1) -1 else 0
+                type == Boolean::class.javaPrimitiveType -> false
+                else -> null
+            }
+        }.toTypedArray()
+        return try {
+            method.isAccessible = true
+            val result = method.invoke(tm, *args)
+            // Hasil int = kode start; negatif berarti ditolak.
+            val code = (result as? Int) ?: 0
+            if (code < 0) {
+                Log.w(TAG, "startActivity taskManager kode=$code pemanggil=$callingPackage")
+                false
+            } else {
+                true
+            }
+        } catch (e: Throwable) {
+            Log.w(
+                TAG,
+                "startActivity taskManager pemanggil=$callingPackage ditolak: " +
+                    "${unwrap(e).javaClass.simpleName}: ${unwrap(e).message}",
+            )
+            false
+        }
+    }
+
     override fun launchWindow(
         packageName: String, className: String,
         displayId: Int, windowingMode: Int,
@@ -777,7 +840,14 @@ class PrivilegedService : IPrivilegedService.Stub {
             if (windowingMode == 5 && right > left && bottom > top) {
                 options.setLaunchBounds(Rect(left, top, right, bottom))
             }
-            context.startActivity(intent, options.toBundle())
+            // v3.3.2: Context.startActivity dari proses shell tetap
+            // melaporkan calling package aplikasi kita ke ROM
+            // ("package=... does not belong to uid=2000"), jadi jalur
+            // utama IActivityTaskManager.startActivity dengan
+            // callingPackage eksplisit milik uid pemanggil.
+            if (!startViaTaskManager(callerPkg, intent, options.toBundle())) {
+                context.startActivity(intent, options.toBundle())
+            }
             Log.i(
                 TAG,
                 "launchWindow $packageName display=$displayId " +

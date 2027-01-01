@@ -248,6 +248,14 @@ class SessionController(
     private var floatingPillView: View? = null
     private var floatingFpsText: TextView? = null
     private var floatingJankWindow = 0
+    // Ukuran+density VD mengambang aktual (v3.3.2): mengikuti ukuran
+    // jendela sesudah resize dilepas, density diskala agar lebar
+    // logis tetap ±360dp (ikon/teks tidak raksasa saat jendela kecil).
+    private var floatingVdW = 0
+    private var floatingVdH = 0
+    private var floatingVdDpi = 0
+    private var floatingKeyboardView: View? = null
+    private var floatingLockText: TextView? = null
     private var floatingGeometryPosted = false
 
     /** Geometri awal jendela HP mengambang untuk host overlay. */
@@ -314,11 +322,29 @@ class SessionController(
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         log("Binder Shizuku diterima (server Shizuku jalan).")
-        refreshShizuku()
+        handler.post {
+            // v3.3.2: Shizuku hidup lagi sesudah mati tengah sesi:
+            // pemulihan tertunda (IME/animasi/guard) dijalankan
+            // otomatis, tidak menggantung menunggu sesi berikutnya.
+            if (!isSessionActive) restoreLeftoversIfAny()
+            refreshShizuku()
+        }
     }
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        log("Binder Shizuku mati — server Shizuku berhenti.")
-        refreshShizuku()
+        log(
+            "Binder Shizuku mati — server Shizuku berhenti. Layar " +
+                "virtual ikut terhapus sistem; IME/animasi/guard " +
+                "dipulihkan otomatis begitu Shizuku hidup lagi.",
+        )
+        handler.post {
+            if (isSessionActive || wantRunning) {
+                toast(
+                    "Shizuku mati bro, layar virtual berhenti. " +
+                        "Nyalakan Shizuku lagi, pemulihan jalan otomatis.",
+                )
+            }
+            refreshShizuku()
+        }
     }
     private val permissionResultListener =
         Shizuku.OnRequestPermissionResultListener { _, grantResult ->
@@ -885,13 +911,18 @@ class SessionController(
     private val floatingBezelDp = 5
     private val floatingHeaderDp = 42
     private val floatingNavDp = 40
-    private val floatingKeyboardDp = 168
+    // Keyboard BlackBerry proporsional lebar konten (v3.3.2): dulu
+    // tetap 168dp, di jendela Mini keyboard mendominasi layar.
+    private fun floatingKeyboardHeightPx(): Int {
+        val baseW = if (floatingContentW > 0) floatingContentW
+            else FloatingSettings.size(prefs).vdWidth
+        return (baseW * 0.62f).roundToInt().coerceIn(dp(96), dp(190))
+    }
 
     private fun floatingChromeHeightPx(): Int = dp(
         floatingMarginDp * 2 + floatingBezelDp * 2 + floatingHeaderDp +
-            floatingNavDp +
-            if (usesBlackBerryKeyboard()) floatingKeyboardDp else 0,
-    )
+            floatingNavDp,
+    ) + if (usesBlackBerryKeyboard()) floatingKeyboardHeightPx() else 0
 
     private fun floatingChromeWidthPx(): Int =
         dp(floatingMarginDp * 2 + floatingBezelDp * 2)
@@ -948,44 +979,97 @@ class SessionController(
     }
 
     /**
-     * Ubah lebar konten (resize sudut/cubit), rasio portrait VD
-     * dipertahankan. Selama drag buffer SurfaceView tetap ukuran
-     * lama dan SurfaceFlinger menskala (transform GPU, mulus);
-     * saat commit buffer dibuat persis ukuran tampil baru (1:1)
-     * dan surface diikat ulang ke display mengambang.
+     * Ubah ukuran konten (resize tepi kiri/kanan/atas/bawah, sudut,
+     * cubit; v3.3.2). Selama drag buffer SurfaceView tetap ukuran
+     * lama dan SurfaceFlinger menskala (transform GPU, mulus); saat
+     * commit VD di-resize di tempat ke ukuran jendela baru dengan
+     * density diskala (lebar logis ±360dp) dan buffer dibuat persis
+     * ukuran tampil (1:1), jadi ikon/teks proporsional di ukuran
+     * kecil maupun besar. [anchorRight]/[anchorBottom]: tepi kanan/
+     * bawah jendela tetap di tempat (drag tepi kiri/atas).
      */
-    private fun setFloatingContentWidth(newWidthPx: Int, commit: Boolean) {
-        val size = FloatingSettings.size(prefs)
+    private fun setFloatingContentSize(
+        newWidthPx: Int, newHeightPx: Int, commit: Boolean,
+        anchorRight: Boolean = false, anchorBottom: Boolean = false,
+    ) {
         val metrics = context.resources.displayMetrics
-        val maxByWidth = metrics.widthPixels - floatingChromeWidthPx() - dp(4)
-        val maxByHeight = ((metrics.heightPixels - floatingChromeHeightPx() -
-            dp(8)).toFloat() * size.vdWidth / size.vdHeight).roundToInt()
-        val w = newWidthPx.coerceIn(
-            dp(150), minOf(maxByWidth, maxByHeight).coerceAtLeast(dp(150)),
-        )
-        val h = (w.toFloat() * size.vdHeight / size.vdWidth).roundToInt()
+        val maxW = (metrics.widthPixels - floatingChromeWidthPx() - dp(4))
+            .coerceAtLeast(dp(150))
+        val maxH = (metrics.heightPixels - floatingChromeHeightPx() - dp(8))
+            .coerceAtLeast(dp(240))
+        val w = newWidthPx.coerceIn(dp(150), maxW)
+        val h = newHeightPx.coerceIn(dp(240), maxH)
         if (w == floatingContentW && h == floatingContentH && !commit) return
+        val oldRight = floatingX + floatingWindowW
+        val oldBottom = floatingY + floatingWindowH
         floatingContentW = w
         floatingContentH = h
+        applyFloatingWindowSize()
+        if (anchorRight) floatingX = oldRight - floatingWindowW
+        if (anchorBottom) floatingY = oldBottom - floatingWindowH
         applyFloatingWindowSize()
         floatingFrameView?.layoutParams = FrameLayout.LayoutParams(
             floatingWindowW - dp(floatingMarginDp * 2),
             floatingWindowH - dp(floatingMarginDp * 2),
         )
+        floatingKeyboardView?.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, floatingKeyboardHeightPx(),
+        )
         scheduleFloatingGeometry()
         if (commit) {
             FloatingSettings.savePosition(prefs, floatingX, floatingY)
+            val newDpi = floatingDpiFor(floatingContentW)
+            val vdChanged = kotlin.math.abs(floatingContentW - floatingVdW) > 8 ||
+                kotlin.math.abs(floatingContentH - floatingVdH) > 8 ||
+                newDpi != floatingVdDpi
+            floatingVdW = floatingContentW
+            floatingVdH = floatingContentH
+            floatingVdDpi = newDpi
             if (::surfaceView.isInitialized) {
                 surfaceView.holder.setFixedSize(floatingContentW, floatingContentH)
                 mirrorWidth = floatingContentW
                 mirrorHeight = floatingContentH
-                hostSurface?.let { ShizukuShell.setDisplaySurface(it) }
+                hostSurface?.let { surface ->
+                    if (vdChanged && displayId >= 0 && ShizukuShell.isReady()) {
+                        ShizukuShell.resizeVirtualDisplay(
+                            floatingVdW, floatingVdH, floatingVdDpi,
+                        ) { ok ->
+                            handler.post {
+                                if (ok) {
+                                    ShizukuShell.setDisplaySurface(surface)
+                                    log(
+                                        "HP mengambang resize: VD " +
+                                            "${floatingVdW}×$floatingVdH " +
+                                            "@ $floatingVdDpi dpi (lebar logis " +
+                                            "±360dp), buffer 1:1 ukuran tampil.",
+                                    )
+                                } else {
+                                    log(
+                                        "HP mengambang resize: VD tidak bisa " +
+                                            "di-resize di tempat, dibuat ulang " +
+                                            "ke ${floatingVdW}×$floatingVdH.",
+                                    )
+                                    recreateVirtualDisplay()
+                                }
+                            }
+                        }
+                    } else {
+                        ShizukuShell.setDisplaySurface(surface)
+                    }
+                }
             }
             log(
                 "HP mengambang resize: konten ${floatingContentW}×" +
                     "$floatingContentH px, buffer SurfaceView 1:1 ukuran tampil.",
             )
         }
+    }
+
+    /** Resize berbasis lebar (cubit/sudut lama), rasio preset dipertahankan. */
+    private fun setFloatingContentWidth(newWidthPx: Int, commit: Boolean) {
+        val size = FloatingSettings.size(prefs)
+        val h = (newWidthPx.toFloat() * size.vdHeight / size.vdWidth).roundToInt()
+        setFloatingContentSize(newWidthPx, h, commit)
     }
 
     private fun setFloatingMinimized(minimized: Boolean) {
@@ -1039,6 +1123,9 @@ class SessionController(
         val (contentW, contentH) = floatingInitialContent()
         floatingContentW = contentW
         floatingContentH = contentH
+        floatingVdW = contentW
+        floatingVdH = contentH
+        floatingVdDpi = floatingDpiFor(contentW)
         val metrics = context.resources.displayMetrics
         applyFloatingWindowSize()
         val (savedX, savedY) = FloatingSettings.savedPosition(prefs)
@@ -1115,6 +1202,19 @@ class SessionController(
         header.addView(View(context).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
+        floatingLockText = floatingHeaderButton(
+            if (FloatingSettings.lockRatio(prefs)) "🔒" else "🔓",
+            description = "Kunci rasio HP saat resize",
+        ) {
+            val locked = !FloatingSettings.lockRatio(prefs)
+            FloatingSettings.setLockRatio(prefs, locked)
+            floatingLockText?.text = if (locked) "🔒" else "🔓"
+            toast(
+                if (locked) "Rasio HP dikunci bro."
+                else "Rasio bebas bro, resize ke samping/atas-bawah lepas.",
+            )
+        }
+        header.addView(floatingLockText)
         header.addView(floatingHeaderButton(
             "–", description = "Minimize HP mengambang jadi pill",
         ) { setFloatingMinimized(true) })
@@ -1222,7 +1322,7 @@ class SessionController(
         if (usesBlackBerryKeyboard()) {
             val keyboard = KeyboardView(context).apply {
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(floatingKeyboardDp),
+                    ViewGroup.LayoutParams.MATCH_PARENT, floatingKeyboardHeightPx(),
                 )
                 listener = keyboardListener
                 addOnLayoutChangeListener { _, _, topPx, _, bottom, _, _, _, _ ->
@@ -1230,11 +1330,42 @@ class SessionController(
                 }
             }
             keyboardViewRef = keyboard
+            floatingKeyboardView = keyboard
             frame.addView(keyboard)
         } else {
             keyboardViewRef = null
+            floatingKeyboardView = null
         }
         root.addView(frame)
+
+        // Pegangan resize semua tepi + sudut (v3.3.2): kiri/kanan
+        // mengubah lebar, atas/bawah tinggi, sudut bebas. Strip
+        // tipis di tepi jendela, di atas frame.
+        fun edgeHandle(edges: Int, gravity: Int, wDp: Int, hDp: Int, desc: String) {
+            val handle = View(context).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(wDp), dp(hDp), gravity)
+                contentDescription = desc
+                isClickable = true
+            }
+            attachFloatingEdgeResize(handle, edges)
+            root.addView(handle)
+        }
+        edgeHandle(1, Gravity.START or Gravity.CENTER_VERTICAL, 14, 120,
+            "Ubah lebar HP mengambang: seret tepi kiri")
+        edgeHandle(2, Gravity.END or Gravity.CENTER_VERTICAL, 14, 120,
+            "Ubah lebar HP mengambang: seret tepi kanan")
+        edgeHandle(4, Gravity.TOP or Gravity.CENTER_HORIZONTAL, 120, 14,
+            "Ubah tinggi HP mengambang: seret tepi atas")
+        edgeHandle(8, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, 120, 14,
+            "Ubah tinggi HP mengambang: seret tepi bawah")
+        edgeHandle(1 or 4, Gravity.TOP or Gravity.START, 36, 36,
+            "Ubah ukuran HP mengambang: seret sudut kiri atas")
+        edgeHandle(2 or 4, Gravity.TOP or Gravity.END, 36, 36,
+            "Ubah ukuran HP mengambang: seret sudut kanan atas")
+        edgeHandle(1 or 8, Gravity.BOTTOM or Gravity.START, 36, 36,
+            "Ubah ukuran HP mengambang: seret sudut kiri bawah")
+        edgeHandle(2 or 8, Gravity.BOTTOM or Gravity.END, 36, 36,
+            "Ubah ukuran HP mengambang: seret sudut kanan bawah")
 
         // Pill minimize: STOP + tutup tetap terlihat, ketuk badan
         // pill memulihkan, seret memindah pill.
@@ -1385,6 +1516,66 @@ class SessionController(
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     view.parent?.requestDisallowInterceptTouchEvent(false)
                     setFloatingContentWidth(floatingContentW, commit = true)
+                    true
+                }
+                else -> true
+            }
+        }
+    }
+
+    /**
+     * Resize drag tepi/sudut (v3.3.2). edges: 1=kiri 2=kanan 4=atas
+     * 8=bawah. Kunci rasio ON: skala uniform mengikuti gerakan
+     * dominan, tepi seberang tetap. OFF: lebar/tinggi bebas.
+     */
+    private fun attachFloatingEdgeResize(handle: View, edges: Int) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startW = 0
+        var startH = 0
+        handle.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startW = floatingContentW
+                    startH = floatingContentH
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    var newW = startW
+                    var newH = startH
+                    if (edges and 2 != 0) newW = startW + dx.roundToInt()
+                    if (edges and 1 != 0) newW = startW - dx.roundToInt()
+                    if (edges and 8 != 0) newH = startH + dy.roundToInt()
+                    if (edges and 4 != 0) newH = startH - dy.roundToInt()
+                    if (FloatingSettings.lockRatio(prefs) && startW > 0) {
+                        val horizontal = edges and 3 != 0
+                        val scale = if (horizontal) {
+                            newW.toFloat() / startW
+                        } else {
+                            newH.toFloat() / startH
+                        }
+                        newW = (startW * scale).roundToInt()
+                        newH = (startH * scale).roundToInt()
+                    }
+                    setFloatingContentSize(
+                        newW, newH, commit = false,
+                        anchorRight = edges and 1 != 0,
+                        anchorBottom = edges and 4 != 0,
+                    )
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                    setFloatingContentSize(
+                        floatingContentW, floatingContentH, commit = true,
+                        anchorRight = edges and 1 != 0,
+                        anchorBottom = edges and 4 != 0,
+                    )
                     true
                 }
                 else -> true
@@ -2060,8 +2251,15 @@ class SessionController(
      * tetap = ukuran preset; Custom = isian pengguna di Pengaturan
      * ([ResolutionSettings], sudah tervalidasi saat disimpan).
      */
+    /** Density VD mengambang: lebar logis tetap ±360dp berapa pun ukuran jendela. */
+    private fun floatingDpiFor(contentWidthPx: Int): Int =
+        (contentWidthPx * 160 / 360).coerceIn(120, 320)
+
     private fun effectiveResolution(): Pair<Int, Int> {
         if (isFloating()) {
+            if (floatingVdW > 0 && floatingVdH > 0) {
+                return floatingVdW to floatingVdH
+            }
             val size = FloatingSettings.size(prefs)
             return size.vdWidth to size.vdHeight
         }
@@ -2100,7 +2298,7 @@ class SessionController(
      * tetap sama, preset lain chip DPI.
      */
     private fun effectiveDpi(): Int = when {
-        isFloating() -> FloatingSettings.size(prefs).dpi
+        isFloating() -> if (floatingVdDpi > 0) floatingVdDpi else FloatingSettings.size(prefs).dpi
         presets[selectedPreset].custom -> ResolutionSettings.read(prefs).dpi
         presets[selectedPreset].smoothPercent ==
             SmoothModeSettings.EXTREME_SCALE_PERCENT ->
@@ -2113,7 +2311,8 @@ class SessionController(
     /** Label resolusi terpilih untuk diagnostik/log, mis. "Custom 1440 × 810 @ 280 dpi". */
     private fun resolutionLabel(): String {
         if (isFloating()) {
-            return "HP Mengambang " + FloatingSettings.size(prefs).summary()
+            val (fw, fh) = effectiveResolution()
+            return "HP Mengambang $fw×$fh @ ${effectiveDpi()} dpi"
         }
         val preset = presets[selectedPreset]
         val (w, h) = effectiveResolution()
